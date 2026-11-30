@@ -13,9 +13,16 @@ import type { FeatureModule, UiContext } from './types.ts'
 
 const HIDE_STYLE_ID = 'atk-hide-attached-children-css'
 const CHEVRON_CLASS = 'atk-tree-chevron'
+const LEAD_CLASS = 'atk-tree-lead'
 const META_CLASS = 'atk-tree-parent-meta'
+const PARENT_ROW_CLASS = 'atk-tree-parent-row'
+const PARENT_HOVER_CLASS = 'atk-tree-parent-hover-actions'
 const CHILDREN_CLASS = 'atk-tree-children'
 const TOOLBAR_CLASS = 'atk-tree-toolbar'
+const HEADER_HOST_ATTR = 'data-atk-header-host'
+
+const HEADER_HOST_SELECTOR =
+  '.sec-title, [data-testid="project-header"], [data-testid="pinned-section-header"]'
 
 function cssEscape(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -120,16 +127,10 @@ function buildBranchRowElement(
   row.setAttribute('tabindex', '0')
   row.setAttribute('data-selected', String(cid === activeId))
   row.setAttribute('data-atk-tree-id', cid)
-  row.style.paddingLeft = `${10 + node.visualDepth * 14}px`
 
-  // 逐层竖向引导线
-  for (let d = 1; d <= node.visualDepth; d++) {
-    const guide = ctx.doc.createElement('span')
-    guide.className = 'atk-tree-guide'
-    guide.style.left = `${4 + (d - 1) * 14}px`
-    row.appendChild(guide)
-  }
-
+  // 统一 16px 前导槽位：有子分支放折叠箭头，叶子分支放微缩分叉图标，保证兄弟节点标题绝对对齐
+  const lead = ctx.doc.createElement('span')
+  lead.className = LEAD_CLASS
   if (hasChildren) {
     const chev = markOwned(ctx.doc.createElement('button'))
     chev.type = 'button'
@@ -142,8 +143,13 @@ function buildBranchRowElement(
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
       if (res.state) ctx.applyState(res.state)
     })
-    row.appendChild(chev)
+    lead.appendChild(chev)
+  } else {
+    const leafIcon = createIcon(ctx.doc, 'fork', 11)
+    leafIcon.classList.add('atk-tree-leaf-icon')
+    lead.appendChild(leafIcon)
   }
+  row.appendChild(lead)
 
   const titleEl = ctx.doc.createElement('span')
   titleEl.className = 'atk-tree-row-title'
@@ -151,11 +157,15 @@ function buildBranchRowElement(
   titleEl.title = node.conversation.title
   row.appendChild(titleEl)
 
+  // 右侧元信息容器：默认展示轮次胶囊、运行脉冲点与折叠分支数；行悬停时与操作菜单平滑交叉淡入，不挤压标题
+  const metaWrap = ctx.doc.createElement('div')
+  metaWrap.className = 'atk-tree-row-meta'
+
   if (node.forkTurnIndex) {
     const turnTag = ctx.doc.createElement('span')
     turnTag.className = 'atk-tree-turn-tag'
     turnTag.textContent = `#${node.forkTurnIndex}`
-    row.appendChild(turnTag)
+    metaWrap.appendChild(turnTag)
   }
 
   if (node.conversation.running || (node.collapsed && node.hasRunningDescendant)) {
@@ -164,7 +174,7 @@ function buildBranchRowElement(
     if (node.collapsed && node.hasRunningDescendant) {
       dot.title = strings.runningDescendantTitle
     }
-    row.appendChild(dot)
+    metaWrap.appendChild(dot)
   }
 
   if (hasChildren && node.collapsed) {
@@ -172,7 +182,11 @@ function buildBranchRowElement(
     badge.className = 'atk-branch-badge'
     badge.title = strings.branchCountTitle(node.descendantCount)
     badge.textContent = `⑂ ${node.descendantCount}`
-    row.appendChild(badge)
+    metaWrap.appendChild(badge)
+  }
+
+  if (metaWrap.children.length > 0) {
+    row.appendChild(metaWrap)
   }
 
   // 悬停轻操作菜单按钮（重命名 / 脱离 / 归档）
@@ -182,7 +196,7 @@ function buildBranchRowElement(
   const moreBtn = markOwned(ctx.doc.createElement('button'))
   moreBtn.type = 'button'
   moreBtn.className = 'atk-tree-icon-btn'
-  moreBtn.title = strings.rename
+  moreBtn.setAttribute('aria-label', strings.rename)
   moreBtn.appendChild(createIcon(ctx.doc, 'more', 13))
   moreBtn.addEventListener('click', (evt) => {
     evt.stopPropagation()
@@ -233,6 +247,7 @@ function buildBranchRowElement(
   if (hasChildren) {
     const childBox = markOwned(ctx.doc.createElement('div'))
     childBox.className = CHILDREN_CLASS
+    childBox.setAttribute('data-atk-depth', String(node.visualDepth))
     childBox.setAttribute('data-collapsed', String(node.collapsed))
     const inner = ctx.doc.createElement('div')
     inner.className = 'atk-tree-children-inner'
@@ -271,10 +286,13 @@ function attachChevronAndMetaToNativeRow(
 ): void {
   const strings = ctx.getStrings()
   const cid = node.conversation.id
+  nativeRow.classList.add(PARENT_ROW_CLASS)
 
-  let chev = findDirectChildByClass(nativeRow, CHEVRON_CLASS) as HTMLButtonElement | null
-  if (!chev) {
-    chev = markOwned(ctx.doc.createElement('button'))
+  let lead = findDirectChildByClass(nativeRow, LEAD_CLASS)
+  if (!lead) {
+    lead = markOwned(ctx.doc.createElement('span'))
+    lead.className = LEAD_CLASS
+    const chev = markOwned(ctx.doc.createElement('button'))
     chev.type = 'button'
     chev.className = CHEVRON_CLASS
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
@@ -283,10 +301,14 @@ function attachChevronAndMetaToNativeRow(
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
       if (res.state) ctx.applyState(res.state)
     })
-    nativeRow.prepend(chev)
+    lead.appendChild(chev)
+    nativeRow.prepend(lead)
   }
-  chev.setAttribute('data-collapsed', String(node.collapsed))
-  chev.setAttribute('aria-expanded', String(!node.collapsed))
+  const chev = findDirectChildByClass(lead, CHEVRON_CLASS)
+  if (chev) {
+    chev.setAttribute('data-collapsed', String(node.collapsed))
+    chev.setAttribute('aria-expanded', String(!node.collapsed))
+  }
 
   let meta = findDirectChildByClass(nativeRow, META_CLASS)
   const needBadge = node.collapsed
@@ -321,18 +343,71 @@ function attachChevronAndMetaToNativeRow(
     meta.appendChild(badge)
   }
   if (bulkEnabled) {
+    // 仅在父行悬停时渐显归档图标，展开常态保持右侧零干扰
+    const hoverWrap = markOwned(ctx.doc.createElement('span'))
+    hoverWrap.className = PARENT_HOVER_CLASS
     const bulkBtn = markOwned(ctx.doc.createElement('button'))
     bulkBtn.type = 'button'
     bulkBtn.className = 'atk-tree-icon-btn'
-    bulkBtn.title = strings.archiveChildren
+    bulkBtn.setAttribute('aria-label', strings.archiveChildren)
+    bulkBtn.setAttribute('data-atk-tip', strings.archiveChildren)
     bulkBtn.appendChild(createIcon(ctx.doc, 'archive', 12))
     bulkBtn.addEventListener('click', (evt) => {
       evt.stopPropagation()
       const descendants = collectDescendantIds(forest, cid)
       void confirmAndArchive(ctx, bulkBtn, descendants, true)
     })
-    meta.appendChild(bulkBtn)
+    hoverWrap.appendChild(bulkBtn)
+    meta.appendChild(hoverWrap)
   }
+}
+
+function detachNativeParentDecorations(row: HTMLElement): void {
+  row.classList.remove(PARENT_ROW_CLASS)
+  findDirectChildByClass(row, LEAD_CLASS)?.remove()
+  findDirectChildByClass(row, CHEVRON_CLASS)?.remove()
+  findDirectChildByClass(row, META_CLASS)?.remove()
+}
+
+function createBulkToolbar(ctx: UiContext): HTMLElement {
+  const strings = ctx.getStrings()
+  const bar = markOwned(ctx.doc.createElement('div'))
+  bar.className = TOOLBAR_CLASS
+
+  const makeToolBtn = (
+    iconName: 'expandAll' | 'collapseAll',
+    tip: string,
+    collapsed: boolean,
+  ): HTMLButtonElement => {
+    const btn = markOwned(ctx.doc.createElement('button'))
+    btn.type = 'button'
+    btn.className = 'atk-tree-tool-btn'
+    btn.setAttribute('data-atk-tip', tip)
+    btn.setAttribute('aria-label', tip)
+    btn.appendChild(createIcon(ctx.doc, iconName, 12))
+    btn.addEventListener('click', async (evt) => {
+      evt.stopPropagation()
+      const curConversations = ctx.host.readConversations(ctx.getStrings().untitled)
+      const curForest = buildConversationForest(
+        curConversations,
+        ctx.getState().lineage,
+        ctx.getState().collapsedIds,
+        ctx.getState().detachedIds,
+      )
+      const allParents = Object.values(curForest.byId)
+        .filter((n) => n.children.length > 0)
+        .map((n) => n.conversation.id)
+      const res = await ctx.rpc.call('setCollapseAll', { parentIds: allParents, collapsed })
+      if (res.state) ctx.applyState(res.state)
+    })
+    return btn
+  }
+
+  bar.append(
+    makeToolBtn('expandAll', strings.expandAll, false),
+    makeToolBtn('collapseAll', strings.collapseAll, true),
+  )
+  return bar
 }
 
 export const sidebarTreeFeature: FeatureModule = {
@@ -370,8 +445,7 @@ export const sidebarTreeFeature: FeatureModule = {
         const node = cid ? forest.byId[cid] : undefined
         // 仅在宿主当前根层节点上挂载折叠子树
         if (!node || node.parentId !== null || node.children.length === 0) {
-          findDirectChildByClass(row, CHEVRON_CLASS)?.remove()
-          findDirectChildByClass(row, META_CLASS)?.remove()
+          detachNativeParentDecorations(row)
           continue
         }
 
@@ -398,6 +472,7 @@ export const sidebarTreeFeature: FeatureModule = {
         const box = markOwned(ctx.doc.createElement('div'))
         box.className = CHILDREN_CLASS
         box.setAttribute('data-atk-parent-id', cid)
+        box.setAttribute('data-atk-depth', '0')
         box.setAttribute('data-atk-sig', sig)
         box.setAttribute('data-collapsed', String(node.collapsed))
 
@@ -427,69 +502,57 @@ export const sidebarTreeFeature: FeatureModule = {
     // 仅隐藏父节点已经安全接管的子分支原生扁平行，绝不导致会话丢失
     syncHideStyle(ctx.doc, hiddenDescendantIds)
 
-    // Feature 4: 批量展开/收起工具栏（仅当侧栏存在分支树时渲染）
+    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在分区标题右侧，无标题时回退独立微条）
     const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`)
     if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
       existingToolbar?.remove()
+      for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
+        h.removeAttribute(HEADER_HOST_ATTR)
+      }
       return
     }
 
     const firstList = lists[0]
-    if (!existingToolbar && firstList.parentElement) {
-      const bar = markOwned(ctx.doc.createElement('div'))
-      bar.className = TOOLBAR_CLASS
+    const prevEl = firstList.previousElementSibling
+    const headerHost =
+      prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) ? prevEl : null
 
-      const expandBtn = markOwned(ctx.doc.createElement('button'))
-      expandBtn.type = 'button'
-      expandBtn.className = 'atk-tree-tool-btn'
-      expandBtn.title = strings.expandAll
-      expandBtn.append(createIcon(ctx.doc, 'expandAll', 12), ctx.doc.createTextNode(strings.expandAll))
-      expandBtn.addEventListener('click', async (evt) => {
-        evt.stopPropagation()
-        const curConversations = ctx.host.readConversations(ctx.getStrings().untitled)
-        const curForest = buildConversationForest(
-          curConversations,
-          ctx.getState().lineage,
-          ctx.getState().collapsedIds,
-          ctx.getState().detachedIds,
-        )
-        const allParents = Object.values(curForest.byId)
-          .filter((n) => n.children.length > 0)
-          .map((n) => n.conversation.id)
-        const res = await ctx.rpc.call('setCollapseAll', { parentIds: allParents, collapsed: false })
-        if (res.state) ctx.applyState(res.state)
-      })
+    if (existingToolbar) {
+      if (headerHost && existingToolbar.parentElement !== headerHost) {
+        headerHost.setAttribute(HEADER_HOST_ATTR, '1')
+        headerHost.appendChild(existingToolbar)
+      }
+      const buttons = existingToolbar.querySelectorAll('.atk-tree-tool-btn')
+      if (buttons[0]) {
+        buttons[0].setAttribute('data-atk-tip', strings.expandAll)
+        buttons[0].setAttribute('aria-label', strings.expandAll)
+      }
+      if (buttons[1]) {
+        buttons[1].setAttribute('data-atk-tip', strings.collapseAll)
+        buttons[1].setAttribute('aria-label', strings.collapseAll)
+      }
+      return
+    }
 
-      const collapseBtn = markOwned(ctx.doc.createElement('button'))
-      collapseBtn.type = 'button'
-      collapseBtn.className = 'atk-tree-tool-btn'
-      collapseBtn.title = strings.collapseAll
-      collapseBtn.append(createIcon(ctx.doc, 'collapseAll', 12), ctx.doc.createTextNode(strings.collapseAll))
-      collapseBtn.addEventListener('click', async (evt) => {
-        evt.stopPropagation()
-        const curConversations = ctx.host.readConversations(ctx.getStrings().untitled)
-        const curForest = buildConversationForest(
-          curConversations,
-          ctx.getState().lineage,
-          ctx.getState().collapsedIds,
-          ctx.getState().detachedIds,
-        )
-        const allParents = Object.values(curForest.byId)
-          .filter((n) => n.children.length > 0)
-          .map((n) => n.conversation.id)
-        const res = await ctx.rpc.call('setCollapseAll', { parentIds: allParents, collapsed: true })
-        if (res.state) ctx.applyState(res.state)
-      })
-
-      bar.append(expandBtn, collapseBtn)
+    const bar = createBulkToolbar(ctx)
+    if (headerHost) {
+      headerHost.setAttribute(HEADER_HOST_ATTR, '1')
+      headerHost.appendChild(bar)
+    } else if (firstList.parentElement) {
       firstList.before(bar)
     }
   },
 
   unmount(ctx: UiContext): void {
     ctx.doc.getElementById(HIDE_STYLE_ID)?.remove()
+    for (const row of ctx.doc.querySelectorAll(`.${PARENT_ROW_CLASS}`)) {
+      row.classList.remove(PARENT_ROW_CLASS)
+    }
+    for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
+      h.removeAttribute(HEADER_HOST_ATTR)
+    }
     for (const el of ctx.doc.querySelectorAll(
-      `.${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`,
+      `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`,
     )) {
       el.remove()
     }

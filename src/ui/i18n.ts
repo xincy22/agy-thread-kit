@@ -2,8 +2,7 @@ export type UiLocale = 'zh-CN' | 'en'
 
 export interface UiStrings {
   readonly forkBtn: string
-  readonly forkTooltip: string
-  readonly cutLineLabel: (turn: number) => string
+  readonly forkTip: (turn: number) => string
   readonly forking: string
   readonly forkSuccess: (title: string, turn: number) => string
   readonly forkFailed: (err: string) => string
@@ -41,8 +40,7 @@ export interface UiStrings {
 
 const ZH_STRINGS: UiStrings = {
   forkBtn: '分叉',
-  forkTooltip: '从此处分叉新分支 (Shift+点击自定义名称)',
-  cutLineLabel: (turn) => `在此处分叉 · 继承以上 ${turn} 轮上下文`,
+  forkTip: (turn) => `从第 ${turn} 轮分叉 · Shift 自定义名称`,
   forking: '正在分叉...',
   forkSuccess: (title, turn) => `已从第 ${turn} 轮分叉出「${title}」`,
   forkFailed: (err) => `分叉失败：${err}`,
@@ -52,7 +50,7 @@ const ZH_STRINGS: UiStrings = {
   cancel: '取消',
   bookmarkAdd: '收藏本轮',
   bookmarkRemove: '取消收藏',
-  bookmarkTooltip: '收藏关键回复 (Shift+点击自定义备注)',
+  bookmarkTooltip: '收藏此回复 · Shift 加备注',
   bookmarkCustomTitle: '编辑轮次书签备注',
   bookmarkCustomPlaceholder: '例如：方案定稿 / 性能基准...',
   bookmarkPill: (count) => `${count} 处书签`,
@@ -80,8 +78,7 @@ const ZH_STRINGS: UiStrings = {
 
 const EN_STRINGS: UiStrings = {
   forkBtn: 'Fork',
-  forkTooltip: 'Fork from this response (Shift+Click to name)',
-  cutLineLabel: (turn) => `Fork here · inherit ${turn} turn(s)`,
+  forkTip: (turn) => `Fork from Turn #${turn} · Shift to name`,
   forking: 'Forking...',
   forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
   forkFailed: (err) => `Fork failed: ${err}`,
@@ -91,7 +88,7 @@ const EN_STRINGS: UiStrings = {
   cancel: 'Cancel',
   bookmarkAdd: 'Bookmark',
   bookmarkRemove: 'Remove bookmark',
-  bookmarkTooltip: 'Bookmark turn (Shift+Click to label)',
+  bookmarkTooltip: 'Bookmark reply · Shift to label',
   bookmarkCustomTitle: 'Bookmark Label',
   bookmarkCustomPlaceholder: 'e.g., Final design / Benchmark...',
   bookmarkPill: (count) => `${count} bookmark${count > 1 ? 's' : ''}`,

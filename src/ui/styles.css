@@ -1,20 +1,74 @@
 /* Antigravity Thread Kit — 轻量跨端原生变量样式（前缀 .atk-* 完全隔离） */
 
+:root {
+  --atk-tree-line: color-mix(in srgb, var(--foreground, #94a3b8) 14%, transparent);
+}
+
 .atk-icon {
   display: inline-block;
   flex-shrink: 0;
   vertical-align: middle;
 }
 
-/* ── 1. 每轮 AI 回复末尾操作栏 & 悬停分叉分割线 ── */
+/* ── 0. 统一轻量悬浮提示气泡（替代原生白底 title，绝不挤占布局） ── */
+.atk-action-btn[data-atk-tip],
+.atk-tree-tool-btn[data-atk-tip],
+.atk-tree-icon-btn[data-atk-tip] {
+  position: relative;
+}
+
+.atk-action-btn[data-atk-tip]::after,
+.atk-tree-tool-btn[data-atk-tip]::after,
+.atk-tree-icon-btn[data-atk-tip]::after {
+  content: attr(data-atk-tip);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--card, #1a1f29);
+  color: var(--foreground, #eef2f7);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(2px);
+  pointer-events: none;
+  z-index: 2147483630;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+
+/* 侧栏顶部按钮的提示向下展开，避免被侧栏顶边裁切 */
+.atk-tree-tool-btn[data-atk-tip]::after {
+  bottom: auto;
+  top: calc(100% + 6px);
+  transform: translateY(-2px);
+}
+
+.atk-action-btn[data-atk-tip]:hover::after,
+.atk-action-btn[data-atk-tip]:focus-visible::after,
+.atk-tree-tool-btn[data-atk-tip]:hover::after,
+.atk-tree-tool-btn[data-atk-tip]:focus-visible::after,
+.atk-tree-icon-btn[data-atk-tip]:hover::after,
+.atk-tree-icon-btn[data-atk-tip]:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* ── 1. 每轮 AI 回复末尾操作栏 & 零位移悬停反馈 ── */
 .atk-turn-bar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 4px;
   min-height: 24px;
   margin-top: 4px;
-  padding: 2px 4px;
+  padding: 2px 4px 4px;
   opacity: 0.72;
   transition: opacity 140ms ease;
 }
@@ -25,6 +79,33 @@
 .atk-turn-bar:focus-within,
 [data-testid="agent-response"]:last-of-type > .atk-turn-bar {
   opacity: 1;
+}
+
+/* 悬停分叉按钮时底缘浮现 1px 渐变微细线，绝对定位零布局抖动 */
+.atk-turn-bar::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 30%,
+    color-mix(in srgb, var(--primary, #4f7df3) 80%, transparent) 85%,
+    transparent
+  );
+  opacity: 0;
+  transform: scaleX(0.92);
+  transform-origin: right center;
+  transition: opacity 140ms ease, transform 160ms ease;
+}
+
+.atk-turn-bar[data-atk-fork-hover="1"]::after {
+  opacity: 1;
+  transform: scaleX(1);
 }
 
 .atk-action-btn {
@@ -52,6 +133,13 @@
   color: var(--foreground, #f3f4f6);
 }
 
+.atk-turn-fork-btn:hover,
+.atk-turn-fork-btn:focus-visible {
+  background: color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent);
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 34%, transparent);
+  color: var(--primary, #6b93ff);
+}
+
 .atk-action-btn:focus-visible {
   outline: 2px solid color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);
   outline-offset: 1px;
@@ -65,42 +153,6 @@
 .atk-action-btn:disabled {
   opacity: 0.5;
   cursor: progress;
-}
-
-.atk-cut-line {
-  display: none;
-  align-items: center;
-  gap: 8px;
-  margin: 4px 4px 2px;
-  pointer-events: none;
-  user-select: none;
-}
-
-[data-atk-cut-preview="1"] > .atk-cut-line {
-  display: flex;
-}
-
-.atk-cut-line-rule {
-  flex: 1 1 auto;
-  height: 1px;
-  border: 0;
-  background: repeating-linear-gradient(
-    90deg,
-    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 0 5px,
-    transparent 5px 10px
-  );
-}
-
-.atk-cut-line-badge {
-  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--primary, #4f7df3);
-  background: color-mix(in srgb, var(--primary, #4f7df3) 10%, var(--background, #111318));
-  border: 1px solid color-mix(in srgb, var(--primary, #4f7df3) 32%, transparent);
-  border-radius: 999px;
-  padding: 2px 8px;
-  white-space: nowrap;
 }
 
 .atk-turn-flash {
@@ -253,14 +305,20 @@
   color: var(--foreground, #f8fafc);
 }
 
-/* ── 3. 左侧多级可折叠分支目录树 ── */
+/* ── 3. 左侧多级可折叠分支目录树（外置圆角连接线 + 对齐前导槽位 + 悬停交叉操作） ── */
+[data-atk-header-host="1"] {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px;
+}
+
 .atk-tree-toolbar {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
-  padding: 0 6px 2px;
-  margin-bottom: 2px;
+  flex-shrink: 0;
 }
 
 .atk-tree-tool-btn {
@@ -268,20 +326,41 @@
   border: 0;
   background: transparent;
   color: var(--muted-foreground, #94a3b8);
+  width: 20px;
   height: 20px;
-  padding: 0 6px;
+  padding: 0;
   border-radius: 5px;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 11px;
-  font-family: var(--font-sans, system-ui, sans-serif);
+  justify-content: center;
   cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .atk-tree-tool-btn:hover {
   background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
   color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-lead {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.atk-tree-leaf-icon {
+  color: var(--muted-foreground, #94a3b8);
+  opacity: 0.48;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.atk-tree-row:hover .atk-tree-leaf-icon,
+.atk-tree-row[data-selected="true"] .atk-tree-leaf-icon {
+  opacity: 0.9;
+  color: var(--primary, #6b93ff);
 }
 
 .atk-tree-chevron {
@@ -292,7 +371,6 @@
   width: 16px;
   height: 16px;
   padding: 0;
-  margin-right: 4px;
   border-radius: 4px;
   display: inline-flex;
   align-items: center;
@@ -315,16 +393,30 @@
 .atk-tree-parent-meta {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  margin-left: 4px;
+  gap: 5px;
+  margin-left: auto;
   flex-shrink: 0;
+}
+
+.atk-tree-parent-hover-actions {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.atk-tree-parent-row:hover .atk-tree-parent-hover-actions,
+.atk-tree-parent-row:focus-within .atk-tree-parent-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .atk-branch-badge {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 999px;
   font-size: 10.5px;
   font-weight: 500;
@@ -338,19 +430,20 @@
   height: 6px;
   border-radius: 999px;
   background: var(--primary, #4f7df3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #4f7df3) 24%, transparent);
   display: inline-block;
   flex-shrink: 0;
-  animation: atk-pulse 1.4s ease-in-out infinite;
+  animation: atk-pulse 1.5s ease-in-out infinite;
 }
 
 @keyframes atk-pulse {
   0%, 100% {
-    opacity: 0.45;
+    opacity: 0.55;
     transform: scale(0.9);
   }
   50% {
     opacity: 1;
-    transform: scale(1.1);
+    transform: scale(1.12);
   }
 }
 
@@ -358,7 +451,16 @@
   display: grid;
   grid-template-rows: 1fr;
   opacity: 1;
+  padding-left: 25px;
   transition: grid-template-rows 160ms ease, opacity 140ms ease;
+}
+
+.atk-tree-children[data-atk-depth="0"] {
+  padding-left: 15px;
+}
+
+.atk-tree-children[data-atk-depth="4"] {
+  padding-left: 6px;
 }
 
 .atk-tree-children[data-collapsed="true"] {
@@ -371,19 +473,60 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+}
+
+/* 外置树形连接线：完全在选中态高亮胶囊左侧通道绘制，绝不切割选中背景 */
+.atk-tree-branch-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.atk-tree-branch-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--atk-tree-line) 0 9px,
+    transparent 9px 15px,
+    var(--atk-tree-line) 15px 100%
+  );
+}
+
+.atk-tree-branch-item:last-child::before {
+  bottom: auto;
+  height: 9px;
+  background: var(--atk-tree-line);
+}
+
+.atk-tree-branch-item::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  width: 10px;
+  height: 6px;
+  border-left: 1px solid var(--atk-tree-line);
+  border-bottom: 1px solid var(--atk-tree-line);
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
 }
 
 .atk-tree-row {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-height: 28px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  padding-right: 6px;
-  border-radius: 8px;
+  margin-left: 12px;
+  margin-top: 1px;
+  padding: 3px 6px;
+  border-radius: 7px;
   cursor: pointer;
   user-select: none;
   color: var(--secondary-foreground, #cbd5e1);
@@ -403,15 +546,6 @@
   font-weight: 500;
 }
 
-.atk-tree-guide {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: var(--border, rgba(148, 163, 184, 0.2));
-  pointer-events: none;
-}
-
 .atk-tree-row-title {
   flex: 1 1 auto;
   min-width: 0;
@@ -420,22 +554,42 @@
   white-space: nowrap;
 }
 
+.atk-tree-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  transition: opacity 110ms ease;
+}
+
 .atk-tree-turn-tag {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);
   font-size: 10.5px;
   color: var(--muted-foreground, #94a3b8);
-  opacity: 0.78;
+  opacity: 0.85;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
+/* 悬停操作按钮叠放在右侧同位置并与元信息交叉淡入，标题宽度保持零抖动 */
 .atk-tree-row-actions {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
   display: inline-flex;
   align-items: center;
   gap: 2px;
   opacity: 0;
   pointer-events: none;
-  flex-shrink: 0;
-  transition: opacity 120ms ease;
+  transition: opacity 110ms ease;
+}
+
+.atk-tree-row:hover .atk-tree-row-meta,
+.atk-tree-row:focus-within .atk-tree-row-meta {
+  opacity: 0;
 }
 
 .atk-tree-row:hover .atk-tree-row-actions,
@@ -665,7 +819,11 @@
   .atk-tree-children,
   .atk-tree-chevron,
   .atk-running-dot,
-  .atk-turn-flash {
+  .atk-turn-flash,
+  .atk-turn-bar::after,
+  .atk-action-btn[data-atk-tip]::after,
+  .atk-tree-tool-btn[data-atk-tip]::after,
+  .atk-tree-icon-btn[data-atk-tip]::after {
     animation: none !important;
     transition: none !important;
   }

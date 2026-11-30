@@ -197,13 +197,13 @@ export const turnBookmarksFeature: FeatureModule = {
 
       const bm = bookmarkedTurns.get(turnIndex)
       const isSaved = Boolean(bm)
+      const tip = isSaved && bm ? `${bm.label} — ${strings.bookmarkRemove}` : strings.bookmarkTooltip
       btn.setAttribute('data-atk-turn', String(turnIndex))
       btn.classList.toggle('is-active', isSaved)
       btn.setAttribute('aria-pressed', String(isSaved))
-      btn.setAttribute(
-        'title',
-        isSaved && bm ? `${bm.label} — ${strings.bookmarkRemove}` : strings.bookmarkTooltip,
-      )
+      btn.setAttribute('data-atk-tip', tip)
+      btn.setAttribute('aria-label', tip)
+      btn.removeAttribute('title')
 
       const curKind = btn.getAttribute('data-atk-icon')
       const wantKind = isSaved ? 'bookmarkFilled' : 'bookmark'

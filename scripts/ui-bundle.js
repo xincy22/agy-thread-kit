@@ -987,9 +987,14 @@
   // src/ui/features/sidebar-tree.ts
   var HIDE_STYLE_ID = "atk-hide-attached-children-css";
   var CHEVRON_CLASS = "atk-tree-chevron";
+  var LEAD_CLASS = "atk-tree-lead";
   var META_CLASS = "atk-tree-parent-meta";
+  var PARENT_ROW_CLASS = "atk-tree-parent-row";
+  var PARENT_HOVER_CLASS = "atk-tree-parent-hover-actions";
   var CHILDREN_CLASS = "atk-tree-children";
   var TOOLBAR_CLASS = "atk-tree-toolbar";
+  var HEADER_HOST_ATTR = "data-atk-header-host";
+  var HEADER_HOST_SELECTOR = '.sec-title, [data-testid="project-header"], [data-testid="pinned-section-header"]';
   function cssEscape(value) {
     if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
       return CSS.escape(value);
@@ -1076,13 +1081,8 @@
     row.setAttribute("tabindex", "0");
     row.setAttribute("data-selected", String(cid === activeId));
     row.setAttribute("data-atk-tree-id", cid);
-    row.style.paddingLeft = `${10 + node.visualDepth * 14}px`;
-    for (let d = 1; d <= node.visualDepth; d++) {
-      const guide = ctx.doc.createElement("span");
-      guide.className = "atk-tree-guide";
-      guide.style.left = `${4 + (d - 1) * 14}px`;
-      row.appendChild(guide);
-    }
+    const lead = ctx.doc.createElement("span");
+    lead.className = LEAD_CLASS;
     if (hasChildren) {
       const chev = markOwned(ctx.doc.createElement("button"));
       chev.type = "button";
@@ -1095,18 +1095,25 @@
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
         if (res.state) ctx.applyState(res.state);
       });
-      row.appendChild(chev);
+      lead.appendChild(chev);
+    } else {
+      const leafIcon = createIcon(ctx.doc, "fork", 11);
+      leafIcon.classList.add("atk-tree-leaf-icon");
+      lead.appendChild(leafIcon);
     }
+    row.appendChild(lead);
     const titleEl = ctx.doc.createElement("span");
     titleEl.className = "atk-tree-row-title";
     titleEl.textContent = node.conversation.title;
     titleEl.title = node.conversation.title;
     row.appendChild(titleEl);
+    const metaWrap = ctx.doc.createElement("div");
+    metaWrap.className = "atk-tree-row-meta";
     if (node.forkTurnIndex) {
       const turnTag = ctx.doc.createElement("span");
       turnTag.className = "atk-tree-turn-tag";
       turnTag.textContent = `#${node.forkTurnIndex}`;
-      row.appendChild(turnTag);
+      metaWrap.appendChild(turnTag);
     }
     if (node.conversation.running || node.collapsed && node.hasRunningDescendant) {
       const dot = ctx.doc.createElement("span");
@@ -1114,21 +1121,24 @@
       if (node.collapsed && node.hasRunningDescendant) {
         dot.title = strings.runningDescendantTitle;
       }
-      row.appendChild(dot);
+      metaWrap.appendChild(dot);
     }
     if (hasChildren && node.collapsed) {
       const badge = ctx.doc.createElement("span");
       badge.className = "atk-branch-badge";
       badge.title = strings.branchCountTitle(node.descendantCount);
       badge.textContent = `\u2442 ${node.descendantCount}`;
-      row.appendChild(badge);
+      metaWrap.appendChild(badge);
+    }
+    if (metaWrap.children.length > 0) {
+      row.appendChild(metaWrap);
     }
     const actions = ctx.doc.createElement("div");
     actions.className = "atk-tree-row-actions";
     const moreBtn = markOwned(ctx.doc.createElement("button"));
     moreBtn.type = "button";
     moreBtn.className = "atk-tree-icon-btn";
-    moreBtn.title = strings.rename;
+    moreBtn.setAttribute("aria-label", strings.rename);
     moreBtn.appendChild(createIcon(ctx.doc, "more", 13));
     moreBtn.addEventListener("click", (evt) => {
       evt.stopPropagation();
@@ -1176,6 +1186,7 @@
     if (hasChildren) {
       const childBox = markOwned(ctx.doc.createElement("div"));
       childBox.className = CHILDREN_CLASS;
+      childBox.setAttribute("data-atk-depth", String(node.visualDepth));
       childBox.setAttribute("data-collapsed", String(node.collapsed));
       const inner = ctx.doc.createElement("div");
       inner.className = "atk-tree-children-inner";
@@ -1205,21 +1216,28 @@
   function attachChevronAndMetaToNativeRow(ctx, nativeRow, node, forest, bulkEnabled) {
     const strings = ctx.getStrings();
     const cid = node.conversation.id;
-    let chev = findDirectChildByClass(nativeRow, CHEVRON_CLASS);
-    if (!chev) {
-      chev = markOwned(ctx.doc.createElement("button"));
-      chev.type = "button";
-      chev.className = CHEVRON_CLASS;
-      chev.appendChild(createIcon(ctx.doc, "chevronRight", 12));
-      chev.addEventListener("click", async (evt) => {
+    nativeRow.classList.add(PARENT_ROW_CLASS);
+    let lead = findDirectChildByClass(nativeRow, LEAD_CLASS);
+    if (!lead) {
+      lead = markOwned(ctx.doc.createElement("span"));
+      lead.className = LEAD_CLASS;
+      const chev2 = markOwned(ctx.doc.createElement("button"));
+      chev2.type = "button";
+      chev2.className = CHEVRON_CLASS;
+      chev2.appendChild(createIcon(ctx.doc, "chevronRight", 12));
+      chev2.addEventListener("click", async (evt) => {
         evt.stopPropagation();
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
         if (res.state) ctx.applyState(res.state);
       });
-      nativeRow.prepend(chev);
+      lead.appendChild(chev2);
+      nativeRow.prepend(lead);
     }
-    chev.setAttribute("data-collapsed", String(node.collapsed));
-    chev.setAttribute("aria-expanded", String(!node.collapsed));
+    const chev = findDirectChildByClass(lead, CHEVRON_CLASS);
+    if (chev) {
+      chev.setAttribute("data-collapsed", String(node.collapsed));
+      chev.setAttribute("aria-expanded", String(!node.collapsed));
+    }
     let meta = findDirectChildByClass(nativeRow, META_CLASS);
     const needBadge = node.collapsed;
     const needRunningDot = node.collapsed && node.hasRunningDescendant;
@@ -1250,18 +1268,60 @@
       meta.appendChild(badge);
     }
     if (bulkEnabled) {
+      const hoverWrap = markOwned(ctx.doc.createElement("span"));
+      hoverWrap.className = PARENT_HOVER_CLASS;
       const bulkBtn = markOwned(ctx.doc.createElement("button"));
       bulkBtn.type = "button";
       bulkBtn.className = "atk-tree-icon-btn";
-      bulkBtn.title = strings.archiveChildren;
+      bulkBtn.setAttribute("aria-label", strings.archiveChildren);
+      bulkBtn.setAttribute("data-atk-tip", strings.archiveChildren);
       bulkBtn.appendChild(createIcon(ctx.doc, "archive", 12));
       bulkBtn.addEventListener("click", (evt) => {
         evt.stopPropagation();
         const descendants = collectDescendantIds(forest, cid);
         void confirmAndArchive(ctx, bulkBtn, descendants, true);
       });
-      meta.appendChild(bulkBtn);
+      hoverWrap.appendChild(bulkBtn);
+      meta.appendChild(hoverWrap);
     }
+  }
+  function detachNativeParentDecorations(row) {
+    row.classList.remove(PARENT_ROW_CLASS);
+    findDirectChildByClass(row, LEAD_CLASS)?.remove();
+    findDirectChildByClass(row, CHEVRON_CLASS)?.remove();
+    findDirectChildByClass(row, META_CLASS)?.remove();
+  }
+  function createBulkToolbar(ctx) {
+    const strings = ctx.getStrings();
+    const bar = markOwned(ctx.doc.createElement("div"));
+    bar.className = TOOLBAR_CLASS;
+    const makeToolBtn = (iconName, tip, collapsed) => {
+      const btn = markOwned(ctx.doc.createElement("button"));
+      btn.type = "button";
+      btn.className = "atk-tree-tool-btn";
+      btn.setAttribute("data-atk-tip", tip);
+      btn.setAttribute("aria-label", tip);
+      btn.appendChild(createIcon(ctx.doc, iconName, 12));
+      btn.addEventListener("click", async (evt) => {
+        evt.stopPropagation();
+        const curConversations = ctx.host.readConversations(ctx.getStrings().untitled);
+        const curForest = buildConversationForest(
+          curConversations,
+          ctx.getState().lineage,
+          ctx.getState().collapsedIds,
+          ctx.getState().detachedIds
+        );
+        const allParents = Object.values(curForest.byId).filter((n) => n.children.length > 0).map((n) => n.conversation.id);
+        const res = await ctx.rpc.call("setCollapseAll", { parentIds: allParents, collapsed });
+        if (res.state) ctx.applyState(res.state);
+      });
+      return btn;
+    };
+    bar.append(
+      makeToolBtn("expandAll", strings.expandAll, false),
+      makeToolBtn("collapseAll", strings.collapseAll, true)
+    );
+    return bar;
   }
   var sidebarTreeFeature = {
     id: "sidebarTree",
@@ -1290,8 +1350,7 @@
           const cid = getRowConversationId(row);
           const node = cid ? forest.byId[cid] : void 0;
           if (!node || node.parentId !== null || node.children.length === 0) {
-            findDirectChildByClass(row, CHEVRON_CLASS)?.remove();
-            findDirectChildByClass(row, META_CLASS)?.remove();
+            detachNativeParentDecorations(row);
             continue;
           }
           activeParentIdsInList.add(cid);
@@ -1308,6 +1367,7 @@
           const box = markOwned(ctx.doc.createElement("div"));
           box.className = CHILDREN_CLASS;
           box.setAttribute("data-atk-parent-id", cid);
+          box.setAttribute("data-atk-depth", "0");
           box.setAttribute("data-atk-sig", sig);
           box.setAttribute("data-collapsed", String(node.collapsed));
           const inner = ctx.doc.createElement("div");
@@ -1333,56 +1393,48 @@
       const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`);
       if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
         existingToolbar?.remove();
+        for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
+          h.removeAttribute(HEADER_HOST_ATTR);
+        }
         return;
       }
       const firstList = lists[0];
-      if (!existingToolbar && firstList.parentElement) {
-        const bar = markOwned(ctx.doc.createElement("div"));
-        bar.className = TOOLBAR_CLASS;
-        const expandBtn = markOwned(ctx.doc.createElement("button"));
-        expandBtn.type = "button";
-        expandBtn.className = "atk-tree-tool-btn";
-        expandBtn.title = strings.expandAll;
-        expandBtn.append(createIcon(ctx.doc, "expandAll", 12), ctx.doc.createTextNode(strings.expandAll));
-        expandBtn.addEventListener("click", async (evt) => {
-          evt.stopPropagation();
-          const curConversations = ctx.host.readConversations(ctx.getStrings().untitled);
-          const curForest = buildConversationForest(
-            curConversations,
-            ctx.getState().lineage,
-            ctx.getState().collapsedIds,
-            ctx.getState().detachedIds
-          );
-          const allParents = Object.values(curForest.byId).filter((n) => n.children.length > 0).map((n) => n.conversation.id);
-          const res = await ctx.rpc.call("setCollapseAll", { parentIds: allParents, collapsed: false });
-          if (res.state) ctx.applyState(res.state);
-        });
-        const collapseBtn = markOwned(ctx.doc.createElement("button"));
-        collapseBtn.type = "button";
-        collapseBtn.className = "atk-tree-tool-btn";
-        collapseBtn.title = strings.collapseAll;
-        collapseBtn.append(createIcon(ctx.doc, "collapseAll", 12), ctx.doc.createTextNode(strings.collapseAll));
-        collapseBtn.addEventListener("click", async (evt) => {
-          evt.stopPropagation();
-          const curConversations = ctx.host.readConversations(ctx.getStrings().untitled);
-          const curForest = buildConversationForest(
-            curConversations,
-            ctx.getState().lineage,
-            ctx.getState().collapsedIds,
-            ctx.getState().detachedIds
-          );
-          const allParents = Object.values(curForest.byId).filter((n) => n.children.length > 0).map((n) => n.conversation.id);
-          const res = await ctx.rpc.call("setCollapseAll", { parentIds: allParents, collapsed: true });
-          if (res.state) ctx.applyState(res.state);
-        });
-        bar.append(expandBtn, collapseBtn);
+      const prevEl = firstList.previousElementSibling;
+      const headerHost = prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) ? prevEl : null;
+      if (existingToolbar) {
+        if (headerHost && existingToolbar.parentElement !== headerHost) {
+          headerHost.setAttribute(HEADER_HOST_ATTR, "1");
+          headerHost.appendChild(existingToolbar);
+        }
+        const buttons = existingToolbar.querySelectorAll(".atk-tree-tool-btn");
+        if (buttons[0]) {
+          buttons[0].setAttribute("data-atk-tip", strings.expandAll);
+          buttons[0].setAttribute("aria-label", strings.expandAll);
+        }
+        if (buttons[1]) {
+          buttons[1].setAttribute("data-atk-tip", strings.collapseAll);
+          buttons[1].setAttribute("aria-label", strings.collapseAll);
+        }
+        return;
+      }
+      const bar = createBulkToolbar(ctx);
+      if (headerHost) {
+        headerHost.setAttribute(HEADER_HOST_ATTR, "1");
+        headerHost.appendChild(bar);
+      } else if (firstList.parentElement) {
         firstList.before(bar);
       }
     },
     unmount(ctx) {
       ctx.doc.getElementById(HIDE_STYLE_ID)?.remove();
+      for (const row of ctx.doc.querySelectorAll(`.${PARENT_ROW_CLASS}`)) {
+        row.classList.remove(PARENT_ROW_CLASS);
+      }
+      for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
+        h.removeAttribute(HEADER_HOST_ATTR);
+      }
       for (const el of ctx.doc.querySelectorAll(
-        `.${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`
+        `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`
       )) {
         el.remove();
       }
@@ -1538,13 +1590,13 @@
         }
         const bm = bookmarkedTurns.get(turnIndex);
         const isSaved = Boolean(bm);
+        const tip = isSaved && bm ? `${bm.label} \u2014 ${strings.bookmarkRemove}` : strings.bookmarkTooltip;
         btn.setAttribute("data-atk-turn", String(turnIndex));
         btn.classList.toggle("is-active", isSaved);
         btn.setAttribute("aria-pressed", String(isSaved));
-        btn.setAttribute(
-          "title",
-          isSaved && bm ? `${bm.label} \u2014 ${strings.bookmarkRemove}` : strings.bookmarkTooltip
-        );
+        btn.setAttribute("data-atk-tip", tip);
+        btn.setAttribute("aria-label", tip);
+        btn.removeAttribute("title");
         const curKind = btn.getAttribute("data-atk-icon");
         const wantKind = isSaved ? "bookmarkFilled" : "bookmark";
         if (curKind !== wantKind) {
@@ -1596,27 +1648,12 @@
 
   // src/ui/features/turn-fork.ts
   var FORK_BTN_CLASS = "atk-turn-fork-btn";
-  var CUT_LINE_CLASS = "atk-cut-line";
-  function removeCutLine(responseEl) {
-    responseEl.removeAttribute("data-atk-cut-preview");
-  }
-  function ensureCutLine(doc, responseEl, label) {
-    let cut = findDirectChildByClass(responseEl, CUT_LINE_CLASS);
-    if (!cut) {
-      cut = markOwned(doc.createElement("div"));
-      cut.className = CUT_LINE_CLASS;
-      const leftRule = doc.createElement("hr");
-      leftRule.className = "atk-cut-line-rule";
-      const badge = doc.createElement("span");
-      badge.className = "atk-cut-line-badge";
-      const rightRule = doc.createElement("hr");
-      rightRule.className = "atk-cut-line-rule";
-      cut.append(leftRule, badge, rightRule);
-      responseEl.appendChild(cut);
-    }
-    const badgeEl = cut.querySelector(".atk-cut-line-badge");
-    if (badgeEl && badgeEl.textContent !== label) {
-      badgeEl.textContent = label;
+  var HOVER_ATTR = "data-atk-fork-hover";
+  function setBarForkHover(bar, active) {
+    if (active) {
+      bar.setAttribute(HOVER_ATTR, "1");
+    } else {
+      bar.removeAttribute(HOVER_ATTR);
     }
   }
   async function performFork(ctx, btn, turnIndex, askCustomTitle) {
@@ -1669,7 +1706,7 @@
       if (!convView) return;
       const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
       const strings = ctx.getStrings();
-      const showCut = ctx.getState().settings.showHoverCutLine;
+      const showHairline = ctx.getState().settings.showHoverCutLine;
       for (let i = 0; i < responses.length; i++) {
         const responseEl = responses[i];
         const turnIndex = i + 1;
@@ -1677,9 +1714,9 @@
         const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc);
         const existingBtn = responseEl.querySelector(`.${FORK_BTN_CLASS}`);
         if (streaming) {
+          const parentBar = existingBtn?.parentElement;
           existingBtn?.remove();
-          findDirectChildByClass(responseEl, CUT_LINE_CLASS)?.remove();
-          removeCutLine(responseEl);
+          if (parentBar) setBarForkHover(parentBar, false);
           pruneEmptyTurnActionBar(responseEl);
           continue;
         }
@@ -1694,19 +1731,13 @@
           label.className = "atk-fork-btn-label";
           btn.append(icon, label);
           btn.addEventListener("mouseenter", () => {
-            if (!ctx.getState().settings.showHoverCutLine) return;
-            const t = Number(btn?.getAttribute("data-atk-turn") || "1");
-            ensureCutLine(ctx.doc, responseEl, ctx.getStrings().cutLineLabel(t));
-            responseEl.setAttribute("data-atk-cut-preview", "1");
+            if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true);
           });
-          btn.addEventListener("mouseleave", () => removeCutLine(responseEl));
+          btn.addEventListener("mouseleave", () => setBarForkHover(bar, false));
           btn.addEventListener("focus", () => {
-            if (!ctx.getState().settings.showHoverCutLine) return;
-            const t = Number(btn?.getAttribute("data-atk-turn") || "1");
-            ensureCutLine(ctx.doc, responseEl, ctx.getStrings().cutLineLabel(t));
-            responseEl.setAttribute("data-atk-cut-preview", "1");
+            if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true);
           });
-          btn.addEventListener("blur", () => removeCutLine(responseEl));
+          btn.addEventListener("blur", () => setBarForkHover(bar, false));
           btn.addEventListener("click", (evt) => {
             evt.stopPropagation();
             const t = Number(btn?.getAttribute("data-atk-turn") || "1");
@@ -1714,22 +1745,23 @@
           });
           bar.prepend(btn);
         }
+        const tip = strings.forkTip(turnIndex);
         btn.setAttribute("data-atk-turn", String(turnIndex));
-        btn.setAttribute("title", strings.forkTooltip);
-        btn.setAttribute("aria-label", `${strings.forkBtn} #${turnIndex}`);
+        btn.setAttribute("data-atk-tip", tip);
+        btn.setAttribute("aria-label", tip);
+        btn.removeAttribute("title");
         const labelSpan = btn.querySelector(".atk-fork-btn-label");
         if (labelSpan && labelSpan.textContent !== strings.forkBtn) {
           labelSpan.textContent = strings.forkBtn;
         }
-        if (!showCut) {
-          removeCutLine(responseEl);
+        if (!showHairline) {
+          setBarForkHover(bar, false);
         }
       }
     },
     unmount(ctx) {
-      for (const cut of ctx.doc.querySelectorAll(`.${CUT_LINE_CLASS}`)) cut.remove();
-      for (const el of ctx.doc.querySelectorAll("[data-atk-cut-preview]")) {
-        el.removeAttribute("data-atk-cut-preview");
+      for (const bar of ctx.doc.querySelectorAll(`[${HOVER_ATTR}]`)) {
+        bar.removeAttribute(HOVER_ATTR);
       }
       for (const btn of ctx.doc.querySelectorAll(`.${FORK_BTN_CLASS}`)) {
         const responseEl = btn.closest(".atk-turn-bar")?.parentElement;
@@ -1742,8 +1774,7 @@
   // src/ui/i18n.ts
   var ZH_STRINGS = {
     forkBtn: "\u5206\u53C9",
-    forkTooltip: "\u4ECE\u6B64\u5904\u5206\u53C9\u65B0\u5206\u652F (Shift+\u70B9\u51FB\u81EA\u5B9A\u4E49\u540D\u79F0)",
-    cutLineLabel: (turn) => `\u5728\u6B64\u5904\u5206\u53C9 \xB7 \u7EE7\u627F\u4EE5\u4E0A ${turn} \u8F6E\u4E0A\u4E0B\u6587`,
+    forkTip: (turn) => `\u4ECE\u7B2C ${turn} \u8F6E\u5206\u53C9 \xB7 Shift \u81EA\u5B9A\u4E49\u540D\u79F0`,
     forking: "\u6B63\u5728\u5206\u53C9...",
     forkSuccess: (title, turn) => `\u5DF2\u4ECE\u7B2C ${turn} \u8F6E\u5206\u53C9\u51FA\u300C${title}\u300D`,
     forkFailed: (err) => `\u5206\u53C9\u5931\u8D25\uFF1A${err}`,
@@ -1753,7 +1784,7 @@
     cancel: "\u53D6\u6D88",
     bookmarkAdd: "\u6536\u85CF\u672C\u8F6E",
     bookmarkRemove: "\u53D6\u6D88\u6536\u85CF",
-    bookmarkTooltip: "\u6536\u85CF\u5173\u952E\u56DE\u590D (Shift+\u70B9\u51FB\u81EA\u5B9A\u4E49\u5907\u6CE8)",
+    bookmarkTooltip: "\u6536\u85CF\u6B64\u56DE\u590D \xB7 Shift \u52A0\u5907\u6CE8",
     bookmarkCustomTitle: "\u7F16\u8F91\u8F6E\u6B21\u4E66\u7B7E\u5907\u6CE8",
     bookmarkCustomPlaceholder: "\u4F8B\u5982\uFF1A\u65B9\u6848\u5B9A\u7A3F / \u6027\u80FD\u57FA\u51C6...",
     bookmarkPill: (count) => `${count} \u5904\u4E66\u7B7E`,
@@ -1780,8 +1811,7 @@
   };
   var EN_STRINGS = {
     forkBtn: "Fork",
-    forkTooltip: "Fork from this response (Shift+Click to name)",
-    cutLineLabel: (turn) => `Fork here \xB7 inherit ${turn} turn(s)`,
+    forkTip: (turn) => `Fork from Turn #${turn} \xB7 Shift to name`,
     forking: "Forking...",
     forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
     forkFailed: (err) => `Fork failed: ${err}`,
@@ -1791,7 +1821,7 @@
     cancel: "Cancel",
     bookmarkAdd: "Bookmark",
     bookmarkRemove: "Remove bookmark",
-    bookmarkTooltip: "Bookmark turn (Shift+Click to label)",
+    bookmarkTooltip: "Bookmark reply \xB7 Shift to label",
     bookmarkCustomTitle: "Bookmark Label",
     bookmarkCustomPlaceholder: "e.g., Final design / Benchmark...",
     bookmarkPill: (count) => `${count} bookmark${count > 1 ? "s" : ""}`,
@@ -1885,7 +1915,837 @@
   }
 
   // src/ui/styles.css
-  var styles_default = '/* Antigravity Thread Kit \u2014 \u8F7B\u91CF\u8DE8\u7AEF\u539F\u751F\u53D8\u91CF\u6837\u5F0F\uFF08\u524D\u7F00 .atk-* \u5B8C\u5168\u9694\u79BB\uFF09 */\n\n.atk-icon {\n  display: inline-block;\n  flex-shrink: 0;\n  vertical-align: middle;\n}\n\n/* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u60AC\u505C\u5206\u53C9\u5206\u5272\u7EBF \u2500\u2500 */\n.atk-turn-bar {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 4px;\n  min-height: 24px;\n  margin-top: 4px;\n  padding: 2px 4px;\n  opacity: 0.72;\n  transition: opacity 140ms ease;\n}\n\n[data-testid="agent-response"]:hover > .atk-turn-bar,\n[data-testid="agent-response"]:focus-within > .atk-turn-bar,\n.atk-turn-bar:hover,\n.atk-turn-bar:focus-within,\n[data-testid="agent-response"]:last-of-type > .atk-turn-bar {\n  opacity: 1;\n}\n\n.atk-action-btn {\n  appearance: none;\n  border: 1px solid transparent;\n  background: transparent;\n  color: var(--muted-foreground, #8e95a2);\n  height: 24px;\n  padding: 0 7px;\n  border-radius: 6px;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  font-size: 11.5px;\n  font-weight: 500;\n  line-height: 1;\n  cursor: pointer;\n  user-select: none;\n  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;\n}\n\n.atk-action-btn:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);\n  color: var(--foreground, #f3f4f6);\n}\n\n.atk-action-btn:focus-visible {\n  outline: 2px solid color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);\n  outline-offset: 1px;\n}\n\n.atk-action-btn.is-active {\n  color: var(--primary, #4f7df3);\n  background: color-mix(in srgb, var(--primary, #4f7df3) 12%, transparent);\n}\n\n.atk-action-btn:disabled {\n  opacity: 0.5;\n  cursor: progress;\n}\n\n.atk-cut-line {\n  display: none;\n  align-items: center;\n  gap: 8px;\n  margin: 4px 4px 2px;\n  pointer-events: none;\n  user-select: none;\n}\n\n[data-atk-cut-preview="1"] > .atk-cut-line {\n  display: flex;\n}\n\n.atk-cut-line-rule {\n  flex: 1 1 auto;\n  height: 1px;\n  border: 0;\n  background: repeating-linear-gradient(\n    90deg,\n    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 0 5px,\n    transparent 5px 10px\n  );\n}\n\n.atk-cut-line-badge {\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  font-size: 11px;\n  font-weight: 500;\n  color: var(--primary, #4f7df3);\n  background: color-mix(in srgb, var(--primary, #4f7df3) 10%, var(--background, #111318));\n  border: 1px solid color-mix(in srgb, var(--primary, #4f7df3) 32%, transparent);\n  border-radius: 999px;\n  padding: 2px 8px;\n  white-space: nowrap;\n}\n\n.atk-turn-flash {\n  animation: atk-turn-highlight 1.3s ease-out;\n}\n\n@keyframes atk-turn-highlight {\n  0% {\n    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #4f7df3) 65%, transparent);\n    border-radius: 10px;\n  }\n  100% {\n    box-shadow: 0 0 0 0 transparent;\n    border-radius: 10px;\n  }\n}\n\n/* \u2500\u2500 2. \u5BF9\u8BDD\u9876\u680F\u5171\u4EAB\u6761\uFF1A\u5206\u652F\u9762\u5305\u5C51 + \u4E66\u7B7E\u5FEB\u8DF3 \u2500\u2500 */\n.atk-top-strip {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  min-height: 34px;\n  padding: 4px 12px;\n  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));\n  background: color-mix(in srgb, var(--background, #111318) 92%, var(--secondary, #1e222a));\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  font-size: 12px;\n  flex-shrink: 0;\n  box-sizing: border-box;\n}\n\n.atk-top-strip-left {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  min-width: 0;\n  flex: 1 1 auto;\n  overflow-x: auto;\n  scrollbar-width: thin;\n}\n\n.atk-top-strip-right {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-shrink: 0;\n}\n\n.atk-crumb-parent {\n  appearance: none;\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));\n  background: transparent;\n  color: var(--secondary-foreground, #cbd5e1);\n  height: 22px;\n  padding: 0 8px;\n  border-radius: 6px;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  max-width: 180px;\n  font-size: 11.5px;\n  font-family: inherit;\n  cursor: pointer;\n  flex-shrink: 0;\n}\n\n.atk-crumb-parent:hover {\n  background: color-mix(in srgb, var(--foreground, #fff) 7%, transparent);\n  color: var(--foreground, #fff);\n}\n\n.atk-crumb-parent-label {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.atk-crumb-sep {\n  color: var(--muted-foreground, #64748b);\n  opacity: 0.6;\n  flex-shrink: 0;\n  user-select: none;\n}\n\n.atk-crumb-pills {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  min-width: 0;\n}\n\n.atk-branch-pill {\n  appearance: none;\n  border: 1px solid transparent;\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent);\n  color: var(--muted-foreground, #94a3b8);\n  height: 22px;\n  padding: 0 8px;\n  border-radius: 999px;\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  max-width: 170px;\n  font-size: 11.5px;\n  font-family: inherit;\n  cursor: pointer;\n  white-space: nowrap;\n  flex-shrink: 0;\n  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;\n}\n\n.atk-branch-pill:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);\n  color: var(--foreground, #f8fafc);\n}\n\n.atk-branch-pill.is-current {\n  background: color-mix(in srgb, var(--primary, #4f7df3) 16%, transparent);\n  border-color: color-mix(in srgb, var(--primary, #4f7df3) 40%, transparent);\n  color: var(--foreground, #f8fafc);\n  font-weight: 600;\n}\n\n.atk-branch-pill-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.atk-bookmark-summary-btn {\n  appearance: none;\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));\n  background: transparent;\n  color: var(--secondary-foreground, #cbd5e1);\n  height: 22px;\n  padding: 0 8px;\n  border-radius: 999px;\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  font-size: 11.5px;\n  font-family: inherit;\n  cursor: pointer;\n}\n\n.atk-bookmark-summary-btn:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);\n  color: var(--foreground, #f8fafc);\n}\n\n/* \u2500\u2500 3. \u5DE6\u4FA7\u591A\u7EA7\u53EF\u6298\u53E0\u5206\u652F\u76EE\u5F55\u6811 \u2500\u2500 */\n.atk-tree-toolbar {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 2px;\n  padding: 0 6px 2px;\n  margin-bottom: 2px;\n}\n\n.atk-tree-tool-btn {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--muted-foreground, #94a3b8);\n  height: 20px;\n  padding: 0 6px;\n  border-radius: 5px;\n  display: inline-flex;\n  align-items: center;\n  gap: 3px;\n  font-size: 11px;\n  font-family: var(--font-sans, system-ui, sans-serif);\n  cursor: pointer;\n}\n\n.atk-tree-tool-btn:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);\n  color: var(--foreground, #f8fafc);\n}\n\n.atk-tree-chevron {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--muted-foreground, #94a3b8);\n  width: 16px;\n  height: 16px;\n  padding: 0;\n  margin-right: 4px;\n  border-radius: 4px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  cursor: pointer;\n  flex-shrink: 0;\n  transform: rotate(90deg);\n  transition: transform 150ms ease, background-color 120ms ease, color 120ms ease;\n}\n\n.atk-tree-chevron[data-collapsed="true"] {\n  transform: rotate(0deg);\n}\n\n.atk-tree-chevron:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);\n  color: var(--foreground, #f8fafc);\n}\n\n.atk-tree-parent-meta {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  margin-left: 4px;\n  flex-shrink: 0;\n}\n\n.atk-branch-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  padding: 1px 5px;\n  border-radius: 999px;\n  font-size: 10.5px;\n  font-weight: 500;\n  font-variant-numeric: tabular-nums;\n  color: var(--muted-foreground, #94a3b8);\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);\n}\n\n.atk-running-dot {\n  width: 6px;\n  height: 6px;\n  border-radius: 999px;\n  background: var(--primary, #4f7df3);\n  display: inline-block;\n  flex-shrink: 0;\n  animation: atk-pulse 1.4s ease-in-out infinite;\n}\n\n@keyframes atk-pulse {\n  0%, 100% {\n    opacity: 0.45;\n    transform: scale(0.9);\n  }\n  50% {\n    opacity: 1;\n    transform: scale(1.1);\n  }\n}\n\n.atk-tree-children {\n  display: grid;\n  grid-template-rows: 1fr;\n  opacity: 1;\n  transition: grid-template-rows 160ms ease, opacity 140ms ease;\n}\n\n.atk-tree-children[data-collapsed="true"] {\n  grid-template-rows: 0fr;\n  opacity: 0;\n  pointer-events: none;\n}\n\n.atk-tree-children-inner {\n  overflow: hidden;\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n}\n\n.atk-tree-row {\n  position: relative;\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  min-height: 28px;\n  padding-top: 3px;\n  padding-bottom: 3px;\n  padding-right: 6px;\n  border-radius: 8px;\n  cursor: pointer;\n  user-select: none;\n  color: var(--secondary-foreground, #cbd5e1);\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  font-size: 12.5px;\n  transition: background-color 120ms ease, color 120ms ease;\n}\n\n.atk-tree-row:hover {\n  background: var(--sidebar-muted, color-mix(in srgb, var(--foreground, #fff) 6%, transparent));\n  color: var(--foreground, #f8fafc);\n}\n\n.atk-tree-row[data-selected="true"] {\n  background: var(--sidebar-secondary, color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent));\n  color: var(--foreground, #f8fafc);\n  font-weight: 500;\n}\n\n.atk-tree-guide {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  width: 1px;\n  background: var(--border, rgba(148, 163, 184, 0.2));\n  pointer-events: none;\n}\n\n.atk-tree-row-title {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.atk-tree-turn-tag {\n  font-size: 10.5px;\n  color: var(--muted-foreground, #94a3b8);\n  opacity: 0.78;\n  flex-shrink: 0;\n  font-variant-numeric: tabular-nums;\n}\n\n.atk-tree-row-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  opacity: 0;\n  pointer-events: none;\n  flex-shrink: 0;\n  transition: opacity 120ms ease;\n}\n\n.atk-tree-row:hover .atk-tree-row-actions,\n.atk-tree-row:focus-within .atk-tree-row-actions {\n  opacity: 1;\n  pointer-events: auto;\n}\n\n.atk-tree-icon-btn {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--muted-foreground, #94a3b8);\n  width: 20px;\n  height: 20px;\n  padding: 0;\n  border-radius: 5px;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  cursor: pointer;\n}\n\n.atk-tree-icon-btn:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);\n  color: var(--foreground, #f8fafc);\n}\n\n/* \u2500\u2500 4. Portal \u6D6E\u5C42\uFF1AToast & Popover \u2500\u2500 */\n.atk-portal {\n  position: fixed;\n  inset: 0;\n  pointer-events: none;\n  z-index: 2147483640;\n}\n\n.atk-toast {\n  position: fixed;\n  right: 18px;\n  bottom: 18px;\n  pointer-events: auto;\n  max-width: min(360px, calc(100vw - 36px));\n  padding: 8px 13px;\n  border-radius: 10px;\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  font-size: 12.5px;\n  font-weight: 500;\n  color: var(--foreground, #f8fafc);\n  background: var(--card, #181b22);\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.25));\n  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);\n}\n\n.atk-toast[data-tone="error"] {\n  border-color: rgba(239, 68, 68, 0.55);\n}\n\n.atk-toast[data-tone="success"] {\n  border-color: color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);\n}\n\n.atk-popover {\n  position: fixed;\n  pointer-events: auto;\n  min-width: 220px;\n  max-width: 320px;\n  padding: 6px;\n  border-radius: 12px;\n  background: var(--card, #181b22);\n  color: var(--foreground, #f8fafc);\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));\n  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);\n  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);\n  box-sizing: border-box;\n}\n\n.atk-popover-form {\n  padding: 12px;\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n}\n\n.atk-popover-title {\n  font-size: 13px;\n  font-weight: 600;\n}\n\n.atk-popover-desc {\n  font-size: 12px;\n  color: var(--muted-foreground, #94a3b8);\n  line-height: 1.45;\n}\n\n.atk-input {\n  width: 100%;\n  height: 32px;\n  padding: 0 10px;\n  border-radius: 8px;\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.26));\n  background: var(--background, #0f1116);\n  color: var(--foreground, #f8fafc);\n  font-size: 12.5px;\n  font-family: inherit;\n  outline: none;\n  box-sizing: border-box;\n}\n\n.atk-input:focus {\n  border-color: var(--primary, #4f7df3);\n}\n\n.atk-popover-actions {\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  gap: 6px;\n}\n\n.atk-btn {\n  appearance: none;\n  height: 28px;\n  padding: 0 11px;\n  border-radius: 7px;\n  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));\n  background: transparent;\n  color: var(--secondary-foreground, #cbd5e1);\n  font-size: 12px;\n  font-weight: 500;\n  font-family: inherit;\n  cursor: pointer;\n}\n\n.atk-btn:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);\n}\n\n.atk-btn-primary {\n  border-color: transparent;\n  background: var(--primary, #4f7df3);\n  color: #ffffff;\n}\n\n.atk-btn-danger {\n  border-color: transparent;\n  background: #dc2626;\n  color: #ffffff;\n}\n\n.atk-menu {\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n.atk-menu-item {\n  appearance: none;\n  border: 0;\n  background: transparent;\n  color: var(--foreground, #f8fafc);\n  padding: 6px 10px;\n  border-radius: 7px;\n  text-align: left;\n  font-size: 12.5px;\n  font-family: inherit;\n  cursor: pointer;\n}\n\n.atk-menu-item:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);\n}\n\n.atk-menu-item.is-danger {\n  color: #f87171;\n}\n\n.atk-bm-list {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  max-height: 260px;\n  overflow-y: auto;\n}\n\n.atk-bm-item {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 6px 8px;\n  border-radius: 8px;\n}\n\n.atk-bm-item:hover {\n  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);\n}\n\n.atk-bm-info {\n  min-width: 0;\n  flex: 1 1 auto;\n}\n\n.atk-bm-label {\n  font-size: 12px;\n  font-weight: 600;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.atk-bm-excerpt {\n  font-size: 11px;\n  color: var(--muted-foreground, #94a3b8);\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.atk-bm-actions {\n  display: inline-flex;\n  align-items: center;\n  gap: 4px;\n  flex-shrink: 0;\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .atk-tree-children,\n  .atk-tree-chevron,\n  .atk-running-dot,\n  .atk-turn-flash {\n    animation: none !important;\n    transition: none !important;\n  }\n}\n';
+  var styles_default = `/* Antigravity Thread Kit \u2014 \u8F7B\u91CF\u8DE8\u7AEF\u539F\u751F\u53D8\u91CF\u6837\u5F0F\uFF08\u524D\u7F00 .atk-* \u5B8C\u5168\u9694\u79BB\uFF09 */
+
+:root {
+  --atk-tree-line: color-mix(in srgb, var(--foreground, #94a3b8) 14%, transparent);
+}
+
+.atk-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+/* \u2500\u2500 0. \u7EDF\u4E00\u8F7B\u91CF\u60AC\u6D6E\u63D0\u793A\u6C14\u6CE1\uFF08\u66FF\u4EE3\u539F\u751F\u767D\u5E95 title\uFF0C\u7EDD\u4E0D\u6324\u5360\u5E03\u5C40\uFF09 \u2500\u2500 */
+.atk-action-btn[data-atk-tip],
+.atk-tree-tool-btn[data-atk-tip],
+.atk-tree-icon-btn[data-atk-tip] {
+  position: relative;
+}
+
+.atk-action-btn[data-atk-tip]::after,
+.atk-tree-tool-btn[data-atk-tip]::after,
+.atk-tree-icon-btn[data-atk-tip]::after {
+  content: attr(data-atk-tip);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--card, #1a1f29);
+  color: var(--foreground, #eef2f7);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  opacity: 0;
+  transform: translateY(2px);
+  pointer-events: none;
+  z-index: 2147483630;
+  transition: opacity 110ms ease, transform 110ms ease;
+}
+
+/* \u4FA7\u680F\u9876\u90E8\u6309\u94AE\u7684\u63D0\u793A\u5411\u4E0B\u5C55\u5F00\uFF0C\u907F\u514D\u88AB\u4FA7\u680F\u9876\u8FB9\u88C1\u5207 */
+.atk-tree-tool-btn[data-atk-tip]::after {
+  bottom: auto;
+  top: calc(100% + 6px);
+  transform: translateY(-2px);
+}
+
+.atk-action-btn[data-atk-tip]:hover::after,
+.atk-action-btn[data-atk-tip]:focus-visible::after,
+.atk-tree-tool-btn[data-atk-tip]:hover::after,
+.atk-tree-tool-btn[data-atk-tip]:focus-visible::after,
+.atk-tree-icon-btn[data-atk-tip]:hover::after,
+.atk-tree-icon-btn[data-atk-tip]:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u96F6\u4F4D\u79FB\u60AC\u505C\u53CD\u9988 \u2500\u2500 */
+.atk-turn-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 24px;
+  margin-top: 4px;
+  padding: 2px 4px 4px;
+  opacity: 0.72;
+  transition: opacity 140ms ease;
+}
+
+[data-testid="agent-response"]:hover > .atk-turn-bar,
+[data-testid="agent-response"]:focus-within > .atk-turn-bar,
+.atk-turn-bar:hover,
+.atk-turn-bar:focus-within,
+[data-testid="agent-response"]:last-of-type > .atk-turn-bar {
+  opacity: 1;
+}
+
+/* \u60AC\u505C\u5206\u53C9\u6309\u94AE\u65F6\u5E95\u7F18\u6D6E\u73B0 1px \u6E10\u53D8\u5FAE\u7EC6\u7EBF\uFF0C\u7EDD\u5BF9\u5B9A\u4F4D\u96F6\u5E03\u5C40\u6296\u52A8 */
+.atk-turn-bar::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 30%,
+    color-mix(in srgb, var(--primary, #4f7df3) 80%, transparent) 85%,
+    transparent
+  );
+  opacity: 0;
+  transform: scaleX(0.92);
+  transform-origin: right center;
+  transition: opacity 140ms ease, transform 160ms ease;
+}
+
+.atk-turn-bar[data-atk-fork-hover="1"]::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+
+.atk-action-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-foreground, #8e95a2);
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.atk-action-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f3f4f6);
+}
+
+.atk-turn-fork-btn:hover,
+.atk-turn-fork-btn:focus-visible {
+  background: color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent);
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 34%, transparent);
+  color: var(--primary, #6b93ff);
+}
+
+.atk-action-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.atk-action-btn.is-active {
+  color: var(--primary, #4f7df3);
+  background: color-mix(in srgb, var(--primary, #4f7df3) 12%, transparent);
+}
+
+.atk-action-btn:disabled {
+  opacity: 0.5;
+  cursor: progress;
+}
+
+.atk-turn-flash {
+  animation: atk-turn-highlight 1.3s ease-out;
+}
+
+@keyframes atk-turn-highlight {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #4f7df3) 65%, transparent);
+    border-radius: 10px;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    border-radius: 10px;
+  }
+}
+
+/* \u2500\u2500 2. \u5BF9\u8BDD\u9876\u680F\u5171\u4EAB\u6761\uFF1A\u5206\u652F\u9762\u5305\u5C51 + \u4E66\u7B7E\u5FEB\u8DF3 \u2500\u2500 */
+.atk-top-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+  background: color-mix(in srgb, var(--background, #111318) 92%, var(--secondary, #1e222a));
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.atk-top-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.atk-top-strip-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.atk-crumb-parent {
+  appearance: none;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.atk-crumb-parent:hover {
+  background: color-mix(in srgb, var(--foreground, #fff) 7%, transparent);
+  color: var(--foreground, #fff);
+}
+
+.atk-crumb-parent-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-crumb-sep {
+  color: var(--muted-foreground, #64748b);
+  opacity: 0.6;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.atk-crumb-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.atk-branch-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent);
+  color: var(--muted-foreground, #94a3b8);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.atk-branch-pill:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-branch-pill.is-current {
+  background: color-mix(in srgb, var(--primary, #4f7df3) 16%, transparent);
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 40%, transparent);
+  color: var(--foreground, #f8fafc);
+  font-weight: 600;
+}
+
+.atk-branch-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bookmark-summary-btn {
+  appearance: none;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-bookmark-summary-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+/* \u2500\u2500 3. \u5DE6\u4FA7\u591A\u7EA7\u53EF\u6298\u53E0\u5206\u652F\u76EE\u5F55\u6811\uFF08\u5916\u7F6E\u5706\u89D2\u8FDE\u63A5\u7EBF + \u5BF9\u9F50\u524D\u5BFC\u69FD\u4F4D + \u60AC\u505C\u4EA4\u53C9\u64CD\u4F5C\uFF09 \u2500\u2500 */
+[data-atk-header-host="1"] {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px;
+}
+
+.atk-tree-toolbar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.atk-tree-tool-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.atk-tree-tool-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-lead {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.atk-tree-leaf-icon {
+  color: var(--muted-foreground, #94a3b8);
+  opacity: 0.48;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.atk-tree-row:hover .atk-tree-leaf-icon,
+.atk-tree-row[data-selected="true"] .atk-tree-leaf-icon {
+  opacity: 0.9;
+  color: var(--primary, #6b93ff);
+}
+
+.atk-tree-chevron {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transform: rotate(90deg);
+  transition: transform 150ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.atk-tree-chevron[data-collapsed="true"] {
+  transform: rotate(0deg);
+}
+
+.atk-tree-chevron:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-parent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.atk-tree-parent-hover-actions {
+  display: inline-flex;
+  align-items: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.atk-tree-parent-row:hover .atk-tree-parent-hover-actions,
+.atk-tree-parent-row:focus-within .atk-tree-parent-hover-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.atk-branch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #94a3b8);
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);
+}
+
+.atk-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--primary, #4f7df3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #4f7df3) 24%, transparent);
+  display: inline-block;
+  flex-shrink: 0;
+  animation: atk-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes atk-pulse {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+}
+
+.atk-tree-children {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  padding-left: 25px;
+  transition: grid-template-rows 160ms ease, opacity 140ms ease;
+}
+
+.atk-tree-children[data-atk-depth="0"] {
+  padding-left: 15px;
+}
+
+.atk-tree-children[data-atk-depth="4"] {
+  padding-left: 6px;
+}
+
+.atk-tree-children[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.atk-tree-children-inner {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* \u5916\u7F6E\u6811\u5F62\u8FDE\u63A5\u7EBF\uFF1A\u5B8C\u5168\u5728\u9009\u4E2D\u6001\u9AD8\u4EAE\u80F6\u56CA\u5DE6\u4FA7\u901A\u9053\u7ED8\u5236\uFF0C\u7EDD\u4E0D\u5207\u5272\u9009\u4E2D\u80CC\u666F */
+.atk-tree-branch-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.atk-tree-branch-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--atk-tree-line) 0 9px,
+    transparent 9px 15px,
+    var(--atk-tree-line) 15px 100%
+  );
+}
+
+.atk-tree-branch-item:last-child::before {
+  bottom: auto;
+  height: 9px;
+  background: var(--atk-tree-line);
+}
+
+.atk-tree-branch-item::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 9px;
+  width: 10px;
+  height: 6px;
+  border-left: 1px solid var(--atk-tree-line);
+  border-bottom: 1px solid var(--atk-tree-line);
+  border-bottom-left-radius: 6px;
+  pointer-events: none;
+}
+
+.atk-tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin-left: 12px;
+  margin-top: 1px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--secondary-foreground, #cbd5e1);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12.5px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.atk-tree-row:hover {
+  background: var(--sidebar-muted, color-mix(in srgb, var(--foreground, #fff) 6%, transparent));
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-row[data-selected="true"] {
+  background: var(--sidebar-secondary, color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent));
+  color: var(--foreground, #f8fafc);
+  font-weight: 500;
+}
+
+.atk-tree-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-tree-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  transition: opacity 110ms ease;
+}
+
+.atk-tree-turn-tag {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);
+  font-size: 10.5px;
+  color: var(--muted-foreground, #94a3b8);
+  opacity: 0.85;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+/* \u60AC\u505C\u64CD\u4F5C\u6309\u94AE\u53E0\u653E\u5728\u53F3\u4FA7\u540C\u4F4D\u7F6E\u5E76\u4E0E\u5143\u4FE1\u606F\u4EA4\u53C9\u6DE1\u5165\uFF0C\u6807\u9898\u5BBD\u5EA6\u4FDD\u6301\u96F6\u6296\u52A8 */
+.atk-tree-row-actions {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease;
+}
+
+.atk-tree-row:hover .atk-tree-row-meta,
+.atk-tree-row:focus-within .atk-tree-row-meta {
+  opacity: 0;
+}
+
+.atk-tree-row:hover .atk-tree-row-actions,
+.atk-tree-row:focus-within .atk-tree-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.atk-tree-icon-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.atk-tree-icon-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+/* \u2500\u2500 4. Portal \u6D6E\u5C42\uFF1AToast & Popover \u2500\u2500 */
+.atk-portal {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483640;
+}
+
+.atk-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  pointer-events: auto;
+  max-width: min(360px, calc(100vw - 36px));
+  padding: 8px 13px;
+  border-radius: 10px;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--foreground, #f8fafc);
+  background: var(--card, #181b22);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.25));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+.atk-toast[data-tone="error"] {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.atk-toast[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);
+}
+
+.atk-popover {
+  position: fixed;
+  pointer-events: auto;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--card, #181b22);
+  color: var(--foreground, #f8fafc);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  box-sizing: border-box;
+}
+
+.atk-popover-form {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.atk-popover-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.atk-popover-desc {
+  font-size: 12px;
+  color: var(--muted-foreground, #94a3b8);
+  line-height: 1.45;
+}
+
+.atk-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.26));
+  background: var(--background, #0f1116);
+  color: var(--foreground, #f8fafc);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.atk-input:focus {
+  border-color: var(--primary, #4f7df3);
+}
+
+.atk-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.atk-btn {
+  appearance: none;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+}
+
+.atk-btn-primary {
+  border-color: transparent;
+  background: var(--primary, #4f7df3);
+  color: #ffffff;
+}
+
+.atk-btn-danger {
+  border-color: transparent;
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.atk-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.atk-menu-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--foreground, #f8fafc);
+  padding: 6px 10px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-menu-item:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+}
+
+.atk-menu-item.is-danger {
+  color: #f87171;
+}
+
+.atk-bm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.atk-bm-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.atk-bm-item:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);
+}
+
+.atk-bm-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atk-bm-label {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bm-excerpt {
+  font-size: 11px;
+  color: var(--muted-foreground, #94a3b8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atk-tree-children,
+  .atk-tree-chevron,
+  .atk-running-dot,
+  .atk-turn-flash,
+  .atk-turn-bar::after,
+  .atk-action-btn[data-atk-tip]::after,
+  .atk-tree-tool-btn[data-atk-tip]::after,
+  .atk-tree-icon-btn[data-atk-tip]::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+`;
 
   // src/ui/entry.ts
   var STYLE_ID = "agy-thread-kit-styles";

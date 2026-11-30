@@ -14,6 +14,7 @@ function setupWorkspaceDom() {
   doc.body.innerHTML = `
     <div id="app">
       <aside>
+        <div class="sec-title">Conversations</div>
         <div data-testid="conversation-list-sidebar">
           <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="true">
             <span class="truncate">主对话：架构设计</span>
@@ -133,11 +134,16 @@ describe('ui/features end-to-end', () => {
     expect(forkBtns[0].getAttribute('data-atk-turn')).toBe('1')
     expect(forkBtns[1].getAttribute('data-atk-turn')).toBe('2')
 
-    // Hovering first historical fork button triggers cut-line preview
+    // Hovering first historical fork button triggers zero-shift hairline & tooltip (no extra .atk-cut-line row)
     forkBtns[0].dispatchEvent(new happyWin.Event('mouseenter') as unknown as Event)
-    const firstResp = doc.querySelectorAll('[data-testid="agent-response"]')[0]
-    expect(firstResp.getAttribute('data-atk-cut-preview')).toBe('1')
-    expect(firstResp.querySelector('.atk-cut-line-badge')?.textContent).toContain('1')
+    const firstBar = forkBtns[0].parentElement!
+    expect(firstBar.getAttribute('data-atk-fork-hover')).toBe('1')
+    expect(forkBtns[0].getAttribute('data-atk-tip')).toContain('1')
+    expect(forkBtns[0].getAttribute('title')).toBeNull()
+    expect(doc.querySelectorAll('.atk-cut-line')).toHaveLength(0)
+
+    forkBtns[0].dispatchEvent(new happyWin.Event('mouseleave') as unknown as Event)
+    expect(firstBar.getAttribute('data-atk-fork-hover')).toBeNull()
 
     // Clicking first historical fork button forks from turn 1 and navigates
     ;(forkBtns[0] as HTMLButtonElement).click()
@@ -191,15 +197,28 @@ describe('ui/features end-to-end', () => {
 
     runtime.applyState(state)
 
-    // Collapsed parent shows branch count badge (3 descendants) and running-child dot (conv-b2 is running)
+    // Collapsed parent shows branch count badge (3 descendants), running-child dot, and hover-only bulk archive wrapper
     const rootNativeRow = doc.querySelector('[data-cascade-id="conv-root"]')!
+    expect(rootNativeRow.classList.contains('atk-tree-parent-row')).toBe(true)
+    expect(rootNativeRow.querySelector('.atk-tree-lead .atk-tree-chevron')).toBeTruthy()
     expect(rootNativeRow.querySelector('.atk-branch-badge')?.textContent).toContain('3')
     expect(rootNativeRow.querySelector('.atk-tree-parent-meta .atk-running-dot')).toBeTruthy()
+    expect(rootNativeRow.querySelector('.atk-tree-parent-hover-actions .atk-tree-icon-btn')).toBeTruthy()
     expect(doc.getElementById('atk-hide-attached-children-css')?.textContent).toContain('conv-b1a')
 
-    // Nested child row exists inside .atk-tree-children and has grandchild conv-b1a
+    // Bulk Expand/Collapse buttons mount inline inside section header with icon-only data-atk-tip
+    const headerHost = doc.querySelector('.sec-title')!
+    expect(headerHost.getAttribute('data-atk-header-host')).toBe('1')
+    const toolBtns = headerHost.querySelectorAll('.atk-tree-tool-btn')
+    expect(toolBtns).toHaveLength(2)
+    expect(toolBtns[0].textContent).toBe('')
+    expect(toolBtns[0].getAttribute('data-atk-tip')).toBeTruthy()
+
+    // Nested child rows align via .atk-tree-lead (parent gets chevron, leaves get subtle fork icon)
     const treeRows = doc.querySelectorAll('.atk-tree-row')
     expect(treeRows).toHaveLength(3)
+    expect(doc.querySelectorAll('.atk-tree-row .atk-tree-lead')).toHaveLength(3)
+    expect(doc.querySelectorAll('.atk-tree-row .atk-tree-leaf-icon')).toHaveLength(2)
 
     // Top breadcrumb strip shows root + child pills and navigates on click
     const branchPills = doc.querySelectorAll('.atk-breadcrumb-inner .atk-branch-pill')

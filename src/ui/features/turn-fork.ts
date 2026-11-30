@@ -2,7 +2,6 @@ import { ensureTurnActionBar, pruneEmptyTurnActionBar } from '../components/slot
 import { markOwned } from '../host-bridge.ts'
 import { createIcon } from '../icons.ts'
 import {
-  findDirectChildByClass,
   findPrimaryConversationView,
   HOST_SELECTORS,
   isAgentResponseStreaming,
@@ -11,29 +10,13 @@ import {
 import type { FeatureModule, UiContext } from './types.ts'
 
 const FORK_BTN_CLASS = 'atk-turn-fork-btn'
-const CUT_LINE_CLASS = 'atk-cut-line'
+const HOVER_ATTR = 'data-atk-fork-hover'
 
-function removeCutLine(responseEl: Element): void {
-  responseEl.removeAttribute('data-atk-cut-preview')
-}
-
-function ensureCutLine(doc: Document, responseEl: Element, label: string): void {
-  let cut = findDirectChildByClass(responseEl, CUT_LINE_CLASS)
-  if (!cut) {
-    cut = markOwned(doc.createElement('div'))
-    cut.className = CUT_LINE_CLASS
-    const leftRule = doc.createElement('hr')
-    leftRule.className = 'atk-cut-line-rule'
-    const badge = doc.createElement('span')
-    badge.className = 'atk-cut-line-badge'
-    const rightRule = doc.createElement('hr')
-    rightRule.className = 'atk-cut-line-rule'
-    cut.append(leftRule, badge, rightRule)
-    responseEl.appendChild(cut)
-  }
-  const badgeEl = cut.querySelector('.atk-cut-line-badge')
-  if (badgeEl && badgeEl.textContent !== label) {
-    badgeEl.textContent = label
+function setBarForkHover(bar: Element, active: boolean): void {
+  if (active) {
+    bar.setAttribute(HOVER_ATTR, '1')
+  } else {
+    bar.removeAttribute(HOVER_ATTR)
   }
 }
 
@@ -98,7 +81,7 @@ export const turnForkFeature: FeatureModule = {
 
     const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
     const strings = ctx.getStrings()
-    const showCut = ctx.getState().settings.showHoverCutLine
+    const showHairline = ctx.getState().settings.showHoverCutLine
 
     for (let i = 0; i < responses.length; i++) {
       const responseEl = responses[i]
@@ -108,9 +91,9 @@ export const turnForkFeature: FeatureModule = {
 
       const existingBtn = responseEl.querySelector(`.${FORK_BTN_CLASS}`)
       if (streaming) {
+        const parentBar = existingBtn?.parentElement
         existingBtn?.remove()
-        findDirectChildByClass(responseEl, CUT_LINE_CLASS)?.remove()
-        removeCutLine(responseEl)
+        if (parentBar) setBarForkHover(parentBar, false)
         pruneEmptyTurnActionBar(responseEl)
         continue
       }
@@ -128,19 +111,13 @@ export const turnForkFeature: FeatureModule = {
         btn.append(icon, label)
 
         btn.addEventListener('mouseenter', () => {
-          if (!ctx.getState().settings.showHoverCutLine) return
-          const t = Number(btn?.getAttribute('data-atk-turn') || '1')
-          ensureCutLine(ctx.doc, responseEl, ctx.getStrings().cutLineLabel(t))
-          responseEl.setAttribute('data-atk-cut-preview', '1')
+          if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true)
         })
-        btn.addEventListener('mouseleave', () => removeCutLine(responseEl))
+        btn.addEventListener('mouseleave', () => setBarForkHover(bar, false))
         btn.addEventListener('focus', () => {
-          if (!ctx.getState().settings.showHoverCutLine) return
-          const t = Number(btn?.getAttribute('data-atk-turn') || '1')
-          ensureCutLine(ctx.doc, responseEl, ctx.getStrings().cutLineLabel(t))
-          responseEl.setAttribute('data-atk-cut-preview', '1')
+          if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true)
         })
-        btn.addEventListener('blur', () => removeCutLine(responseEl))
+        btn.addEventListener('blur', () => setBarForkHover(bar, false))
         btn.addEventListener('click', (evt) => {
           evt.stopPropagation()
           const t = Number(btn?.getAttribute('data-atk-turn') || '1')
@@ -151,23 +128,25 @@ export const turnForkFeature: FeatureModule = {
         bar.prepend(btn)
       }
 
+      const tip = strings.forkTip(turnIndex)
       btn.setAttribute('data-atk-turn', String(turnIndex))
-      btn.setAttribute('title', strings.forkTooltip)
-      btn.setAttribute('aria-label', `${strings.forkBtn} #${turnIndex}`)
+      btn.setAttribute('data-atk-tip', tip)
+      btn.setAttribute('aria-label', tip)
+      btn.removeAttribute('title')
+
       const labelSpan = btn.querySelector('.atk-fork-btn-label')
       if (labelSpan && labelSpan.textContent !== strings.forkBtn) {
         labelSpan.textContent = strings.forkBtn
       }
-      if (!showCut) {
-        removeCutLine(responseEl)
+      if (!showHairline) {
+        setBarForkHover(bar, false)
       }
     }
   },
 
   unmount(ctx: UiContext): void {
-    for (const cut of ctx.doc.querySelectorAll(`.${CUT_LINE_CLASS}`)) cut.remove()
-    for (const el of ctx.doc.querySelectorAll('[data-atk-cut-preview]')) {
-      el.removeAttribute('data-atk-cut-preview')
+    for (const bar of ctx.doc.querySelectorAll(`[${HOVER_ATTR}]`)) {
+      bar.removeAttribute(HOVER_ATTR)
     }
     for (const btn of ctx.doc.querySelectorAll(`.${FORK_BTN_CLASS}`)) {
       const responseEl = btn.closest('.atk-turn-bar')?.parentElement
