@@ -1,0 +1,252 @@
+/**
+ * Antigravity Thread Kit 跨平台守护进程主入口（Windows / macOS / Linux）。
+ *
+ * 职责：
+ * - 发现本机 Antigravity `DevToolsActivePort` 并附着至符合条件的主页面；
+ * - 注册顶层 frame 隔离的 `__agyThreadKitCall` 绑定并注入 `scripts/ui-bundle.js`；
+ * - 实时检测全局 `config.json` 启停状态，被禁用时优雅卸载已注入 UI 并停机；
+ * - 响应 `SIGINT` / `SIGTERM` 完成无残留清理后退出。
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { ClientStateSnapshot } from '../core/types.ts'
+import { CdpConnection, listEligiblePages } from './cdp-client.ts'
+import { ConversationServiceClient } from './conversation-api.ts'
+import { ForkService } from './fork-service.ts'
+import {
+  discoverDevToolsPort,
+  isPluginEnabledInConfig,
+  PLUGIN_DIR_NAME,
+  resolveAppDataDir,
+  resolveDaemonDataDir,
+  resolveGlobalConfigPath,
+} from './platform.ts'
+import { createRpcRouter } from './rpc-router.ts'
+import { ThreadKitStore } from './store.ts'
+
+const BINDING_NAME = '__agyThreadKitCall'
+const POLL_INTERVAL_MS = 2500
+
+interface AttachedPage {
+  readonly targetId: string
+  readonly conn: CdpConnection
+  mainFrameId: string | null
+  mainContextIds: Set<number>
+  newDocScriptId: string | null
+}
+
+function resolveUiBundlePath(): string {
+  const pluginRoot = process.env.PLUGIN_ROOT?.trim()
+  if (pluginRoot) return path.join(pluginRoot, 'scripts', 'ui-bundle.js')
+  const selfDir = path.dirname(fileURLToPath(import.meta.url))
+  return path.resolve(selfDir, '..', 'scripts', 'ui-bundle.js')
+}
+
+function readUiBundleCode(): string {
+  const bundlePath = resolveUiBundlePath()
+  return fs.readFileSync(bundlePath, 'utf8')
+}
+
+function buildInjectPayload(uiBundleCode: string, initialState: ClientStateSnapshot): string {
+  const safeStateJson = JSON.stringify(initialState).replace(/[<>/\u2028\u2029]/g, (c) => {
+    return `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
+  })
+  return `${uiBundleCode}\n;window.__agyThreadKit?.setInitialState?.(${safeStateJson});window.__agyThreadKit?.sync?.();`
+}
+
+export class ThreadKitDaemon {
+  private readonly store: ThreadKitStore
+  private readonly router: ReturnType<typeof createRpcRouter>
+  private readonly configPath: string
+  private readonly attached = new Map<string, AttachedPage>()
+  private uiBundleCode = ''
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private ticking = false
+  private stopped = false
+
+  constructor() {
+    const dataDir = resolveDaemonDataDir()
+    const appDataDir = resolveAppDataDir()
+    this.configPath = resolveGlobalConfigPath()
+    this.store = new ThreadKitStore(dataDir)
+    const api = new ConversationServiceClient()
+    const forkService = new ForkService({ store: this.store, api, appDataDir })
+    this.router = createRpcRouter({
+      store: this.store,
+      forkService,
+      onStateChanged: (nextState) => {
+        void this.broadcastState(nextState)
+      },
+    })
+  }
+
+  private async broadcastState(state: ClientStateSnapshot): Promise<void> {
+    const safeJson = JSON.stringify(state)
+    const expr = `window.__agyThreadKit?.applyState?.(${safeJson});`
+    for (const entry of this.attached.values()) {
+      await entry.conn.evaluate(expr).catch(() => {})
+    }
+  }
+
+  private async attachPage(targetId: string, wsUrl: string): Promise<void> {
+    if (this.attached.has(targetId) || this.stopped) return
+    const conn = await CdpConnection.connect(wsUrl)
+    const entry: AttachedPage = {
+      targetId,
+      conn,
+      mainFrameId: null,
+      mainContextIds: new Set<number>(),
+      newDocScriptId: null,
+    }
+    this.attached.set(targetId, entry)
+
+    conn.onClose = () => {
+      this.attached.delete(targetId)
+    }
+
+    conn.on('Runtime.executionContextCreated', (params) => {
+      const ctx = params.context as
+        | { id?: number; auxData?: { isDefault?: boolean; frameId?: string } }
+        | undefined
+      if (
+        typeof ctx?.id === 'number' &&
+        ctx.auxData?.isDefault &&
+        (!entry.mainFrameId || ctx.auxData.frameId === entry.mainFrameId)
+      ) {
+        entry.mainContextIds.add(ctx.id)
+      }
+    })
+
+    conn.on('Runtime.executionContextDestroyed', (params) => {
+      if (typeof params.executionContextId === 'number') {
+        entry.mainContextIds.delete(params.executionContextId)
+      }
+    })
+
+    conn.on('Runtime.bindingCalled', (params) => {
+      if (params.name !== BINDING_NAME) return
+      // 主 frame 隔离校验：拒绝来自子 iframe 的 RPC 调用
+      const ctxId = typeof params.executionContextId === 'number' ? params.executionContextId : -1
+      if (entry.mainContextIds.size > 0 && !entry.mainContextIds.has(ctxId)) {
+        return
+      }
+      const payload = typeof params.payload === 'string' ? params.payload : ''
+      void this.router.handleRawPayload(payload).then(({ id, response }) => {
+        const expr = `window.__agyThreadKitResolveRpc?.(${JSON.stringify(id)}, ${JSON.stringify(response)});`
+        return conn.evaluate(expr).catch(() => {})
+      })
+    })
+
+    await conn.send('Page.enable')
+    await conn.send('Runtime.enable')
+    try {
+      const tree = await conn.send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree')
+      if (tree?.frameTree?.frame?.id) {
+        entry.mainFrameId = tree.frameTree.frame.id
+      }
+    } catch {
+      // ignore if unavailable
+    }
+
+    await conn.send('Runtime.addBinding', { name: BINDING_NAME })
+    const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState())
+    const added = await conn
+      .send<{ identifier?: string }>('Page.addScriptToEvaluateOnNewDocument', {
+        source: scriptSource,
+      })
+      .catch(() => null)
+    entry.newDocScriptId = added?.identifier ?? null
+    await conn.evaluate(scriptSource).catch(() => {})
+  }
+
+  private async teardownPage(entry: AttachedPage): Promise<void> {
+    try {
+      if (entry.newDocScriptId) {
+        await entry.conn
+          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: entry.newDocScriptId })
+          .catch(() => {})
+      }
+      await entry.conn.evaluate('window.__agyThreadKit?.destroy?.();').catch(() => {})
+    } finally {
+      entry.conn.close()
+      this.attached.delete(entry.targetId)
+    }
+  }
+
+  private async teardownAll(): Promise<void> {
+    const entries = [...this.attached.values()]
+    await Promise.all(entries.map((e) => this.teardownPage(e)))
+  }
+
+  public async tick(): Promise<void> {
+    if (this.ticking || this.stopped) return
+    this.ticking = true
+    try {
+      if (!isPluginEnabledInConfig(this.configPath, PLUGIN_DIR_NAME)) {
+        await this.teardownAll()
+        return
+      }
+
+      if (!this.uiBundleCode) {
+        this.uiBundleCode = readUiBundleCode()
+      }
+
+      const found = discoverDevToolsPort()
+      if (!found) return
+
+      const pages = await listEligiblePages(found.port).catch(() => [])
+      const liveIds = new Set(pages.map((p) => p.id))
+
+      for (const [id, entry] of this.attached.entries()) {
+        if (!liveIds.has(id) || entry.conn.isClosed()) {
+          this.attached.delete(id)
+          entry.conn.close()
+        }
+      }
+
+      for (const page of pages) {
+        if (!this.attached.has(page.id) && page.webSocketDebuggerUrl) {
+          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch(() => {})
+        }
+      }
+    } finally {
+      this.ticking = false
+    }
+  }
+
+  public start(): void {
+    void this.tick()
+    this.pollTimer = setInterval(() => {
+      void this.tick()
+    }, POLL_INTERVAL_MS)
+  }
+
+  public async stop(): Promise<void> {
+    if (this.stopped) return
+    this.stopped = true
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+    await this.teardownAll()
+  }
+}
+
+export function isDaemonMainEntry(argv1: string | undefined): boolean {
+  if (!argv1) return false
+  return /[\\/](?:daemon|main)\.m?js$/i.test(argv1)
+}
+
+if (typeof process !== 'undefined' && isDaemonMainEntry(process.argv[1])) {
+  const daemon = new ThreadKitDaemon()
+  const shutdown = (): void => {
+    void daemon.stop().finally(() => {
+      process.exit(0)
+    })
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+  daemon.start()
+}

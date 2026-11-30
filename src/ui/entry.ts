@@ -1,0 +1,202 @@
+import { DEFAULT_SETTINGS } from '../core/settings.ts'
+import type { ClientStateSnapshot } from '../core/types.ts'
+import { createPopoverManager } from './components/popover.ts'
+import { createToastController } from './components/toast.ts'
+import { breadcrumbBarFeature } from './features/breadcrumb-bar.ts'
+import { sidebarTreeFeature } from './features/sidebar-tree.ts'
+import { turnBookmarksFeature } from './features/turn-bookmarks.ts'
+import { turnForkFeature } from './features/turn-fork.ts'
+import type { FeatureModule, UiContext } from './features/types.ts'
+import { createHostBridge, isOwnedElement, markOwned } from './host-bridge.ts'
+import { getStrings, resolveUiLocale } from './i18n.ts'
+import { createRpcClient, type RpcTransport } from './rpc-client.ts'
+import CSS_TEXT from './styles.css'
+
+const STYLE_ID = 'agy-thread-kit-styles'
+
+const FEATURES: readonly FeatureModule[] = [
+  turnForkFeature,
+  sidebarTreeFeature,
+  breadcrumbBarFeature,
+  turnBookmarksFeature,
+]
+
+export interface ThreadKitRuntime {
+  setInitialState: (next: ClientStateSnapshot) => void
+  applyState: (next: ClientStateSnapshot) => void
+  sync: () => void
+  destroy: () => void
+  setTransport: (transport: RpcTransport | null) => void
+  setNavigateHandler: (handler: ((conversationId: string) => void) | null) => void
+  getState: () => ClientStateSnapshot
+  readonly host: ReturnType<typeof createHostBridge>
+}
+
+function createDefaultClientState(): ClientStateSnapshot {
+  return {
+    lineage: {},
+    detachedIds: [],
+    collapsedIds: [],
+    bookmarks: {},
+    settings: {
+      ...DEFAULT_SETTINGS,
+      features: { ...DEFAULT_SETTINGS.features },
+    },
+  }
+}
+
+export function mountThreadKitRuntime(
+  doc: Document = document,
+  win: Window = window,
+): ThreadKitRuntime {
+  const existing = (win as unknown as { __agyThreadKit?: ThreadKitRuntime }).__agyThreadKit
+  if (existing) {
+    existing.destroy()
+  }
+
+  let state = createDefaultClientState()
+  let destroyed = false
+  let syncTimer: ReturnType<typeof setTimeout> | null = null
+  const mountedFeatures = new Set<string>()
+
+  const head = doc.head || doc.documentElement
+  if (head && !doc.getElementById(STYLE_ID)) {
+    const styleEl = markOwned(doc.createElement('style'))
+    styleEl.id = STYLE_ID
+    styleEl.textContent = CSS_TEXT
+    head.appendChild(styleEl)
+  }
+
+  const host = createHostBridge(doc, win)
+  const rpc = createRpcClient(win)
+  const toast = createToastController(doc)
+  const popovers = createPopoverManager(doc, win)
+
+  const ctx: UiContext = {
+    doc,
+    win,
+    host,
+    rpc,
+    toast,
+    popovers,
+    getState: () => state,
+    applyState: (next) => {
+      state = next
+      sync()
+    },
+    getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
+    syncAll: () => scheduleSync(),
+  }
+
+  function sync(): void {
+    if (destroyed) return
+    const flags = state.settings.features
+    for (const mod of FEATURES) {
+      const enabled = flags[mod.id] !== false
+      if (enabled) {
+        if (!mountedFeatures.has(mod.id)) {
+          mod.mount?.(ctx)
+          mountedFeatures.add(mod.id)
+        }
+        mod.sync(ctx)
+      } else if (mountedFeatures.has(mod.id)) {
+        mod.unmount(ctx)
+        mountedFeatures.delete(mod.id)
+      }
+    }
+  }
+
+  function scheduleSync(): void {
+    if (destroyed || syncTimer !== null) return
+    syncTimer = setTimeout(() => {
+      syncTimer = null
+      sync()
+    }, 60)
+  }
+
+  // 监听 DOM 变化但严格忽略插件自身节点，防止触发自观测死循环
+  const Observer =
+    (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
+    globalThis.MutationObserver
+  const observer = Observer
+    ? new Observer((records: MutationRecord[]) => {
+        for (const rec of records) {
+          if (!isOwnedElement(rec.target)) {
+            scheduleSync()
+            break
+          }
+        }
+      })
+    : null
+
+  if (observer && doc.body) {
+    observer.observe(doc.body, { childList: true, subtree: true })
+  }
+
+  const unsubStore = host.subscribe(() => scheduleSync())
+  const onPopState = (): void => scheduleSync()
+  win.addEventListener('popstate', onPopState)
+
+  function destroy(): void {
+    if (destroyed) return
+    destroyed = true
+    if (syncTimer !== null) {
+      clearTimeout(syncTimer)
+      syncTimer = null
+    }
+    observer?.disconnect()
+    unsubStore()
+    win.removeEventListener('popstate', onPopState)
+
+    for (const mod of FEATURES) {
+      if (mountedFeatures.has(mod.id)) {
+        mod.unmount(ctx)
+      }
+    }
+    mountedFeatures.clear()
+    popovers.destroy()
+    toast.destroy()
+    rpc.destroy()
+    doc.getElementById(STYLE_ID)?.remove()
+    doc.getElementById('atk-overlay-portal')?.remove()
+
+    const w = win as unknown as { __agyThreadKit?: ThreadKitRuntime }
+    if (w.__agyThreadKit === runtime) {
+      delete w.__agyThreadKit
+    }
+  }
+
+  const runtime: ThreadKitRuntime = {
+    setInitialState: (next) => {
+      state = next
+    },
+    applyState: (next) => {
+      state = next
+      sync()
+    },
+    sync,
+    destroy,
+    setTransport: (transport) => {
+      rpc.setTransport(transport)
+    },
+    setNavigateHandler: (handler) => {
+      host.setNavigateHandler(handler)
+    },
+    getState: () => state,
+    host,
+  }
+
+  ;(win as unknown as { __agyThreadKit?: ThreadKitRuntime }).__agyThreadKit = runtime
+  return runtime
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const w = window as unknown as {
+    __agyThreadKitAutoMount?: boolean
+    __agyThreadKitMount?: () => ThreadKitRuntime
+  }
+  w.__agyThreadKitMount = () => mountThreadKitRuntime(document, window)
+  if (w.__agyThreadKitAutoMount !== false) {
+    mountThreadKitRuntime(document, window).sync()
+  }
+}

@@ -1,0 +1,672 @@
+/* Antigravity Thread Kit — 轻量跨端原生变量样式（前缀 .atk-* 完全隔离） */
+
+.atk-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+/* ── 1. 每轮 AI 回复末尾操作栏 & 悬停分叉分割线 ── */
+.atk-turn-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-height: 24px;
+  margin-top: 4px;
+  padding: 2px 4px;
+  opacity: 0.72;
+  transition: opacity 140ms ease;
+}
+
+[data-testid="agent-response"]:hover > .atk-turn-bar,
+[data-testid="agent-response"]:focus-within > .atk-turn-bar,
+.atk-turn-bar:hover,
+.atk-turn-bar:focus-within,
+[data-testid="agent-response"]:last-of-type > .atk-turn-bar {
+  opacity: 1;
+}
+
+.atk-action-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-foreground, #8e95a2);
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.atk-action-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f3f4f6);
+}
+
+.atk-action-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);
+  outline-offset: 1px;
+}
+
+.atk-action-btn.is-active {
+  color: var(--primary, #4f7df3);
+  background: color-mix(in srgb, var(--primary, #4f7df3) 12%, transparent);
+}
+
+.atk-action-btn:disabled {
+  opacity: 0.5;
+  cursor: progress;
+}
+
+.atk-cut-line {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 4px 2px;
+  pointer-events: none;
+  user-select: none;
+}
+
+[data-atk-cut-preview="1"] > .atk-cut-line {
+  display: flex;
+}
+
+.atk-cut-line-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  border: 0;
+  background: repeating-linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 0 5px,
+    transparent 5px 10px
+  );
+}
+
+.atk-cut-line-badge {
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--primary, #4f7df3);
+  background: color-mix(in srgb, var(--primary, #4f7df3) 10%, var(--background, #111318));
+  border: 1px solid color-mix(in srgb, var(--primary, #4f7df3) 32%, transparent);
+  border-radius: 999px;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.atk-turn-flash {
+  animation: atk-turn-highlight 1.3s ease-out;
+}
+
+@keyframes atk-turn-highlight {
+  0% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary, #4f7df3) 65%, transparent);
+    border-radius: 10px;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    border-radius: 10px;
+  }
+}
+
+/* ── 2. 对话顶栏共享条：分支面包屑 + 书签快跳 ── */
+.atk-top-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 12px;
+  border-bottom: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+  background: color-mix(in srgb, var(--background, #111318) 92%, var(--secondary, #1e222a));
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.atk-top-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.atk-top-strip-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.atk-crumb-parent {
+  appearance: none;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 180px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.atk-crumb-parent:hover {
+  background: color-mix(in srgb, var(--foreground, #fff) 7%, transparent);
+  color: var(--foreground, #fff);
+}
+
+.atk-crumb-parent-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-crumb-sep {
+  color: var(--muted-foreground, #64748b);
+  opacity: 0.6;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.atk-crumb-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.atk-branch-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent);
+  color: var(--muted-foreground, #94a3b8);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 170px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.atk-branch-pill:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-branch-pill.is-current {
+  background: color-mix(in srgb, var(--primary, #4f7df3) 16%, transparent);
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 40%, transparent);
+  color: var(--foreground, #f8fafc);
+  font-weight: 600;
+}
+
+.atk-branch-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bookmark-summary-btn {
+  appearance: none;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-bookmark-summary-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+/* ── 3. 左侧多级可折叠分支目录树 ── */
+.atk-tree-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  padding: 0 6px 2px;
+  margin-bottom: 2px;
+}
+
+.atk-tree-tool-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-family: var(--font-sans, system-ui, sans-serif);
+  cursor: pointer;
+}
+
+.atk-tree-tool-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-chevron {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin-right: 4px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transform: rotate(90deg);
+  transition: transform 150ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.atk-tree-chevron[data-collapsed="true"] {
+  transform: rotate(0deg);
+}
+
+.atk-tree-chevron:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-parent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+
+.atk-branch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #94a3b8);
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);
+}
+
+.atk-running-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--primary, #4f7df3);
+  display: inline-block;
+  flex-shrink: 0;
+  animation: atk-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes atk-pulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.9);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.atk-tree-children {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 160ms ease, opacity 140ms ease;
+}
+
+.atk-tree-children[data-collapsed="true"] {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.atk-tree-children-inner {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.atk-tree-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+  padding-right: 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--secondary-foreground, #cbd5e1);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12.5px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.atk-tree-row:hover {
+  background: var(--sidebar-muted, color-mix(in srgb, var(--foreground, #fff) 6%, transparent));
+  color: var(--foreground, #f8fafc);
+}
+
+.atk-tree-row[data-selected="true"] {
+  background: var(--sidebar-secondary, color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent));
+  color: var(--foreground, #f8fafc);
+  font-weight: 500;
+}
+
+.atk-tree-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border, rgba(148, 163, 184, 0.2));
+  pointer-events: none;
+}
+
+.atk-tree-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-tree-turn-tag {
+  font-size: 10.5px;
+  color: var(--muted-foreground, #94a3b8);
+  opacity: 0.78;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.atk-tree-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  flex-shrink: 0;
+  transition: opacity 120ms ease;
+}
+
+.atk-tree-row:hover .atk-tree-row-actions,
+.atk-tree-row:focus-within .atk-tree-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.atk-tree-icon-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground, #94a3b8);
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.atk-tree-icon-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent);
+  color: var(--foreground, #f8fafc);
+}
+
+/* ── 4. Portal 浮层：Toast & Popover ── */
+.atk-portal {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2147483640;
+}
+
+.atk-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  pointer-events: auto;
+  max-width: min(360px, calc(100vw - 36px));
+  padding: 8px 13px;
+  border-radius: 10px;
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--foreground, #f8fafc);
+  background: var(--card, #181b22);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.25));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+.atk-toast[data-tone="error"] {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.atk-toast[data-tone="success"] {
+  border-color: color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent);
+}
+
+.atk-popover {
+  position: fixed;
+  pointer-events: auto;
+  min-width: 220px;
+  max-width: 320px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--card, #181b22);
+  color: var(--foreground, #f8fafc);
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  box-sizing: border-box;
+}
+
+.atk-popover-form {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.atk-popover-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.atk-popover-desc {
+  font-size: 12px;
+  color: var(--muted-foreground, #94a3b8);
+  line-height: 1.45;
+}
+
+.atk-input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.26));
+  background: var(--background, #0f1116);
+  color: var(--foreground, #f8fafc);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.atk-input:focus {
+  border-color: var(--primary, #4f7df3);
+}
+
+.atk-popover-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.atk-btn {
+  appearance: none;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
+  background: transparent;
+  color: var(--secondary-foreground, #cbd5e1);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+}
+
+.atk-btn-primary {
+  border-color: transparent;
+  background: var(--primary, #4f7df3);
+  color: #ffffff;
+}
+
+.atk-btn-danger {
+  border-color: transparent;
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.atk-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.atk-menu-item {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--foreground, #f8fafc);
+  padding: 6px 10px;
+  border-radius: 7px;
+  text-align: left;
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.atk-menu-item:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
+}
+
+.atk-menu-item.is-danger {
+  color: #f87171;
+}
+
+.atk-bm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.atk-bm-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+
+.atk-bm-item:hover {
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);
+}
+
+.atk-bm-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.atk-bm-label {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bm-excerpt {
+  font-size: 11px;
+  color: var(--muted-foreground, #94a3b8);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-bm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atk-tree-children,
+  .atk-tree-chevron,
+  .atk-running-dot,
+  .atk-turn-flash {
+    animation: none !important;
+    transition: none !important;
+  }
+}

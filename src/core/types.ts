@@ -1,0 +1,148 @@
+/**
+ * L0 共享类型契约：核心域、守护进程、Hook 与渲染层共用的纯 TypeScript 类型。
+ */
+
+/** 可独立开关的 UI 功能模块标识（新增或下线某个小功能仅需操作对应开关与单文件模块）。 */
+export type FeatureId =
+  | 'turnFork'
+  | 'sidebarTree'
+  | 'breadcrumbBar'
+  | 'turnBookmarks'
+  | 'treeBulkActions'
+
+export type FeatureFlags = Record<FeatureId, boolean>
+
+export type LanguageSetting = 'auto' | 'zh-CN' | 'en'
+
+export interface ThreadKitSettings {
+  readonly features: FeatureFlags
+  readonly navigateAfterFork: boolean
+  readonly showHoverCutLine: boolean
+  readonly language: LanguageSetting
+}
+
+/** 父子分支血缘边（以子会话 ID 为主键，确保单父树结构无歧义）。 */
+export interface LineageEdge {
+  readonly childId: string
+  readonly parentId: string
+  readonly forkTurnIndex: number
+  readonly forkStepIndex?: number
+  readonly createdAt: number
+}
+
+/** 对话轮次书签（挂在指定会话的指定 1-based AI 回复轮次上）。 */
+export interface TurnBookmark {
+  readonly id: string
+  readonly conversationId: string
+  readonly turnIndex: number
+  readonly label: string
+  readonly excerpt: string
+  readonly createdAt: number
+}
+
+/** 守护进程持久化状态文件（`${PLUGIN_DATA}/state.json`）。 */
+export interface PersistedState {
+  readonly version: 1
+  readonly lineage: Record<string, LineageEdge>
+  readonly detachedIds: readonly string[]
+  readonly collapsedIds: readonly string[]
+  readonly bookmarks: Record<string, readonly TurnBookmark[]>
+  readonly settings: ThreadKitSettings
+}
+
+/** 宿主或模拟层提供的标准化会话摘要。 */
+export interface ConversationSummary {
+  readonly id: string
+  readonly title: string
+  readonly projectId?: string
+  readonly updatedAt: number
+  readonly pinned?: boolean
+  readonly running?: boolean
+  readonly forkParentConversationId?: string
+}
+
+/** 多级分支树节点。 */
+export interface TreeNode {
+  readonly conversation: ConversationSummary
+  readonly parentId: string | null
+  readonly forkTurnIndex?: number
+  readonly depth: number
+  readonly visualDepth: number
+  readonly collapsed: boolean
+  readonly children: readonly TreeNode[]
+  readonly descendantCount: number
+  readonly hasRunningDescendant: boolean
+}
+
+/** 森林构建结果。 */
+export interface ForestResult {
+  readonly roots: readonly TreeNode[]
+  readonly byId: Readonly<Record<string, TreeNode>>
+  readonly childrenOf: Readonly<Record<string, readonly TreeNode[]>>
+  readonly attachedChildIds: ReadonlySet<string>
+}
+
+/** 某条对话在树中的上下文关系（供顶栏面包屑快切使用）。 */
+export interface BranchContext {
+  readonly node: TreeNode | null
+  readonly ancestors: readonly TreeNode[]
+  readonly parent: TreeNode | null
+  readonly siblings: readonly TreeNode[]
+  readonly children: readonly TreeNode[]
+  readonly hasFamily: boolean
+}
+
+/** 从 `transcript.jsonl` 解析出的逻辑对话轮次（1-based）。 */
+export interface LogicalTurn {
+  readonly turnIndex: number
+  readonly userStepIndex: number
+  readonly assistantStepIndex: number
+  readonly userText: string
+  readonly assistantText: string
+  readonly toolNames: readonly string[]
+  readonly createdAt?: string
+}
+
+/** 写入 `${PLUGIN_DATA}/pending-hydration/<id>.json` 的一次性注入载荷。 */
+export interface PendingHydration {
+  readonly conversationId: string
+  readonly sourceConversationId: string
+  readonly sourceTitle: string
+  readonly forkTurnIndex: number
+  readonly systemMessage: string
+  readonly userMarkdown: string
+  readonly createdAt: number
+}
+
+/** 下发给前端注入 UI 的紧凑状态快照。 */
+export interface ClientStateSnapshot {
+  readonly lineage: Readonly<Record<string, LineageEdge>>
+  readonly detachedIds: readonly string[]
+  readonly collapsedIds: readonly string[]
+  readonly bookmarks: Readonly<Record<string, readonly TurnBookmark[]>>
+  readonly settings: ThreadKitSettings
+}
+
+export type RpcAction =
+  | 'getState'
+  | 'forkAtTurn'
+  | 'toggleCollapse'
+  | 'setCollapseAll'
+  | 'renameConversation'
+  | 'detachBranch'
+  | 'archiveBranches'
+  | 'toggleBookmark'
+  | 'updateSettings'
+
+export interface RpcRequest {
+  readonly id: string
+  readonly action: RpcAction
+  readonly params?: Record<string, unknown>
+}
+
+export interface RpcResponse<T = unknown> {
+  readonly ok: boolean
+  readonly data?: T
+  readonly state?: ClientStateSnapshot
+  readonly error?: string
+}

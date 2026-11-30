@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Thread Kit — Antigravity 分叉与分支树交互预览</title>
+  <style>
+    :root {
+      --background: #0f1116;
+      --foreground: #eef2f7;
+      --sidebar: #13161d;
+      --sidebar-muted: rgba(255, 255, 255, 0.06);
+      --sidebar-secondary: rgba(79, 125, 243, 0.16);
+      --card: #181c24;
+      --secondary: #1e2430;
+      --secondary-foreground: #cbd5e1;
+      --muted: #1b202b;
+      --muted-foreground: #8f9bb0;
+      --border: rgba(148, 163, 184, 0.18);
+      --primary: #4f7df3;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    html[data-theme="light"] {
+      --background: #f8fafc;
+      --foreground: #0f172a;
+      --sidebar: #f1f5f9;
+      --sidebar-muted: rgba(15, 23, 42, 0.06);
+      --sidebar-secondary: rgba(37, 99, 235, 0.12);
+      --card: #ffffff;
+      --secondary: #e2e8f0;
+      --secondary-foreground: #334155;
+      --muted: #f1f5f9;
+      --muted-foreground: #64748b;
+      --border: rgba(15, 23, 42, 0.12);
+      --primary: #2563eb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--background);
+      color: var(--foreground);
+      font-family: var(--font-sans);
+      overflow: hidden;
+    }
+    .sim-bar {
+      height: 40px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--sidebar);
+      font-size: 12px;
+      gap: 12px;
+    }
+    .sim-bar-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .sim-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--foreground);
+      cursor: pointer;
+      font-size: 11.5px;
+    }
+    .shell {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+    }
+    aside {
+      width: 280px;
+      flex-shrink: 0;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 10px 8px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sec-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted-foreground);
+      padding: 0 8px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    [data-testid="conversation-list-sidebar"] {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    [data-testid="conversation-row-sidebar"] {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-height: 30px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      cursor: pointer;
+      color: var(--secondary-foreground);
+    }
+    [data-testid="conversation-row-sidebar"]:hover {
+      background: var(--sidebar-muted);
+      color: var(--foreground);
+    }
+    [data-testid="conversation-row-sidebar"][data-selected="true"] {
+      background: var(--sidebar-secondary);
+      color: var(--foreground);
+      font-weight: 600;
+    }
+    .truncate {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    main {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    [data-testid="conversation-view"] {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .conv-scroll {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 20px 28px 36px;
+      max-width: 820px;
+      width: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .user-bubble {
+      align-self: flex-end;
+      max-width: 76%;
+      padding: 10px 14px;
+      border-radius: 14px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    [data-testid="agent-response"] {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px 8px;
+    }
+    [data-testid="planner-response-text"] {
+      font-size: 14px;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <div class="sim-bar">
+    <strong>Thread Kit 交互预览（零后端模拟工作台）</strong>
+    <div class="sim-bar-controls">
+      <label class="sim-pill"><input type="checkbox" data-flag="turnFork" checked /> 每轮 Fork</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="sidebarTree" checked /> 左侧分支树</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="breadcrumbBar" checked /> 顶栏快切条</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="turnBookmarks" checked /> 轮次书签</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="treeBulkActions" checked /> 批量操作</label>
+      <button type="button" id="sim-theme-btn" class="sim-pill">切换浅色/深色</button>
+    </div>
+  </div>
+  <div class="shell">
+    <aside>
+      <div class="sec-title">Conversations</div>
+      <div data-testid="conversation-list-sidebar" id="sim-sidebar"></div>
+    </aside>
+    <main>
+      <div data-testid="conversation-view" id="sim-conv-view">
+        <div class="conv-scroll" id="sim-turns"></div>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    window.__agyThreadKitAutoMount = false
+  </script>
+  <!-- __ATK_UI_BUNDLE__ -->
+  <script>
+    (function () {
+      const convs = {
+        'c-root': {
+          id: 'c-root',
+          title: '插件架构方案设计',
+          running: false,
+          turns: [
+            { user: '先调研一下 Antigravity 的现有能力边界。', ai: '已完成调研：ConversationService 提供了 Create/Get/Update/Delete 接口，搭配 SessionStart 一次性注入上下文即可实现无痕分叉。' },
+            { user: '那历史每一轮回答结束后都能分叉吗？', ai: '是的，会在每一轮已完成的 AI 回复底部渲染 Fork 按钮（包括所有历史轮次），鼠标悬停时会显示继承分割线。' },
+            { user: '加上树状分支、顶部切换条和书签。', ai: '已整理为四个完全独立的模块，侧栏支持多级折叠、运行状态透传和批量归档子分支。' },
+          ],
+        },
+        'c-b1': {
+          id: 'c-b1',
+          title: '插件架构方案设计 · 分支 1',
+          running: false,
+          turns: [
+            { user: '先调研一下 Antigravity 的现有能力边界。', ai: '已完成调研：ConversationService 提供了 Create/Get/Update/Delete 接口，搭配 SessionStart 一次性注入上下文即可实现无痕分叉。' },
+            { user: '分支 1：验证纯 Sidecar 交互对比。', ai: '纯 Sidecar 无需 CDP，但无法在主对话区和左侧栏原生渲染；路线 A 体验最佳。' },
+          ],
+        },
+        'c-b2': {
+          id: 'c-b2',
+          title: '插件架构方案设计 · 分支 2',
+          running: true,
+          turns: [
+            { user: '先调研一下 Antigravity 的现有能力边界。', ai: '已完成调研：ConversationService 提供了 Create/Get/Update/Delete 接口，搭配 SessionStart 一次性注入上下文即可实现无痕分叉。' },
+            { user: '那历史每一轮回答结束后都能分叉吗？', ai: '是的，会在每一轮已完成的 AI 回复底部渲染 Fork 按钮（包括所有历史轮次），鼠标悬停时会显示继承分割线。' },
+            { user: '分支 2：后台运行测试（模拟运行中分支）。', ai: '正在运行端到端验证测试套件...' },
+          ],
+        },
+        'c-b1-1': {
+          id: 'c-b1-1',
+          title: '分支 1 · 二级子试验',
+          running: false,
+          turns: [
+            { user: '在分支 1 第 2 轮基础上继续测试三级树缩进。', ai: '多级树支持逐层引导线与任意深度折叠/展开。' },
+          ],
+        },
+        'c-plain': {
+          id: 'c-plain',
+          title: '普通独立对话（无分支）',
+          running: false,
+          turns: [
+            { user: '帮我写一个防抖函数。', ai: '普通无分支对话不会渲染顶栏面包屑条，保持原生零干扰体验。' },
+          ],
+        },
+      }
+      let activeId = 'c-root'
+      let nextSeq = 3
+      let state = {
+        lineage: {
+          'c-b1': { childId: 'c-b1', parentId: 'c-root', forkTurnIndex: 1, createdAt: 10 },
+          'c-b2': { childId: 'c-b2', parentId: 'c-root', forkTurnIndex: 2, createdAt: 20 },
+          'c-b1-1': { childId: 'c-b1-1', parentId: 'c-b1', forkTurnIndex: 2, createdAt: 30 },
+        },
+        detachedIds: [],
+        collapsedIds: [],
+        bookmarks: {
+          'c-root': [{ id: 'bm1', conversationId: 'c-root', turnIndex: 2, label: '关键结论', excerpt: '会在每一轮已完成的 AI 回复底部渲染 Fork 按钮', createdAt: 50 }],
+        },
+        settings: {
+          features: { turnFork: true, sidebarTree: true, breadcrumbBar: true, turnBookmarks: true, treeBulkActions: true },
+          navigateAfterFork: true,
+          showHoverCutLine: true,
+          language: 'zh-CN',
+        },
+      }
+
+      function renderHost() {
+        const sb = document.getElementById('sim-sidebar')
+        sb.innerHTML = Object.values(convs)
+          .map((c) => `
+            <div data-testid="conversation-row-sidebar" data-cascade-id="${c.id}" data-selected="${c.id === activeId}" ${c.running ? 'data-running="true"' : ''}>
+              <span class="truncate">${c.title}</span>
+              ${c.running ? '<span data-testid="status-loading-spinner" class="atk-running-dot"></span>' : ''}
+            </div>`)
+          .join('')
+        sb.querySelectorAll('[data-testid="conversation-row-sidebar"]').forEach((row) => {
+          row.addEventListener('click', () => {
+            activeId = row.getAttribute('data-cascade-id')
+            renderHost()
+          })
+        })
+
+        const cv = document.getElementById('sim-conv-view')
+        cv.setAttribute('data-cascade-id', activeId)
+        const cur = convs[activeId]
+        const turnsEl = document.getElementById('sim-turns')
+        turnsEl.innerHTML = cur.turns
+          .map((t) => `
+            <div class="user-bubble">${t.user}</div>
+            <div data-testid="agent-response">
+              <div data-testid="planner-response-text">${t.ai}</div>
+            </div>`)
+          .join('')
+        try { window.history.replaceState({}, '', '/c/' + activeId) } catch {}
+        window.__agyThreadKit?.sync?.()
+      }
+
+      const rt = window.__agyThreadKitMount ? window.__agyThreadKitMount() : window.__agyThreadKit
+      if (rt) {
+        rt.setNavigateHandler((id) => {
+          if (convs[id]) {
+            activeId = id
+            renderHost()
+          }
+        })
+        rt.setTransport(async (action, params = {}) => {
+          if (action === 'forkAtTurn') {
+            const src = convs[params.sourceConversationId]
+            const turnIdx = Number(params.turnIndex) || 1
+            const newId = 'c-fork-' + nextSeq++
+            const base = src.title.replace(/\s*·\s*分支\s*\d+$/, '')
+            const title = params.customTitle || `${base} · 分支 ${nextSeq - 1}`
+            convs[newId] = {
+              id: newId,
+              title,
+              running: false,
+              turns: src.turns.slice(0, turnIdx),
+            }
+            state = {
+              ...state,
+              collapsedIds: state.collapsedIds.filter((x) => x !== src.id),
+              lineage: { ...state.lineage, [newId]: { childId: newId, parentId: src.id, forkTurnIndex: turnIdx, createdAt: Date.now() } },
+            }
+            setTimeout(() => renderHost(), 0)
+            return { ok: true, data: { conversationId: newId, title, parentId: src.id, forkTurnIndex: turnIdx }, state }
+          }
+          if (action === 'toggleCollapse') {
+            const set = new Set(state.collapsedIds)
+            if (set.has(params.conversationId)) set.delete(params.conversationId)
+            else set.add(params.conversationId)
+            state = { ...state, collapsedIds: [...set] }
+            return { ok: true, state }
+          }
+          if (action === 'setCollapseAll') {
+            state = { ...state, collapsedIds: params.collapsed ? params.parentIds : [] }
+            return { ok: true, state }
+          }
+          if (action === 'renameConversation') {
+            if (convs[params.conversationId]) convs[params.conversationId].title = params.title
+            setTimeout(() => renderHost(), 0)
+            return { ok: true, state }
+          }
+          if (action === 'detachBranch') {
+            const nextLin = { ...state.lineage }
+            delete nextLin[params.conversationId]
+            state = { ...state, lineage: nextLin, detachedIds: [...state.detachedIds, params.conversationId] }
+            return { ok: true, state }
+          }
+          if (action === 'archiveBranches') {
+            for (const id of params.conversationIds || []) {
+              delete convs[id]
+              delete state.lineage[id]
+            }
+            if (!convs[activeId]) activeId = 'c-root'
+            setTimeout(() => renderHost(), 0)
+            return { ok: true, state }
+          }
+          if (action === 'toggleBookmark') {
+            const cid = params.conversationId
+            const list = [...(state.bookmarks[cid] || [])]
+            const idx = list.findIndex((b) => b.turnIndex === params.turnIndex)
+            if (idx >= 0 && !params.label) list.splice(idx, 1)
+            else {
+              const bm = { id: 'bm-' + Date.now(), conversationId: cid, turnIndex: params.turnIndex, label: params.label || `Turn #${params.turnIndex}`, excerpt: params.excerpt || '', createdAt: Date.now() }
+              if (idx >= 0) list[idx] = bm
+              else list.push(bm)
+            }
+            state = { ...state, bookmarks: { ...state.bookmarks, [cid]: list } }
+            return { ok: true, state }
+          }
+          return { ok: true, state }
+        })
+        rt.setInitialState(state)
+      }
+
+      document.querySelectorAll('input[data-flag]').forEach((chk) => {
+        chk.addEventListener('change', () => {
+          const flag = chk.getAttribute('data-flag')
+          state = {
+            ...state,
+            settings: {
+              ...state.settings,
+              features: { ...state.settings.features, [flag]: chk.checked },
+            },
+          }
+          window.__agyThreadKit?.applyState(state)
+        })
+      })
+
+      document.getElementById('sim-theme-btn').addEventListener('click', () => {
+        const cur = document.documentElement.getAttribute('data-theme')
+        document.documentElement.setAttribute('data-theme', cur === 'light' ? 'dark' : 'light')
+      })
+
+      renderHost()
+    })()
+  </script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "thread-kit-fork-hydrator": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook.mjs session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook.mjs pre-invocation",
+        "timeout": 10
+      }
+    ]
+  }
+}

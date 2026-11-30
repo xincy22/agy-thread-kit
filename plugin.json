@@ -1,0 +1,18 @@
+{
+  "name": "thread-kit",
+  "displayName": "Thread Kit",
+  "version": "0.1.0",
+  "description": "Per-turn AI response fork buttons, collapsible multi-level sidebar branch trees, branch breadcrumb switcher, and turn bookmarks for Antigravity Desktop.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "在当前对话的任意 AI 回复末尾点击 Fork 按钮创建分支",
+    "在左侧会话栏展开或收起多级分支目录树",
+    "在对话顶部切换到父对话或兄弟分支"
+  ],
+  "author": {
+    "name": "xincy22",
+    "url": "https://github.com/xincy22"
+  },
+  "homepage": "https://github.com/xincy22/agy-thread-kit",
+  "repository": "https://github.com/xincy22/agy-thread-kit"
+}

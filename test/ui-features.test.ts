@@ -1,0 +1,233 @@
+import { Window } from 'happy-dom'
+import { afterEach, describe, expect, it } from 'vitest'
+import { DEFAULT_SETTINGS } from '../src/core/settings.ts'
+import type { ClientStateSnapshot, LineageEdge } from '../src/core/types.ts'
+import { mountThreadKitRuntime } from '../src/ui/entry.ts'
+
+const activeWindows: Window[] = []
+
+function setupWorkspaceDom() {
+  const win = new Window({ url: 'http://localhost:3000/c/conv-root' })
+  activeWindows.push(win)
+  const doc = win.document as unknown as Document
+
+  doc.body.innerHTML = `
+    <div id="app">
+      <aside>
+        <div data-testid="conversation-list-sidebar">
+          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="true">
+            <span class="truncate">主对话：架构设计</span>
+          </div>
+          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="false">
+            <span class="truncate">主对话 · 分支 1</span>
+          </div>
+          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b2" data-selected="false" data-running="true">
+            <span class="truncate">主对话 · 分支 2</span>
+          </div>
+          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1a" data-selected="false">
+            <span class="truncate">分支 1 · 子试验</span>
+          </div>
+        </div>
+      </aside>
+      <main>
+        <div data-testid="conversation-view" data-cascade-id="conv-root">
+          <div data-testid="agent-response">
+            <div data-testid="planner-response-text">第一轮回复：确认基础方案。</div>
+          </div>
+          <div data-testid="agent-response">
+            <div data-testid="planner-response-text">第二轮回复：完成核心代码实现。</div>
+          </div>
+          <div data-testid="agent-response">
+            <div data-testid="planner-response-text">第三轮回复：当前仍在运行中...</div>
+          </div>
+          <div data-testid="agent-input-box">
+            <button data-testid="input-cancel-button" type="button">Stop</button>
+          </div>
+        </div>
+      </main>
+    </div>
+  `
+  return { happyWin: win, win: win as unknown as globalThis.Window, doc }
+}
+
+afterEach(() => {
+  while (activeWindows.length > 0) {
+    const w = activeWindows.pop()!
+    ;(w as unknown as { __agyThreadKit?: { destroy: () => void } }).__agyThreadKit?.destroy()
+    w.close()
+  }
+})
+
+describe('ui/features end-to-end', () => {
+  it('mounts fork buttons on all completed historical AI responses (skipping streaming last response)', async () => {
+    const { happyWin, win, doc } = setupWorkspaceDom()
+    const runtime = mountThreadKitRuntime(doc, win)
+
+    let state: ClientStateSnapshot = {
+      lineage: {},
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+    const calls: Array<{ action: string; params: Record<string, unknown> }> = []
+    const navigatedTo: string[] = []
+
+    runtime.setNavigateHandler((id) => navigatedTo.push(id))
+    runtime.setTransport(async (action, params = {}) => {
+      calls.push({ action, params })
+      if (action === 'forkAtTurn') {
+        const edge: LineageEdge = {
+          childId: 'conv-new-fork',
+          parentId: String(params.sourceConversationId),
+          forkTurnIndex: Number(params.turnIndex),
+          createdAt: 999,
+        }
+        state = {
+          ...state,
+          lineage: { ...state.lineage, 'conv-new-fork': edge },
+        }
+        return {
+          ok: true,
+          data: {
+            conversationId: 'conv-new-fork',
+            title: '主对话 · 分支 3',
+            parentId: edge.parentId,
+            forkTurnIndex: edge.forkTurnIndex,
+          },
+          state,
+        }
+      }
+      if (action === 'toggleBookmark') {
+        const turnIndex = Number(params.turnIndex)
+        const cid = String(params.conversationId)
+        const prev = state.bookmarks[cid] ?? []
+        const exists = prev.some((b) => b.turnIndex === turnIndex)
+        const nextList = exists
+          ? prev.filter((b) => b.turnIndex !== turnIndex)
+          : [
+              ...prev,
+              {
+                id: `bm-${turnIndex}`,
+                conversationId: cid,
+                turnIndex,
+                label: `Turn #${turnIndex}`,
+                excerpt: String(params.excerpt || ''),
+                createdAt: 100,
+              },
+            ]
+        state = {
+          ...state,
+          bookmarks: { ...state.bookmarks, [cid]: nextList },
+        }
+        return { ok: true, state }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+
+    // Turn 1 & Turn 2 are completed historical AI responses; Turn 3 is streaming (cancel button present)
+    const forkBtns = doc.querySelectorAll('.atk-turn-fork-btn')
+    expect(forkBtns).toHaveLength(2)
+    expect(forkBtns[0].getAttribute('data-atk-turn')).toBe('1')
+    expect(forkBtns[1].getAttribute('data-atk-turn')).toBe('2')
+
+    // Hovering first historical fork button triggers cut-line preview
+    forkBtns[0].dispatchEvent(new happyWin.Event('mouseenter') as unknown as Event)
+    const firstResp = doc.querySelectorAll('[data-testid="agent-response"]')[0]
+    expect(firstResp.getAttribute('data-atk-cut-preview')).toBe('1')
+    expect(firstResp.querySelector('.atk-cut-line-badge')?.textContent).toContain('1')
+
+    // Clicking first historical fork button forks from turn 1 and navigates
+    ;(forkBtns[0] as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(calls.some((c) => c.action === 'forkAtTurn' && c.params.turnIndex === 1)).toBe(true)
+    expect(navigatedTo).toEqual(['conv-new-fork'])
+
+    // Clicking bookmark button on turn 2 adds bookmark and surfaces top pill
+    const bmBtns = doc.querySelectorAll('.atk-bookmark-btn')
+    expect(bmBtns).toHaveLength(2)
+    ;(bmBtns[1] as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(doc.querySelector('.atk-bookmark-summary-btn')?.textContent).toContain('1')
+  })
+
+  it('renders collapsible multi-level sidebar tree, breadcrumb switcher, bulk actions, and unmounts cleanly on feature toggle', async () => {
+    const { win, doc } = setupWorkspaceDom()
+    // Remove streaming button so all turns are idle
+    doc.querySelector('[data-testid="input-cancel-button"]')?.remove()
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    let state: ClientStateSnapshot = {
+      lineage: {
+        'conv-b1': { childId: 'conv-b1', parentId: 'conv-root', forkTurnIndex: 1, createdAt: 10 },
+        'conv-b2': { childId: 'conv-b2', parentId: 'conv-root', forkTurnIndex: 2, createdAt: 20 },
+        'conv-b1a': { childId: 'conv-b1a', parentId: 'conv-b1', forkTurnIndex: 1, createdAt: 30 },
+      },
+      detachedIds: [],
+      collapsedIds: ['conv-root'],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+
+    const navigated: string[] = []
+    runtime.setNavigateHandler((id) => navigated.push(id))
+    runtime.setTransport(async (action, params = {}) => {
+      if (action === 'toggleCollapse') {
+        const cid = String(params.conversationId)
+        const set = new Set(state.collapsedIds)
+        if (set.has(cid)) set.delete(cid)
+        else set.add(cid)
+        state = { ...state, collapsedIds: [...set] }
+        return { ok: true, state }
+      }
+      if (action === 'setCollapseAll') {
+        state = { ...state, collapsedIds: params.collapsed ? (params.parentIds as string[]) : [] }
+        return { ok: true, state }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+
+    // Collapsed parent shows branch count badge (3 descendants) and running-child dot (conv-b2 is running)
+    const rootNativeRow = doc.querySelector('[data-cascade-id="conv-root"]')!
+    expect(rootNativeRow.querySelector('.atk-branch-badge')?.textContent).toContain('3')
+    expect(rootNativeRow.querySelector('.atk-tree-parent-meta .atk-running-dot')).toBeTruthy()
+    expect(doc.getElementById('atk-hide-attached-children-css')?.textContent).toContain('conv-b1a')
+
+    // Nested child row exists inside .atk-tree-children and has grandchild conv-b1a
+    const treeRows = doc.querySelectorAll('.atk-tree-row')
+    expect(treeRows).toHaveLength(3)
+
+    // Top breadcrumb strip shows root + child pills and navigates on click
+    const branchPills = doc.querySelectorAll('.atk-breadcrumb-inner .atk-branch-pill')
+    expect(branchPills.length).toBeGreaterThanOrEqual(3)
+    ;(branchPills[1] as HTMLButtonElement).click()
+    expect(navigated).toEqual(['conv-b1'])
+
+    // Click chevron on native root row expands the tree
+    const chevron = rootNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement
+    chevron.click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(state.collapsedIds).toEqual([])
+    expect(doc.querySelector('.atk-tree-children')?.getAttribute('data-collapsed')).toBe('false')
+
+    // Feature flag toggle: disabling breadcrumbBar & turnBookmarks removes only their UI cleanly
+    runtime.applyState({
+      ...state,
+      settings: {
+        ...state.settings,
+        features: {
+          ...state.settings.features,
+          breadcrumbBar: false,
+          turnBookmarks: false,
+        },
+      },
+    })
+    expect(doc.querySelector('.atk-breadcrumb-inner')).toBeNull()
+    expect(doc.querySelector('.atk-bookmark-btn')).toBeNull()
+    expect(doc.querySelectorAll('.atk-turn-fork-btn').length).toBe(3)
+  })
+})

@@ -1,0 +1,94 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  isPluginEnabledInConfig,
+  readDevToolsPort,
+  resolveCandidateDataDirs,
+  resolveDevToolsPortCandidates,
+} from '../src/daemon/platform.ts'
+import { ThreadKitStore } from '../src/daemon/store.ts'
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atk-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+describe('daemon/platform & store', () => {
+  it('resolves DevToolsActivePort candidates across win32, darwin, and linux', () => {
+    const win = resolveDevToolsPortCandidates({ APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'win32', 'C:\\Users\\demo')
+    expect(win[0]).toContain('Antigravity')
+    expect(win[0]).toContain('DevToolsActivePort')
+
+    const mac = resolveDevToolsPortCandidates({}, 'darwin', '/Users/demo')
+    expect(mac).toEqual(['/Users/demo/Library/Application Support/Antigravity/DevToolsActivePort'.replace(/\//g, path.sep)].map((p) => path.resolve(p)))
+
+    const linux = resolveDevToolsPortCandidates({ XDG_CONFIG_HOME: '/home/demo/.xdg' }, 'linux', '/home/demo')
+    expect(linux.some((p) => p.includes('.xdg'))).toBe(true)
+
+    const override = resolveDevToolsPortCandidates({ AGY_BROWSER_ACTIVE_PORT_FILE: '/custom/port' }, 'darwin', '/Users/demo')
+    expect(override[0]).toBe(path.resolve('/custom/port'))
+  })
+
+  it('parses valid DevToolsActivePort files and rejects invalid ones', () => {
+    const dir = makeTempDir()
+    const valid = path.join(dir, 'valid')
+    fs.writeFileSync(valid, '9222\n/devtools/browser/abc\n', 'utf8')
+    expect(readDevToolsPort(valid)).toBe(9222)
+
+    const invalid = path.join(dir, 'invalid')
+    fs.writeFileSync(invalid, 'not-a-port\n', 'utf8')
+    expect(readDevToolsPort(invalid)).toBeNull()
+  })
+
+  it('checks plugin enabled status in config.json safely', () => {
+    const dir = makeTempDir()
+    const cfg = path.join(dir, 'config.json')
+    expect(isPluginEnabledInConfig(cfg, 'thread-kit')).toBe(true)
+
+    fs.writeFileSync(cfg, JSON.stringify({ plugins: { 'thread-kit': { enabled: false } } }), 'utf8')
+    expect(isPluginEnabledInConfig(cfg, 'thread-kit')).toBe(false)
+
+    fs.writeFileSync(cfg, JSON.stringify({ plugins: { 'thread-kit': { enabled: true } } }), 'utf8')
+    expect(isPluginEnabledInConfig(cfg, 'thread-kit')).toBe(true)
+  })
+
+  it('resolves candidate data dirs deduplicated and persists store mutations atomically', () => {
+    const dir = makeTempDir()
+    const cands = resolveCandidateDataDirs({ PLUGIN_DATA: dir }, dir)
+    expect(cands.length).toBeGreaterThanOrEqual(2)
+
+    const store = new ThreadKitStore(dir)
+    store.toggleCollapsed('parent-1', true)
+    store.recordLineage({
+      childId: 'child-1',
+      parentId: 'parent-1',
+      forkTurnIndex: 3,
+      createdAt: 100,
+    })
+    // Recording a new child automatically expands the parent so the branch is visible
+    expect(store.getClientState().collapsedIds).not.toContain('parent-1')
+
+    const b1 = store.toggleBookmark({ conversationId: 'parent-1', turnIndex: 2, label: 'Key insight' })
+    expect(b1.added).toBe(true)
+    const b2 = store.toggleBookmark({ conversationId: 'parent-1', turnIndex: 2 })
+    expect(b2.added).toBe(false)
+
+    store.updateSettings({ features: { breadcrumbBar: false } })
+    const reloaded = new ThreadKitStore(dir)
+    expect(reloaded.getClientState().lineage['child-1'].forkTurnIndex).toBe(3)
+    expect(reloaded.getClientState().settings.features.breadcrumbBar).toBe(false)
+    expect(reloaded.getClientState().bookmarks['parent-1']).toBeUndefined()
+  })
+})

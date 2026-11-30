@@ -1,0 +1,25 @@
+{
+  "name": "agy-thread-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Conversation thread kit for Google Antigravity Desktop: per-turn AI response fork buttons, collapsible multi-level sidebar branch trees, branch breadcrumb switcher, and turn bookmarks.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xincy22/agy-thread-kit.git"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "stage": "node build.mjs --stage ../dist-plugin --preview ../preview.html",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^17.4.4",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}
