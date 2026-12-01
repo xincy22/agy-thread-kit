@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_SETTINGS } from '../src/core/settings.ts'
 import type { ClientStateSnapshot, LineageEdge } from '../src/core/types.ts'
 import { mountThreadKitRuntime } from '../src/ui/entry.ts'
+import { resolveUiLocale } from '../src/ui/i18n.ts'
 
 const activeWindows: Window[] = []
 
@@ -298,5 +299,437 @@ describe('ui/features end-to-end', () => {
     expect(doc.querySelector('.atk-breadcrumb-inner')).toBeNull()
     expect(doc.querySelector('.atk-bookmark-btn')).toBeNull()
     expect(doc.querySelectorAll('.atk-turn-fork-btn').length).toBe(3)
+  })
+
+  it('isolates child right-click from parent context menu, deletes only child branch, avoids Projects header, and prevents stale row reuse closures', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/conv-b1' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    doc.body.innerHTML = `
+      <div id="app">
+        <aside>
+          <div data-testid="conversation-list-sidebar">
+            <div data-testid="section-header" data-title="Projects">Projects</div>
+            <div data-testid="section-header" data-title="Conversations">Conversations</div>
+            <div data-sidebar-section-drop-id="main-section">
+              <div class="host-context-trigger" data-host-parent-trigger="conv-root">
+                <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="false">
+                  <span class="truncate">父会话：主开发线</span>
+                </div>
+              </div>
+              <div class="host-context-trigger" data-host-parent-trigger="conv-b1">
+                <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="true">
+                  <span class="truncate">父会话 · 分支 1</span>
+                </div>
+              </div>
+              <div class="host-context-trigger" data-host-parent-trigger="conv-other">
+                <div data-testid="conversation-row-sidebar" data-cascade-id="conv-other" data-selected="false">
+                  <span class="truncate">另一个父会话</span>
+                </div>
+              </div>
+              <div class="host-context-trigger" data-host-parent-trigger="conv-other-child">
+                <div data-testid="conversation-row-sidebar" data-cascade-id="conv-other-child" data-selected="false">
+                  <span class="truncate">另一个子分支</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </aside>
+        <main>
+          <button type="button" aria-label="Stop background server">Stop</button>
+          <div data-testid="conversation-view" data-cascade-id="conv-b1">
+            <div data-testid="agent-response">
+              <div data-testid="planner-response-text">已完成回复。</div>
+            </div>
+            <div data-testid="agent-input-box"></div>
+          </div>
+        </main>
+      </div>
+    `
+
+    const parentTrigger = doc.querySelector('[data-host-parent-trigger="conv-root"]')!
+    let parentContextMenuFired = 0
+    parentTrigger.addEventListener('contextmenu', () => {
+      parentContextMenuFired += 1
+    })
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    let state: ClientStateSnapshot = {
+      lineage: {
+        'conv-b1': { childId: 'conv-b1', parentId: 'conv-root', forkTurnIndex: 2, createdAt: 10 },
+        'conv-other-child': { childId: 'conv-other-child', parentId: 'conv-other', forkTurnIndex: 1, createdAt: 20 },
+      },
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+    const calls: Array<{ action: string; params: Record<string, unknown> }> = []
+    const navigated: string[] = []
+    runtime.setNavigateHandler((id) => navigated.push(id))
+    runtime.setTransport(async (action, params = {}) => {
+      calls.push({ action, params })
+      if (action === 'archiveBranches') {
+        const ids = (params.conversationIds as string[]) || []
+        const nextLin = { ...state.lineage }
+        for (const id of ids) delete nextLin[id]
+        state = { ...state, lineage: nextLin }
+        return { ok: true, data: { processedIds: ids, failedIds: [] }, state }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+
+    // 1) Global unrelated "Stop" button must NOT hide Fork button on idle conversation
+    expect(doc.querySelectorAll('.atk-turn-fork-btn')).toHaveLength(1)
+
+    // 2) Bulk toolbar must attach to Conversations header, NEVER Projects header
+    const projHeader = doc.querySelector('[data-title="Projects"]')!
+    const convHeader = doc.querySelector('[data-title="Conversations"]')!
+    expect(projHeader.querySelector('.atk-tree-toolbar')).toBeNull()
+    expect(convHeader.querySelector('.atk-tree-toolbar')).toBeTruthy()
+
+    // 3) Child tree box must be mounted OUTSIDE parent's single-row context-menu wrapper
+    const childBox = doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-root"]')!
+    expect(childBox).toBeTruthy()
+    expect(parentTrigger.contains(childBox)).toBe(false)
+    expect(parentTrigger.nextElementSibling).toBe(childBox)
+
+    // 4) Right-clicking child row opens thread-kit menu without triggering parent contextmenu, and deletes ONLY child
+    const childRow = childBox.querySelector('.atk-tree-row[data-atk-tree-id="conv-b1"]')!
+    childRow.dispatchEvent(new happyWin.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 80, clientY: 120 }) as unknown as Event)
+    expect(parentContextMenuFired).toBe(0)
+
+    const delMenuItem = doc.querySelector('.atk-menu-item[data-atk-menu-id="delete"]') as HTMLButtonElement | null
+    expect(delMenuItem).toBeTruthy()
+    delMenuItem!.click()
+
+    // Confirm dialog names exact child branch and deletes ONLY conv-b1, then navigates back to conv-root
+    const confirmDangerBtn = doc.querySelector('.atk-popover-form .atk-btn-danger') as HTMLButtonElement | null
+    expect(confirmDangerBtn).toBeTruthy()
+    expect(doc.querySelector('.atk-popover-desc')?.textContent).toContain('父会话 · 分支 1')
+    confirmDangerBtn!.click()
+    await new Promise((r) => setTimeout(r, 10))
+
+    expect(calls).toContainEqual({
+      action: 'archiveBranches',
+      params: { conversationIds: ['conv-b1'], mode: 'delete' },
+    })
+    expect(navigated).toEqual(['conv-root'])
+
+    // 5) Reusing a native row DOM node for a different parent must NOT keep stale chevron/archive closures
+    const reusedNativeRow = doc.querySelector('[data-cascade-id="conv-other"]') as HTMLElement
+    // First collapse conv-other via its chevron
+    ;(reusedNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(calls[calls.length - 1]).toEqual({
+      action: 'toggleCollapse',
+      params: { conversationId: 'conv-other' },
+    })
+
+    // Simulate virtual list reusing the same DOM node for conv-root (with a new child)
+    reusedNativeRow.setAttribute('data-cascade-id', 'conv-root')
+    doc.querySelector('[data-host-parent-trigger="conv-root"]')?.remove()
+    state = {
+      ...state,
+      lineage: {
+        'conv-other-child': { childId: 'conv-other-child', parentId: 'conv-root', forkTurnIndex: 1, createdAt: 30 },
+      },
+    }
+    runtime.applyState(state)
+    ;(reusedNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(calls[calls.length - 1]).toEqual({
+      action: 'toggleCollapse',
+      params: { conversationId: 'conv-root' },
+    })
+  })
+
+  it('keeps virtualized tree aligned inside data-index while blocking ancestor contextmenu, ignores owned title spans, and hydrates latest state on reload', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/v-root' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    doc.body.innerHTML = `
+      <aside>
+        <div data-testid="conversation-list-sidebar">
+          <div class="virtual-list relative">
+            <div data-index="0" style="position: absolute; transform: translateY(33px);">
+              <div class="radix-context-trigger">
+                <div data-testid="conversation-row-sidebar" data-cascade-id="v-root" data-selected="true">
+                  <span>真实根标题</span>
+                </div>
+              </div>
+            </div>
+            <div data-index="1" style="position: absolute; transform: translateY(66px);">
+              <div data-testid="conversation-row-sidebar" data-cascade-id="v-child" data-selected="false">
+                <span>真实子标题</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    `
+
+    const virtualSlot = doc.querySelector('[data-index="0"]')!
+    const ctxTrigger = doc.querySelector('.radix-context-trigger')!
+    let ancestorCtxCount = 0
+    virtualSlot.addEventListener('contextmenu', () => {
+      ancestorCtxCount += 1
+    })
+    ctxTrigger.addEventListener('contextmenu', () => {
+      ancestorCtxCount += 1
+    })
+
+    // Simulate reload where CDP binding __agyThreadKitCall is already present and daemon holds live state
+    const liveState: ClientStateSnapshot = {
+      lineage: {
+        'v-child': { childId: 'v-child', parentId: 'v-root', forkTurnIndex: 1, createdAt: 10 },
+      },
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+    ;(win as unknown as Record<string, unknown>).__agyThreadKitCall = (raw: string) => {
+      const req = JSON.parse(raw) as { id: string; action: string }
+      if (req.action === 'getState') {
+        const resolve = (win as unknown as Record<string, (id: string, res: unknown) => void>)
+          .__agyThreadKitResolveRpc
+        resolve?.(req.id, { ok: true, data: liveState, state: liveState })
+      }
+    }
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Reload auto-hydrated state from daemon without manual applyState
+    expect(runtime.getState().lineage['v-child']?.parentId).toBe('v-root')
+
+    // Box escaped ctxTrigger (outside ContextMenu.Trigger) yet stayed inside virtualSlot (preserving translateY)
+    const box = doc.querySelector('.atk-tree-children[data-atk-parent-id="v-root"]')!
+    expect(box).toBeTruthy()
+    expect(ctxTrigger.contains(box)).toBe(false)
+    expect(virtualSlot.contains(box)).toBe(true)
+
+    // Right-clicking child inside virtualSlot must NEVER trigger ancestor contextmenu listeners
+    const childRow = box.querySelector('.atk-tree-row[data-atk-tree-id="v-child"]')!
+    childRow.dispatchEvent(new happyWin.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }) as unknown as Event)
+    expect(ancestorCtxCount).toBe(0)
+
+    // extractRowTitle must still read host title, never our prepended .atk-tree-lead or .atk-branch-badge
+    const convs = runtime.host.readConversations('Untitled')
+    expect(convs.find((c) => c.id === 'v-root')?.title).toBe('真实根标题')
+  })
+
+  it('ignores obsidian-prism data-ag-cs-lang="auto", renders 3-level breadcrumbs with ancestors and children, and supports bookmark removal/error toast', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/conv-b1' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    doc.documentElement.lang = 'zh-CN'
+    doc.documentElement.setAttribute('data-ag-cs-lang', 'auto')
+    expect(resolveUiLocale('auto', doc)).toBe('zh-CN')
+
+    doc.body.innerHTML = `
+      <aside>
+        <div data-testid="conversation-list-sidebar">
+          <div data-sidebar-section-drop-id="main">
+            <div class="host-row-wrap"><div data-testid="conversation-row-sidebar" data-cascade-id="conv-root"><span class="truncate">主线</span></div></div>
+            <div class="host-row-wrap"><div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="true"><span class="truncate">分支 1</span></div></div>
+            <div class="host-row-wrap"><div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1a"><span class="truncate">孙分支 1a</span></div></div>
+          </div>
+        </div>
+      </aside>
+      <main>
+        <div data-testid="conversation-view" data-cascade-id="conv-b1">
+          <div data-testid="agent-response"><div data-testid="planner-response-text">回复一</div></div>
+        </div>
+      </main>
+    `
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    let state: ClientStateSnapshot = {
+      lineage: {
+        'conv-b1': { childId: 'conv-b1', parentId: 'conv-root', forkTurnIndex: 1, createdAt: 10 },
+        'conv-b1a': { childId: 'conv-b1a', parentId: 'conv-b1', forkTurnIndex: 1, createdAt: 20 },
+      },
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {
+        'conv-b1': [{ id: 'bm-1', conversationId: 'conv-b1', turnIndex: 1, label: '要点', excerpt: '回复一', createdAt: 1 }],
+      },
+      settings: { ...DEFAULT_SETTINGS, language: 'auto' },
+    }
+    const calls: Array<{ action: string; params: Record<string, unknown> }> = []
+    runtime.setTransport(async (action, params = {}) => {
+      calls.push({ action, params })
+      if (action === 'forkAtTurn') {
+        return { ok: false, error: 'backend unavailable', state }
+      }
+      if (action === 'toggleBookmark') {
+        state = { ...state, bookmarks: {} }
+        return { ok: true, state }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+
+    // Hidden child wrapper collapses cleanly via data-atk-hidden-child="1"
+    const childWrapper = doc.querySelector('[data-cascade-id="conv-b1"]')?.parentElement
+    expect(childWrapper?.getAttribute('data-atk-hidden-child')).toBe('1')
+
+    // Intermediate node conv-b1 shows BOTH ancestor (conv-root) AND child (conv-b1a) in breadcrumb bar
+    const crumbBar = doc.querySelector('.atk-breadcrumb-inner')!
+    expect(crumbBar.textContent).toContain('主线')
+    expect(crumbBar.textContent).toContain('分支 1')
+    expect(crumbBar.textContent).toContain('孙分支 1a')
+
+    // Grandchild conv-b1a shows full ancestor chain (主线 / 分支 1 / 孙分支 1a)
+    happyWin.history.replaceState({}, '', '/c/conv-b1a')
+    runtime.sync()
+    const grandchildCrumbs = doc.querySelectorAll('.atk-breadcrumb-inner .atk-crumb-parent')
+    expect(grandchildCrumbs).toHaveLength(2)
+    expect(grandchildCrumbs[0].getAttribute('data-atk-crumb-id')).toBe('conv-root')
+    expect(grandchildCrumbs[1].getAttribute('data-atk-crumb-id')).toBe('conv-b1')
+
+    // Switch back to conv-b1 and test bookmark dropdown fork error toast & direct remove button
+    happyWin.history.replaceState({}, '', '/c/conv-b1')
+    runtime.sync()
+    ;(doc.querySelector('.atk-bookmark-summary-btn') as HTMLButtonElement).click()
+    const forkFromBm = doc.querySelector('.atk-bm-actions .atk-btn-primary') as HTMLButtonElement
+    forkFromBm.click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(doc.querySelector('.atk-toast[data-tone="error"]')?.textContent).toContain('backend unavailable')
+
+    ;(doc.querySelector('.atk-bookmark-summary-btn') as HTMLButtonElement).click()
+    const removeBmBtn = doc.querySelector('[data-atk-bm-remove="1"]') as HTMLButtonElement
+    expect(removeBmBtn).toBeTruthy()
+    removeBmBtn.click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(calls.some((c) => c.action === 'toggleBookmark' && c.params.turnIndex === 1)).toBe(true)
+    expect(doc.querySelector('.atk-bookmark-summary-btn')).toBeNull()
+  })
+
+  it('renders inherited branch history inside empty branch viewport, supports collapse & parent jump, and keeps native turn indexing clean', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/conv-b1' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    doc.body.innerHTML = `
+      <div id="app">
+        <aside>
+          <div data-testid="conversation-list-sidebar">
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="false">
+              <span class="truncate">UI 重新设计</span>
+            </div>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="true">
+              <span class="truncate">UI 重新设计 · 分支 1</span>
+            </div>
+          </div>
+        </aside>
+        <main>
+          <div data-testid="conversation-view" data-cascade-id="conv-b1">
+            <div data-testid="autoscroll-viewport">
+              <div class="mx-auto w-full">
+                <div class="relative flex flex-col"></div>
+              </div>
+            </div>
+            <div data-testid="agent-input-box"></div>
+          </div>
+        </main>
+      </div>
+    `
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    const navigated: string[] = []
+    runtime.setNavigateHandler((id) => navigated.push(id))
+
+    const state: ClientStateSnapshot = {
+      lineage: {
+        'conv-b1': { childId: 'conv-b1', parentId: 'conv-root', forkTurnIndex: 2, createdAt: 10 },
+      },
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+
+    runtime.setTransport(async (action, params = {}) => {
+      if (action === 'getInheritedHistory' && params.conversationId === 'conv-b1') {
+        return {
+          ok: true,
+          data: {
+            conversationId: 'conv-b1',
+            parentId: 'conv-root',
+            parentTitle: 'UI 重新设计',
+            forkTurnIndex: 2,
+            hydrated: false,
+            turns: [
+              {
+                sourceConversationId: 'conv-root',
+                sourceTitle: 'UI 重新设计',
+                turnIndex: 1,
+                userText: '帮我重做界面',
+                assistantText: '**改动重点**\n- 支持 `light` 与 `dark`\n- 预览：[redesign.html](file:///c:/demo/redesign.html)\n\n```ts\nconst x = 1\n```',
+                toolNames: ['read_file', 'write_file'],
+              },
+              {
+                sourceConversationId: 'conv-root',
+                sourceTitle: 'UI 重新设计',
+                turnIndex: 2,
+                userText: '补上平板和手机端',
+                assistantText: '已补齐平板和移动端响应式布局。',
+                toolNames: [],
+              },
+            ],
+          },
+          state,
+        }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+    await new Promise((r) => setTimeout(r, 90))
+
+    // Mounted inside div.mx-auto with data-atk-in-column="1"
+    const historyEl = doc.querySelector('.atk-branch-history')!
+    expect(historyEl).toBeTruthy()
+    expect(historyEl.parentElement?.classList.contains('mx-auto')).toBe(true)
+    expect(historyEl.getAttribute('data-atk-in-column')).toBe('1')
+    expect(historyEl.querySelector('.atk-hist-status-pill')?.textContent).toContain('自动注入上下文')
+    expect(historyEl.querySelectorAll('.atk-hist-turn')).toHaveLength(2)
+    expect(historyEl.querySelector('.atk-hist-user-bubble')?.textContent).toBe('帮我重做界面')
+    expect(historyEl.querySelector('.atk-hist-tools')?.textContent).toContain('read_file')
+    expect(historyEl.querySelector('.atk-hist-assistant strong')?.textContent).toBe('改动重点')
+    expect(historyEl.querySelector('.atk-hist-assistant .atk-md-inline-code')?.textContent).toBe('light')
+    expect(historyEl.querySelector('.atk-hist-assistant .atk-md-file-pill')?.textContent).toBe('redesign.html')
+    expect(historyEl.querySelector('.atk-hist-assistant pre code')?.textContent).toBe('const x = 1')
+    expect(historyEl.querySelector('.atk-hist-divider-pill')?.textContent).toContain('第 2 轮分叉')
+
+    // Inherited turns must NEVER pollute native [data-testid="agent-response"] queries
+    expect(doc.querySelectorAll('[data-testid="agent-response"]')).toHaveLength(0)
+
+    // Clicking collapse button folds the history body
+    const headerBtns = historyEl.querySelectorAll('.atk-hist-header-btn')
+    ;(headerBtns[0] as HTMLButtonElement).click()
+    expect(navigated).toEqual(['conv-root'])
+    ;(headerBtns[1] as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 90))
+    expect(doc.querySelector('.atk-branch-history')?.getAttribute('data-collapsed')).toBe('true')
+
+    // Switching to root conversation removes branch history cleanly
+    happyWin.history.replaceState({}, '', '/c/conv-root')
+    doc.querySelector('[data-testid="conversation-view"]')?.setAttribute('data-cascade-id', 'conv-root')
+    runtime.sync()
+    expect(doc.querySelector('.atk-branch-history')).toBeNull()
   })
 })

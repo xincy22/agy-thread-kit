@@ -4,6 +4,8 @@ import path from 'node:path'
 import { DEFAULT_SETTINGS, mergeSettings, normalizeSettings } from '../core/settings.ts'
 import type {
   ClientStateSnapshot,
+  InheritedHistoryPayload,
+  InheritedHistoryTurn,
   LineageEdge,
   PendingHydration,
   PersistedState,
@@ -16,6 +18,10 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 function isSafeId(id: unknown): id is string {
   return typeof id === 'string' && id.trim().length > 0 && id.length <= 160 && !FORBIDDEN_KEYS.has(id)
+}
+
+function isSafeFileId(id: unknown): id is string {
+  return typeof id === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(id.trim()) && !id.includes('..')
 }
 
 function normalizeStringArray(raw: unknown, maxItems = 2000): string[] {
@@ -52,6 +58,9 @@ function normalizeLineage(raw: unknown): Record<string, LineageEdge> {
           : 1,
       ...(typeof edge.forkStepIndex === 'number' && edge.forkStepIndex >= 0
         ? { forkStepIndex: Math.floor(edge.forkStepIndex) }
+        : {}),
+      ...(typeof edge.ordinal === 'number' && edge.ordinal > 0
+        ? { ordinal: Math.floor(edge.ordinal) }
         : {}),
       createdAt:
         typeof edge.createdAt === 'number' && Number.isFinite(edge.createdAt)
@@ -182,6 +191,19 @@ export class ThreadKitStore {
     return count
   }
 
+  public getNextBranchOrdinal(parentId: string): number {
+    let count = 0
+    let maxOrdinal = 0
+    for (const edge of Object.values(this.state.lineage)) {
+      if (edge.parentId !== parentId) continue
+      count += 1
+      if (typeof edge.ordinal === 'number' && edge.ordinal > maxOrdinal) {
+        maxOrdinal = edge.ordinal
+      }
+    }
+    return Math.max(count, maxOrdinal) + 1
+  }
+
   public recordLineage(edge: LineageEdge): void {
     if (!isSafeId(edge.childId) || !isSafeId(edge.parentId) || edge.childId === edge.parentId) return
     const nextLineage = { ...this.state.lineage, [edge.childId]: edge }
@@ -211,12 +233,47 @@ export class ThreadKitStore {
     this.saveToDisk()
   }
 
+  public getTrackedConversationIds(): string[] {
+    const ids = new Set<string>()
+    for (const [cid, edge] of Object.entries(this.state.lineage)) {
+      ids.add(cid)
+      ids.add(edge.parentId)
+    }
+    for (const id of this.state.detachedIds) ids.add(id)
+    for (const id of this.state.collapsedIds) ids.add(id)
+    for (const cid of Object.keys(this.state.bookmarks)) ids.add(cid)
+    return [...ids]
+  }
+
   public removeConversations(conversationIds: readonly string[]): void {
     const removed = new Set(conversationIds.filter((id) => isSafeId(id)))
     if (removed.size === 0) return
+
+    const resolveSurvivingParent = (startParentId: string): string | null => {
+      let cursor: string | undefined = startParentId
+      const visited = new Set<string>()
+      while (cursor && !visited.has(cursor)) {
+        visited.add(cursor)
+        if (!removed.has(cursor)) return cursor
+        cursor = this.state.lineage[cursor]?.parentId
+      }
+      return null
+    }
+
     const nextLineage: Record<string, LineageEdge> = {}
     for (const [cid, edge] of Object.entries(this.state.lineage)) {
-      if (removed.has(cid) || removed.has(edge.parentId)) continue
+      if (removed.has(cid)) continue
+      if (removed.has(edge.parentId)) {
+        // 中间节点被删除/归档时，将其幸存子分支安全重挂到最近幸存祖先，绝不丢弃后代血缘
+        const survivingParent = resolveSurvivingParent(edge.parentId)
+        if (survivingParent && survivingParent !== cid) {
+          nextLineage[cid] = {
+            ...edge,
+            parentId: survivingParent,
+          }
+        }
+        continue
+      }
       nextLineage[cid] = edge
     }
     const nextBookmarks: Record<string, readonly TurnBookmark[]> = {}
@@ -231,6 +288,22 @@ export class ThreadKitStore {
       bookmarks: nextBookmarks,
     }
     this.saveToDisk()
+
+    // 同步清理已移除会话的待注入文件、完成标记与历史快照
+    for (const id of removed) {
+      if (!isSafeFileId(id)) continue
+      for (const rel of [
+        path.join('pending-hydration', `${id}.json`),
+        path.join('hydrated', `${id}.done`),
+        path.join('history-snapshots', `${id}.json`),
+      ]) {
+        try {
+          fs.rmSync(path.join(this.dataDir, rel), { force: true })
+        } catch {
+          // ignore cleanup failures
+        }
+      }
+    }
   }
 
   public toggleCollapsed(conversationId: string, explicitCollapsed?: boolean): boolean {
@@ -319,8 +392,83 @@ export class ThreadKitStore {
     return { added: true, bookmark }
   }
 
+  public isHydrated(conversationId: string): boolean {
+    if (!isSafeFileId(conversationId)) return false
+    const donePath = path.join(this.dataDir, 'hydrated', `${conversationId.trim()}.done`)
+    return fs.existsSync(donePath)
+  }
+
+  public readPendingHydration(conversationId: string): PendingHydration | null {
+    if (!isSafeFileId(conversationId)) return null
+    const filePath = path.join(this.dataDir, 'pending-hydration', `${conversationId.trim()}.json`)
+    try {
+      if (!fs.existsSync(filePath)) return null
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<PendingHydration>
+      if (typeof parsed?.systemMessage !== 'string' || !parsed.systemMessage.trim()) return null
+      return {
+        conversationId: conversationId.trim(),
+        sourceConversationId: String(parsed.sourceConversationId || ''),
+        sourceTitle: String(parsed.sourceTitle || 'Untitled'),
+        forkTurnIndex: typeof parsed.forkTurnIndex === 'number' ? parsed.forkTurnIndex : 1,
+        systemMessage: parsed.systemMessage,
+        userMarkdown: typeof parsed.userMarkdown === 'string' ? parsed.userMarkdown : '',
+        createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : 0,
+      }
+    } catch {
+      return null
+    }
+  }
+
   public writePendingHydration(payload: PendingHydration): string {
+    if (!isSafeFileId(payload.conversationId)) {
+      throw new Error(`Invalid conversationId for pending hydration: ${payload.conversationId}`)
+    }
     const filePath = path.join(this.dataDir, 'pending-hydration', `${payload.conversationId}.json`)
+    writeJsonAtomicSync(filePath, payload)
+    return filePath
+  }
+
+  public readHistorySnapshot(conversationId: string): InheritedHistoryPayload | null {
+    if (!isSafeFileId(conversationId)) return null
+    const filePath = path.join(this.dataDir, 'history-snapshots', `${conversationId.trim()}.json`)
+    try {
+      if (!fs.existsSync(filePath)) return null
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<InheritedHistoryPayload>
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.turns)) return null
+      const turns: InheritedHistoryTurn[] = []
+      for (const item of raw.turns) {
+        if (!item || typeof item !== 'object') continue
+        const t = item as Partial<InheritedHistoryTurn>
+        turns.push({
+          sourceConversationId: typeof t.sourceConversationId === 'string' ? t.sourceConversationId : '',
+          sourceTitle: typeof t.sourceTitle === 'string' ? t.sourceTitle : 'Untitled',
+          turnIndex: typeof t.turnIndex === 'number' && t.turnIndex > 0 ? Math.floor(t.turnIndex) : turns.length + 1,
+          userText: typeof t.userText === 'string' ? t.userText : '',
+          assistantText: typeof t.assistantText === 'string' ? t.assistantText : '',
+          toolNames: Array.isArray(t.toolNames)
+            ? t.toolNames.filter((x): x is string => typeof x === 'string' && x.trim() !== '')
+            : [],
+          ...(typeof t.createdAt === 'string' ? { createdAt: t.createdAt } : {}),
+        })
+      }
+      return {
+        conversationId: conversationId.trim(),
+        parentId: typeof raw.parentId === 'string' ? raw.parentId : '',
+        parentTitle: typeof raw.parentTitle === 'string' ? raw.parentTitle : 'Untitled',
+        forkTurnIndex: typeof raw.forkTurnIndex === 'number' && raw.forkTurnIndex > 0 ? Math.floor(raw.forkTurnIndex) : 1,
+        hydrated: Boolean(raw.hydrated),
+        turns,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  public writeHistorySnapshot(payload: InheritedHistoryPayload): string {
+    if (!isSafeFileId(payload.conversationId)) {
+      throw new Error(`Invalid conversationId for history snapshot: ${payload.conversationId}`)
+    }
+    const filePath = path.join(this.dataDir, 'history-snapshots', `${payload.conversationId}.json`)
     writeJsonAtomicSync(filePath, payload)
     return filePath
   }

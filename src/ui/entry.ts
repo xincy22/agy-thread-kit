@@ -3,6 +3,7 @@ import type { ClientStateSnapshot } from '../core/types.ts'
 import { createPopoverManager } from './components/popover.ts'
 import { createToastController } from './components/toast.ts'
 import { createTooltipController } from './components/tooltip.ts'
+import { branchHistoryFeature } from './features/branch-history.ts'
 import { breadcrumbBarFeature } from './features/breadcrumb-bar.ts'
 import { sidebarTreeFeature } from './features/sidebar-tree.ts'
 import { turnBookmarksFeature } from './features/turn-bookmarks.ts'
@@ -19,6 +20,7 @@ const FEATURES: readonly FeatureModule[] = [
   turnForkFeature,
   sidebarTreeFeature,
   breadcrumbBarFeature,
+  branchHistoryFeature,
   turnBookmarksFeature,
 ]
 
@@ -56,8 +58,10 @@ export function mountThreadKitRuntime(
   }
 
   let state = createDefaultClientState()
+  let stateRevision = 0
   let destroyed = false
   let syncTimer: ReturnType<typeof setTimeout> | null = null
+  let hydrateTimer: ReturnType<typeof setTimeout> | null = null
   let observedBody: HTMLElement | null = null
   const mountedFeatures = new Set<string>()
 
@@ -87,6 +91,7 @@ export function mountThreadKitRuntime(
     popovers,
     getState: () => state,
     applyState: (next) => {
+      stateRevision += 1
       state = next
       sync()
     },
@@ -112,7 +117,12 @@ export function mountThreadKitRuntime(
   function ensureBodyObserver(): void {
     if (!observer || !doc.body || observedBody === doc.body) return
     observer.disconnect()
-    observer.observe(doc.body, { childList: true, subtree: true })
+    observer.observe(doc.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-selected', 'data-cascade-id', 'data-conv-id', 'data-running', 'data-streaming'],
+    })
     observedBody = doc.body
   }
 
@@ -120,6 +130,7 @@ export function mountThreadKitRuntime(
     if (destroyed) return
     ensureStylesInjected()
     ensureBodyObserver()
+    host.probe()
     tooltips.prune()
     const flags = state.settings.features
     for (const mod of FEATURES) {
@@ -159,12 +170,34 @@ export function mountThreadKitRuntime(
   const onPopState = (): void => scheduleSync()
   win.addEventListener('popstate', onPopState)
 
+  // 窗口刷新（Ctrl+R）或重载后主动向守护进程拉取最新权威状态，避免停留在旧文档注入快照
+  if (typeof (win as unknown as { __agyThreadKitCall?: unknown }).__agyThreadKitCall === 'function') {
+    hydrateTimer = setTimeout(() => {
+      hydrateTimer = null
+      if (destroyed) return
+      const revBefore = stateRevision
+      void rpc.call<ClientStateSnapshot>('getState').then((res) => {
+        if (destroyed || stateRevision !== revBefore) return
+        const fresh = res.state ?? (res.ok ? res.data : undefined)
+        if (fresh) {
+          stateRevision += 1
+          state = fresh
+          sync()
+        }
+      })
+    }, 0)
+  }
+
   function destroy(): void {
     if (destroyed) return
     destroyed = true
     if (syncTimer !== null) {
       clearTimeout(syncTimer)
       syncTimer = null
+    }
+    if (hydrateTimer !== null) {
+      clearTimeout(hydrateTimer)
+      hydrateTimer = null
     }
     doc.removeEventListener('DOMContentLoaded', onDomReady)
     observer?.disconnect()
@@ -196,6 +229,7 @@ export function mountThreadKitRuntime(
       state = next
     },
     applyState: (next) => {
+      stateRevision += 1
       state = next
       sync()
     },

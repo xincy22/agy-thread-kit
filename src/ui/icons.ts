@@ -12,6 +12,7 @@ export type IconName =
   | 'expandAll'
   | 'collapseAll'
   | 'arrowUpLeft'
+  | 'externalLink'
   | 'more'
 
 interface PathSpec {
@@ -72,6 +73,11 @@ const ICON_PATHS: Record<IconName, readonly PathSpec[]> = {
   arrowUpLeft: [
     { tag: 'path', attrs: { d: 'M9 14 4 9l5-5' } },
     { tag: 'path', attrs: { d: 'M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11' } },
+  ],
+  externalLink: [
+    { tag: 'path', attrs: { d: 'M15 3h6v6' } },
+    { tag: 'path', attrs: { d: 'M10 14 21 3' } },
+    { tag: 'path', attrs: { d: 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6' } },
   ],
   more: [
     { tag: 'circle', attrs: { cx: '6', cy: '12', r: '1.3', fill: 'currentColor', stroke: 'none' } },

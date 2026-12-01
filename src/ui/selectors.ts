@@ -49,7 +49,8 @@ export const HOST_SELECTORS = {
     id: 'composerStopButton',
     primary:
       '[data-testid="agent-input-box"] [data-testid="input-cancel-button"], [data-testid="agent-input-box"] [data-testid="stop-button"], [data-testid="agent-input-box"] [data-testid="cancel-button"], [data-testid="agent-loading"]',
-    fallback: 'button[aria-label*="stop" i]',
+    fallback:
+      '[data-testid="agent-input-box"] button[aria-label*="stop" i], [data-testid="agent-input-box"] button[aria-label*="cancel" i]',
   },
 } as const satisfies Record<string, SelectorContract>
 
@@ -126,8 +127,8 @@ export function isAgentResponseStreaming(
 ): boolean {
   if (responseEl.getAttribute('data-streaming') === 'true') return true
   if (!isLastResponse) return false
-  return Boolean(
-    queryOne(convView, HOST_SELECTORS.composerStopButton) ||
-      queryOne(doc, HOST_SELECTORS.composerStopButton),
-  )
+  if (queryOne(convView, HOST_SELECTORS.composerStopButton)) return true
+  // 若主对话容器内已包含输入区，则不再向整页回退，避免被子代理页签的停止按钮误伤
+  if (convView.querySelector('[data-testid="agent-input-box"]')) return false
+  return Boolean(queryOne(doc, HOST_SELECTORS.composerStopButton))
 }

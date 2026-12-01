@@ -76,8 +76,8 @@ export const breadcrumbBarFeature: FeatureModule = {
 
     const sigParts = [
       activeId,
-      branchCtx.parent?.conversation.id ?? '',
-      branchCtx.parent?.conversation.title ?? '',
+      strings.breadcrumbParentPrefix,
+      ...branchCtx.ancestors.map((a) => `${a.conversation.id}:${a.conversation.title}`),
       ...branchCtx.siblings.map(
         (s) => `${s.conversation.id}:${s.conversation.title}:${s.conversation.running ? 1 : 0}`,
       ),
@@ -95,28 +95,47 @@ export const breadcrumbBarFeature: FeatureModule = {
     inner.className = `${CRUMB_INNER_CLASS} atk-crumb-pills`
     inner.setAttribute('data-atk-sig', nextSig)
 
-    if (branchCtx.parent) {
-      const parentBtn = markOwned(ctx.doc.createElement('button'))
-      parentBtn.type = 'button'
-      parentBtn.className = 'atk-crumb-parent'
-      parentBtn.title = `${strings.breadcrumbParentPrefix}: ${branchCtx.parent.conversation.title}`
-      const pText = ctx.doc.createElement('span')
-      pText.className = 'atk-crumb-parent-label'
-      pText.textContent = branchCtx.parent.conversation.title
-      parentBtn.append(createIcon(ctx.doc, 'arrowUpLeft', 12), pText)
-      parentBtn.addEventListener('click', (evt) => {
-        evt.stopPropagation()
-        ctx.host.navigateToConversation(branchCtx.parent!.conversation.id)
-      })
-      inner.appendChild(parentBtn)
+    if (branchCtx.ancestors.length > 0) {
+      for (let i = 0; i < branchCtx.ancestors.length; i++) {
+        const anc = branchCtx.ancestors[i]
+        const ancBtn = markOwned(ctx.doc.createElement('button'))
+        ancBtn.type = 'button'
+        ancBtn.className = 'atk-crumb-parent'
+        ancBtn.setAttribute('data-atk-crumb-id', anc.conversation.id)
+        ancBtn.title = `${strings.breadcrumbParentPrefix}: ${anc.conversation.title}`
+        const pText = ctx.doc.createElement('span')
+        pText.className = 'atk-crumb-parent-label'
+        pText.textContent = anc.conversation.title
+        if (i === 0) {
+          ancBtn.append(createIcon(ctx.doc, 'arrowUpLeft', 12), pText)
+        } else {
+          ancBtn.append(pText)
+        }
+        ancBtn.addEventListener('click', (evt) => {
+          evt.stopPropagation()
+          ctx.host.navigateToConversation(anc.conversation.id)
+        })
+        inner.appendChild(ancBtn)
 
-      const sep = ctx.doc.createElement('span')
-      sep.className = 'atk-crumb-sep'
-      sep.textContent = '/'
-      inner.appendChild(sep)
+        const sep = ctx.doc.createElement('span')
+        sep.className = 'atk-crumb-sep'
+        sep.textContent = '/'
+        inner.appendChild(sep)
+      }
 
       for (const sib of branchCtx.siblings) {
         inner.appendChild(buildBranchPill(ctx, sib, sib.conversation.id === activeId))
+      }
+
+      // 中间层节点同时拥有父与子时，也展示其直属子分支快速入口
+      if (branchCtx.children.length > 0) {
+        const childSep = ctx.doc.createElement('span')
+        childSep.className = 'atk-crumb-sep'
+        childSep.textContent = '→'
+        inner.appendChild(childSep)
+        for (const child of branchCtx.children) {
+          inner.appendChild(buildBranchPill(ctx, child, false))
+        }
       }
     } else {
       // 当前在根对话：展示自身标记 + 直属子分支快速切换胶囊

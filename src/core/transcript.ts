@@ -1,4 +1,4 @@
-import type { LogicalTurn, PendingHydration } from './types.ts'
+import type { InheritedHistoryTurn, LogicalTurn, PendingHydration } from './types.ts'
 
 interface RawTranscriptStep {
   readonly step_index?: unknown
@@ -18,7 +18,7 @@ const MAX_SINGLE_TEXT_CHARS = 4_000
 export function cleanUserContent(raw: string): string {
   if (!raw) return ''
   let text = raw
-  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text)
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>/i.exec(text)
   if (reqMatch) {
     text = reqMatch[1]
   }
@@ -36,6 +36,37 @@ function truncateText(text: string, limit: number): string {
 }
 
 /**
+ * 从子分支的 `transcript.jsonl` 中提取此前由 Thread Kit 注入的祖先分叉上下文（用于多级分叉透传）。
+ */
+export function extractInheritedForkContext(jsonlText: string): string | undefined {
+  if (!jsonlText || typeof jsonlText !== 'string') return undefined
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let step: RawTranscriptStep
+    try {
+      step = JSON.parse(line) as RawTranscriptStep
+    } catch {
+      continue
+    }
+    const stepType = typeof step.type === 'string' ? step.type : ''
+    const content = typeof step.content === 'string' ? step.content.trim() : ''
+    if (!content) continue
+    if (
+      (stepType === 'SYSTEM_MESSAGE' || stepType === 'GENERIC' || stepType === '') &&
+      content.includes('This conversation was forked from "')
+    ) {
+      const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content)
+      const clean = (innerMatch ? innerMatch[1] : content).trim()
+      if (clean.startsWith('This conversation was forked from "')) {
+        return clean
+      }
+    }
+  }
+  return undefined
+}
+
+/**
  * 将 Antigravity `transcript.jsonl` 解析为按时间顺序排列的 1-based 逻辑对话轮次。
  * 忽略损坏行与无关中间心跳，绝不抛出解析异常。
  */
@@ -47,7 +78,7 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
     userStepIndex: number
     assistantStepIndex: number
     userText: string
-    assistantText: string
+    assistantParts: string[]
     toolNames: Set<string>
     createdAt?: string
   }> = []
@@ -74,7 +105,7 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
         userStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
         assistantStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
         userText: cleanUserContent(content),
-        assistantText: '',
+        assistantParts: [],
         toolNames: new Set<string>(),
         createdAt: typeof step.created_at === 'string' ? step.created_at : undefined,
       }
@@ -95,8 +126,9 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
           }
         }
       }
-      if (content.trim()) {
-        active.assistantText = content.trim()
+      const trimmed = content.trim()
+      if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
+        active.assistantParts.push(trimmed)
       }
     }
   }
@@ -106,7 +138,7 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
     userStepIndex: t.userStepIndex,
     assistantStepIndex: t.assistantStepIndex,
     userText: t.userText,
-    assistantText: t.assistantText,
+    assistantText: t.assistantParts.join('\n\n'),
     toolNames: [...t.toolNames],
     createdAt: t.createdAt,
   }))
@@ -146,6 +178,7 @@ export interface BuildHydrationOptions {
   readonly sourceTitle: string
   readonly turns: readonly LogicalTurn[]
   readonly forkTurnIndex?: number
+  readonly inheritedContext?: string
   readonly maxChars?: number
   readonly now?: number
 }
@@ -171,22 +204,39 @@ export function buildForkHydrationPayload(
     'Treat the inherited turns below as established prior conversation context, and continue seamlessly from the user’s next message without re-running completed earlier steps unless asked.',
   ].join(' ')
 
+  const rawInherited = (opts.inheritedContext || '').trim()
+  let ancestorSection = ''
+  if (rawInherited) {
+    const ancestorBudget =
+      sliced.length === 0
+        ? Math.max(600, maxChars - header.length - 96)
+        : Math.max(400, Math.floor((maxChars - header.length - 160) * 0.42))
+    ancestorSection = `## Inherited Ancestor Context\n\n${truncateText(rawInherited, ancestorBudget)}`
+  }
+
+  const remainingMaxChars = Math.max(
+    1000,
+    maxChars - (ancestorSection ? ancestorSection.length + 12 : 0),
+  )
+
   let body = ''
   if (sliced.length === 0) {
-    body = '(No earlier transcript turns were available on disk; treat this as a clean branch.)'
+    body = ancestorSection
+      ? ''
+      : '(No earlier transcript turns were available on disk; treat this as a clean branch.)'
   } else {
     const blocks = sliced.map((t) => formatSingleTurnBlock(t, MAX_SINGLE_TEXT_CHARS))
     const joined = blocks.join('\n\n---\n\n')
-    if (joined.length + header.length + 128 <= maxChars) {
+    if (joined.length + header.length + 128 <= remainingMaxChars) {
       body = joined
     } else if (sliced.length > 2) {
       // 预算紧张时优先保住首轮与最末轮（用户分叉锚点所在轮次），再按剩余预算分配字数
-      const bodyBudget = Math.max(800, maxChars - header.length - 120)
+      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120)
       const keepTurns = sliced.length >= 3 ? [sliced[0], sliced[sliced.length - 1]] : sliced
       const omitted = sliced.length - keepTurns.length
       const middleSummary = `\n\n---\n\n_[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
       const msgLimit = Math.max(
-        180,
+        160,
         Math.floor((bodyBudget - middleSummary.length - 160) / (keepTurns.length * 2)),
       )
       const headBlock = formatSingleTurnBlock(keepTurns[0], msgLimit)
@@ -197,13 +247,14 @@ export function buildForkHydrationPayload(
         body = `${formatSingleTurnBlock(keepTurns[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(keepTurns[1], tightLimit)}`
       }
     } else {
-      const bodyBudget = Math.max(800, maxChars - header.length - 64)
-      const perMsg = Math.max(150, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)))
+      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64)
+      const perMsg = Math.max(140, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)))
       body = sliced.map((t) => formatSingleTurnBlock(t, perMsg)).join('\n\n---\n\n')
     }
   }
 
-  const systemMessage = `${header}\n\n${body}`
+  const sections = [header, ancestorSection, body].filter(Boolean)
+  const systemMessage = sections.join('\n\n---\n\n')
   const userMarkdown = `> **⑂ Forked from** [${safeTitle}](conversation://${opts.sourceConversationId}) · Turn #${effectiveTurn}`
 
   return {
@@ -215,4 +266,76 @@ export function buildForkHydrationPayload(
     userMarkdown,
     createdAt: opts.now ?? Date.now(),
   }
+}
+
+/**
+ * 兜底解析 `PendingHydration.systemMessage` 中的历史轮次块（当父会话 `transcript.jsonl` 已被清理时仍可回放可读历史）。
+ */
+export function parseHydrationSystemMessageTurns(
+  systemMessage: string,
+  sourceConversationId: string,
+  sourceTitle: string,
+): InheritedHistoryTurn[] {
+  if (!systemMessage || typeof systemMessage !== 'string') return []
+  const turns: InheritedHistoryTurn[] = []
+  const turnHeaderRe = /^### Turn (\d+)\s*$/gm
+  const matches: Array<{ turnIndex: number; bodyStart: number; headerStart: number }> = []
+  let m: RegExpExecArray | null
+  while ((m = turnHeaderRe.exec(systemMessage)) !== null) {
+    matches.push({
+      turnIndex: Math.max(1, Number(m[1]) || 1),
+      headerStart: m.index,
+      bodyStart: m.index + m[0].length,
+    })
+  }
+  for (let i = 0; i < matches.length; i++) {
+    const start = matches[i].bodyStart
+    const end = i + 1 < matches.length ? matches[i + 1].headerStart : systemMessage.length
+    let block = systemMessage.slice(start, end).trim()
+    block = block.replace(/(?:\r?\n)+---(?:\r?\n[\s\S]*)?$/, '').trim()
+    if (!block) continue
+
+    let userText = ''
+    let assistantText = ''
+    let toolNames: string[] = []
+
+    const assistantMarker = '\n**Assistant:**\n'
+    const assistantStart =
+      block.startsWith('**Assistant:**\n') ? 0 : block.indexOf(assistantMarker)
+    let beforeAssistant = block
+    if (assistantStart >= 0) {
+      beforeAssistant = block.slice(0, assistantStart).trim()
+      assistantText = block
+        .slice(assistantStart + (assistantStart === 0 ? '**Assistant:**\n'.length : assistantMarker.length))
+        .trim()
+    }
+
+    const toolsRe = /(?:^|\n)_Tools used:\s*([^\n]+)_/
+    const toolsMatch = toolsRe.exec(beforeAssistant)
+    if (toolsMatch) {
+      toolNames = toolsMatch[1]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+      beforeAssistant = beforeAssistant.replace(toolsRe, '').trim()
+    }
+
+    if (beforeAssistant.startsWith('**User:**\n')) {
+      userText = beforeAssistant.slice('**User:**\n'.length).trim()
+    } else if (beforeAssistant.startsWith('**User:**')) {
+      userText = beforeAssistant.slice('**User:**'.length).trim()
+    }
+
+    if (userText || assistantText || toolNames.length > 0) {
+      turns.push({
+        sourceConversationId,
+        sourceTitle,
+        turnIndex: matches[i].turnIndex,
+        userText,
+        assistantText,
+        toolNames,
+      })
+    }
+  }
+  return turns
 }

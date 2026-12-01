@@ -141,7 +141,13 @@ var CdpConnection = class _CdpConnection {
         reject,
         timer
       });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
   async evaluate(expression, timeoutMs = 8e3) {
@@ -287,7 +293,7 @@ var MAX_SINGLE_TEXT_CHARS = 4e3;
 function cleanUserContent(raw) {
   if (!raw) return "";
   let text = raw;
-  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(text);
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*)\s*<\/USER_REQUEST>/i.exec(text);
   if (reqMatch) {
     text = reqMatch[1];
   }
@@ -299,6 +305,30 @@ function truncateText(text, limit) {
   if (clean.length <= limit) return clean;
   return `${clean.slice(0, Math.max(0, limit - 16))}
 ... [truncated]`;
+}
+function extractInheritedForkContext(jsonlText) {
+  if (!jsonlText || typeof jsonlText !== "string") return void 0;
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let step;
+    try {
+      step = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const stepType = typeof step.type === "string" ? step.type : "";
+    const content = typeof step.content === "string" ? step.content.trim() : "";
+    if (!content) continue;
+    if ((stepType === "SYSTEM_MESSAGE" || stepType === "GENERIC" || stepType === "") && content.includes('This conversation was forked from "')) {
+      const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content);
+      const clean = (innerMatch ? innerMatch[1] : content).trim();
+      if (clean.startsWith('This conversation was forked from "')) {
+        return clean;
+      }
+    }
+  }
+  return void 0;
 }
 function parseTranscriptTurns(jsonlText) {
   if (!jsonlText || typeof jsonlText !== "string") return [];
@@ -323,7 +353,7 @@ function parseTranscriptTurns(jsonlText) {
         userStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
         assistantStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
         userText: cleanUserContent(content),
-        assistantText: "",
+        assistantParts: [],
         toolNames: /* @__PURE__ */ new Set(),
         createdAt: typeof step.created_at === "string" ? step.created_at : void 0
       };
@@ -342,8 +372,9 @@ function parseTranscriptTurns(jsonlText) {
           }
         }
       }
-      if (content.trim()) {
-        active.assistantText = content.trim();
+      const trimmed = content.trim();
+      if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
+        active.assistantParts.push(trimmed);
       }
     }
   }
@@ -352,7 +383,7 @@ function parseTranscriptTurns(jsonlText) {
     userStepIndex: t.userStepIndex,
     assistantStepIndex: t.assistantStepIndex,
     userText: t.userText,
-    assistantText: t.assistantText,
+    assistantText: t.assistantParts.join("\n\n"),
     toolNames: [...t.toolNames],
     createdAt: t.createdAt
   }));
@@ -389,16 +420,28 @@ function buildForkHydrationPayload(targetConversationId, opts) {
     `This conversation was forked from "${safeTitle}" (conversationId: ${opts.sourceConversationId}) right after Turn #${effectiveTurn}.`,
     "Treat the inherited turns below as established prior conversation context, and continue seamlessly from the user\u2019s next message without re-running completed earlier steps unless asked."
   ].join(" ");
+  const rawInherited = (opts.inheritedContext || "").trim();
+  let ancestorSection = "";
+  if (rawInherited) {
+    const ancestorBudget = sliced.length === 0 ? Math.max(600, maxChars - header.length - 96) : Math.max(400, Math.floor((maxChars - header.length - 160) * 0.42));
+    ancestorSection = `## Inherited Ancestor Context
+
+${truncateText(rawInherited, ancestorBudget)}`;
+  }
+  const remainingMaxChars = Math.max(
+    1e3,
+    maxChars - (ancestorSection ? ancestorSection.length + 12 : 0)
+  );
   let body = "";
   if (sliced.length === 0) {
-    body = "(No earlier transcript turns were available on disk; treat this as a clean branch.)";
+    body = ancestorSection ? "" : "(No earlier transcript turns were available on disk; treat this as a clean branch.)";
   } else {
     const blocks = sliced.map((t) => formatSingleTurnBlock(t, MAX_SINGLE_TEXT_CHARS));
     const joined = blocks.join("\n\n---\n\n");
-    if (joined.length + header.length + 128 <= maxChars) {
+    if (joined.length + header.length + 128 <= remainingMaxChars) {
       body = joined;
     } else if (sliced.length > 2) {
-      const bodyBudget = Math.max(800, maxChars - header.length - 120);
+      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120);
       const keepTurns = sliced.length >= 3 ? [sliced[0], sliced[sliced.length - 1]] : sliced;
       const omitted = sliced.length - keepTurns.length;
       const middleSummary = `
@@ -411,7 +454,7 @@ _[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_
 
 `;
       const msgLimit = Math.max(
-        180,
+        160,
         Math.floor((bodyBudget - middleSummary.length - 160) / (keepTurns.length * 2))
       );
       const headBlock = formatSingleTurnBlock(keepTurns[0], msgLimit);
@@ -422,14 +465,13 @@ _[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_
         body = `${formatSingleTurnBlock(keepTurns[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(keepTurns[1], tightLimit)}`;
       }
     } else {
-      const bodyBudget = Math.max(800, maxChars - header.length - 64);
-      const perMsg = Math.max(150, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)));
+      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64);
+      const perMsg = Math.max(140, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)));
       body = sliced.map((t) => formatSingleTurnBlock(t, perMsg)).join("\n\n---\n\n");
     }
   }
-  const systemMessage = `${header}
-
-${body}`;
+  const sections = [header, ancestorSection, body].filter(Boolean);
+  const systemMessage = sections.join("\n\n---\n\n");
   const userMarkdown = `> **\u2442 Forked from** [${safeTitle}](conversation://${opts.sourceConversationId}) \xB7 Turn #${effectiveTurn}`;
   return {
     conversationId: targetConversationId,
@@ -441,9 +483,62 @@ ${body}`;
     createdAt: opts.now ?? Date.now()
   };
 }
+function parseHydrationSystemMessageTurns(systemMessage, sourceConversationId, sourceTitle) {
+  if (!systemMessage || typeof systemMessage !== "string") return [];
+  const turns = [];
+  const turnHeaderRe = /^### Turn (\d+)\s*$/gm;
+  const matches = [];
+  let m;
+  while ((m = turnHeaderRe.exec(systemMessage)) !== null) {
+    matches.push({
+      turnIndex: Math.max(1, Number(m[1]) || 1),
+      headerStart: m.index,
+      bodyStart: m.index + m[0].length
+    });
+  }
+  for (let i = 0; i < matches.length; i++) {
+    const start = matches[i].bodyStart;
+    const end = i + 1 < matches.length ? matches[i + 1].headerStart : systemMessage.length;
+    let block = systemMessage.slice(start, end).trim();
+    block = block.replace(/(?:\r?\n)+---(?:\r?\n[\s\S]*)?$/, "").trim();
+    if (!block) continue;
+    let userText = "";
+    let assistantText = "";
+    let toolNames = [];
+    const assistantMarker = "\n**Assistant:**\n";
+    const assistantStart = block.startsWith("**Assistant:**\n") ? 0 : block.indexOf(assistantMarker);
+    let beforeAssistant = block;
+    if (assistantStart >= 0) {
+      beforeAssistant = block.slice(0, assistantStart).trim();
+      assistantText = block.slice(assistantStart + (assistantStart === 0 ? "**Assistant:**\n".length : assistantMarker.length)).trim();
+    }
+    const toolsRe = /(?:^|\n)_Tools used:\s*([^\n]+)_/;
+    const toolsMatch = toolsRe.exec(beforeAssistant);
+    if (toolsMatch) {
+      toolNames = toolsMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+      beforeAssistant = beforeAssistant.replace(toolsRe, "").trim();
+    }
+    if (beforeAssistant.startsWith("**User:**\n")) {
+      userText = beforeAssistant.slice("**User:**\n".length).trim();
+    } else if (beforeAssistant.startsWith("**User:**")) {
+      userText = beforeAssistant.slice("**User:**".length).trim();
+    }
+    if (userText || assistantText || toolNames.length > 0) {
+      turns.push({
+        sourceConversationId,
+        sourceTitle,
+        turnIndex: matches[i].turnIndex,
+        userText,
+        assistantText,
+        toolNames
+      });
+    }
+  }
+  return turns;
+}
 
 // src/daemon/fork-service.ts
-function readTranscriptTurnsSafe(appDataDirs, conversationId) {
+function readTranscriptRawSafe(appDataDirs, conversationId) {
   for (const baseDir of appDataDirs) {
     const transcriptPath = path.join(
       baseDir,
@@ -456,12 +551,11 @@ function readTranscriptTurnsSafe(appDataDirs, conversationId) {
     try {
       if (!fs.existsSync(transcriptPath)) continue;
       const text = fs.readFileSync(transcriptPath, "utf8");
-      const turns = parseTranscriptTurns(text);
-      if (turns.length > 0) return turns;
+      if (text.trim()) return text;
     } catch {
     }
   }
-  return [];
+  return "";
 }
 function buildDefaultBranchTitle(baseTitle, siblingOrdinal, language) {
   const cleanBase = baseTitle.replace(/\s+/g, " ").trim() || "Untitled";
@@ -473,11 +567,58 @@ var ForkService = class {
   store;
   api;
   appDataDirs;
+  titleCache = /* @__PURE__ */ new Map();
   constructor(options) {
     this.store = options.store;
     this.api = options.api;
     const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir];
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))];
+  }
+  async resolveConversationTitle(conversationId, hint) {
+    const cleanHint = hint?.trim();
+    if (cleanHint && cleanHint !== "Untitled") {
+      this.titleCache.set(conversationId, cleanHint);
+      return cleanHint;
+    }
+    const cached = this.titleCache.get(conversationId);
+    if (cached) return cached;
+    if (this.api.isConfigured()) {
+      try {
+        const record = await this.api.getConversation(conversationId);
+        const resolved = record?.annotations?.title?.trim() || record?.state?.summary?.trim();
+        if (resolved) {
+          this.titleCache.set(conversationId, resolved);
+          return resolved;
+        }
+      } catch {
+      }
+    }
+    return cleanHint || "Untitled";
+  }
+  resolveInheritedContext(sourceId, rawTranscript, depth = 0, visited = /* @__PURE__ */ new Set()) {
+    if (depth > 3 || visited.has(sourceId)) return void 0;
+    visited.add(sourceId);
+    const pending = this.store.readPendingHydration(sourceId);
+    if (pending?.systemMessage?.trim()) {
+      return pending.systemMessage.trim();
+    }
+    const fromTranscript = extractInheritedForkContext(rawTranscript);
+    if (fromTranscript) return fromTranscript;
+    const edge = this.store.getState().lineage[sourceId];
+    if (!edge?.parentId || visited.has(edge.parentId)) return void 0;
+    const parentRaw = readTranscriptRawSafe(this.appDataDirs, edge.parentId);
+    const parentTurns = parseTranscriptTurns(parentRaw);
+    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentRaw, depth + 1, visited);
+    if (parentTurns.length === 0 && !grandparentCtx) return void 0;
+    const reconstructed = buildForkHydrationPayload(sourceId, {
+      sourceConversationId: edge.parentId,
+      sourceTitle: edge.parentId,
+      turns: parentTurns,
+      forkTurnIndex: edge.forkTurnIndex,
+      inheritedContext: grandparentCtx,
+      maxChars: 12e3
+    });
+    return reconstructed.systemMessage;
   }
   async forkAtTurn(params) {
     const sourceId = params.sourceConversationId?.trim();
@@ -492,11 +633,13 @@ var ForkService = class {
     const sourceTitle = sourceRecord?.annotations?.title?.trim() || sourceRecord?.state?.summary?.trim() || params.sourceTitleHint?.trim() || "Untitled";
     const projectId = sourceRecord?.metadata?.projectId?.trim() || params.projectIdHint?.trim() || void 0;
     const environmentId = projectId && sourceRecord?.metadata?.environmentId?.trim() ? sourceRecord.metadata.environmentId.trim() : void 0;
-    const turns = readTranscriptTurnsSafe(this.appDataDirs, sourceId);
+    const rawTranscript = readTranscriptRawSafe(this.appDataDirs, sourceId);
+    const turns = parseTranscriptTurns(rawTranscript);
+    const inheritedContext = this.resolveInheritedContext(sourceId, rawTranscript);
     const sliced = sliceTurnsUpTo(turns, params.turnIndex);
     const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, Math.floor(params.turnIndex ?? 1));
     const forkStepIndex = sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : void 0;
-    const ordinal = this.store.countDirectChildren(sourceId) + 1;
+    const ordinal = this.store.getNextBranchOrdinal(sourceId);
     const title = params.customTitle?.trim() ? params.customTitle.trim().slice(0, 120) : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language);
     const created = await this.api.createConversation({
       projectId,
@@ -508,14 +651,42 @@ var ForkService = class {
       sourceConversationId: sourceId,
       sourceTitle,
       turns,
-      forkTurnIndex: effectiveTurn
+      forkTurnIndex: effectiveTurn,
+      inheritedContext
     });
+    this.titleCache.set(sourceId, sourceTitle);
+    this.titleCache.set(created.id, title);
+    const ancestorHistory = await this.getInheritedHistory(sourceId).catch(() => null);
+    const snapshotTurns = [
+      ...ancestorHistory?.turns ?? [],
+      ...sliced.map((t) => ({
+        sourceConversationId: sourceId,
+        sourceTitle,
+        turnIndex: t.turnIndex,
+        userText: t.userText,
+        assistantText: t.assistantText,
+        toolNames: [...t.toolNames],
+        ...t.createdAt ? { createdAt: t.createdAt } : {}
+      }))
+    ];
     this.store.writePendingHydration(hydration);
+    try {
+      this.store.writeHistorySnapshot({
+        conversationId: created.id,
+        parentId: sourceId,
+        parentTitle: sourceTitle,
+        forkTurnIndex: effectiveTurn,
+        hydrated: false,
+        turns: snapshotTurns
+      });
+    } catch {
+    }
     this.store.recordLineage({
       childId: created.id,
       parentId: sourceId,
       forkTurnIndex: effectiveTurn,
       ...typeof forkStepIndex === "number" ? { forkStepIndex } : {},
+      ordinal,
       createdAt: Date.now()
     });
     return {
@@ -524,6 +695,78 @@ var ForkService = class {
       parentId: sourceId,
       forkTurnIndex: effectiveTurn,
       state: this.store.getClientState()
+    };
+  }
+  /**
+   * 按祖先链从根到父的时间顺序收集某条分支继承的历史对话轮次，供对话区可视化回放。
+   */
+  async getInheritedHistory(conversationId) {
+    const cid = conversationId?.trim();
+    if (!cid) return null;
+    const state = this.store.getState();
+    if (state.detachedIds.includes(cid)) return null;
+    const directEdge = state.lineage[cid];
+    if (!directEdge) return null;
+    const chain = [];
+    const visited = /* @__PURE__ */ new Set([cid]);
+    let cursor = directEdge;
+    while (cursor && chain.length < 8) {
+      chain.push(cursor);
+      if (visited.has(cursor.parentId)) break;
+      visited.add(cursor.parentId);
+      if (state.detachedIds.includes(cursor.parentId)) break;
+      cursor = state.lineage[cursor.parentId];
+    }
+    chain.reverse();
+    const pendingDirect = this.store.readPendingHydration(cid);
+    const directSnapshot = this.store.readHistorySnapshot(cid);
+    const hydrated = this.store.isHydrated(cid) || !pendingDirect;
+    const collected = [];
+    let directParentTitle = "Untitled";
+    for (const edge of chain) {
+      const edgePending = edge.childId === cid ? pendingDirect : this.store.readPendingHydration(edge.childId);
+      const edgeSnapshot = edge.childId === cid ? directSnapshot : this.store.readHistorySnapshot(edge.childId);
+      const titleHint = edgePending?.sourceTitle || (edgeSnapshot?.parentId === edge.parentId ? edgeSnapshot.parentTitle : void 0);
+      const segTitle = await this.resolveConversationTitle(edge.parentId, titleHint);
+      if (edge.childId === cid) {
+        directParentTitle = segTitle;
+      }
+      const rawTranscript = readTranscriptRawSafe(this.appDataDirs, edge.parentId);
+      const parsed = parseTranscriptTurns(rawTranscript);
+      const sliced = sliceTurnsUpTo(parsed, edge.forkTurnIndex);
+      if (sliced.length > 0) {
+        for (const t of sliced) {
+          collected.push({
+            sourceConversationId: edge.parentId,
+            sourceTitle: segTitle,
+            turnIndex: t.turnIndex,
+            userText: t.userText,
+            assistantText: t.assistantText,
+            toolNames: [...t.toolNames],
+            ...t.createdAt ? { createdAt: t.createdAt } : {}
+          });
+        }
+        continue;
+      }
+      const snapMatched = (edgeSnapshot?.turns ?? []).filter(
+        (t) => t.sourceConversationId === edge.parentId
+      );
+      if (snapMatched.length > 0) {
+        collected.push(...snapMatched);
+      } else if (collected.length === 0 && edgePending?.systemMessage) {
+        collected.push(
+          ...parseHydrationSystemMessageTurns(edgePending.systemMessage, edge.parentId, segTitle)
+        );
+      }
+    }
+    const finalTurns = collected.length > 0 ? collected : [...directSnapshot?.turns ?? []];
+    return {
+      conversationId: cid,
+      parentId: directEdge.parentId,
+      parentTitle: directParentTitle,
+      forkTurnIndex: directEdge.forkTurnIndex,
+      hydrated,
+      turns: finalTurns
     };
   }
   async renameConversation(conversationId, title) {
@@ -542,9 +785,11 @@ var ForkService = class {
   async archiveBranches(conversationIds, mode = "archive") {
     const processedIds = [];
     const failedIds = [];
+    const seen = /* @__PURE__ */ new Set();
     for (const rawId of conversationIds) {
       const id = rawId?.trim();
-      if (!id) continue;
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
       try {
         if (mode === "delete") {
           await this.api.deleteConversation(id);
@@ -552,8 +797,12 @@ var ForkService = class {
           await this.api.updateConversation(id, { archived: true });
         }
         processedIds.push(id);
-      } catch {
-        failedIds.push(id);
+      } catch (err) {
+        if (mode === "delete" && err instanceof ConversationServiceError && err.status === 404) {
+          processedIds.push(id);
+        } else {
+          failedIds.push(id);
+        }
       }
     }
     if (processedIds.length > 0) {
@@ -564,6 +813,28 @@ var ForkService = class {
       failedIds,
       state: this.store.getClientState()
     };
+  }
+  /**
+   * 通过官方 GetConversation 核验本地跟踪的会话 ID，仅对明确返回 HTTP 404 的已删会话清理幽灵状态。
+   */
+  async pruneDeletedConversations() {
+    if (!this.api.isConfigured()) return [];
+    const tracked = this.store.getTrackedConversationIds();
+    if (tracked.length === 0) return [];
+    const missingIds = [];
+    for (const id of tracked) {
+      try {
+        await this.api.getConversation(id);
+      } catch (err) {
+        if (err instanceof ConversationServiceError && err.status === 404) {
+          missingIds.push(id);
+        }
+      }
+    }
+    if (missingIds.length > 0) {
+      this.store.removeConversations(missingIds);
+    }
+    return missingIds;
   }
 };
 
@@ -716,6 +987,10 @@ function createRpcRouter(deps) {
           data = store.getClientState();
           break;
         }
+        case "getInheritedHistory": {
+          data = await forkService.getInheritedHistory(asString(params.conversationId));
+          break;
+        }
         case "forkAtTurn": {
           const result = await forkService.forkAtTurn({
             sourceConversationId: asString(params.sourceConversationId),
@@ -823,14 +1098,16 @@ var FEATURE_IDS = Object.freeze([
   "sidebarTree",
   "breadcrumbBar",
   "turnBookmarks",
-  "treeBulkActions"
+  "treeBulkActions",
+  "branchHistory"
 ]);
 var DEFAULT_FEATURE_FLAGS = Object.freeze({
   turnFork: true,
   sidebarTree: true,
   breadcrumbBar: true,
   turnBookmarks: true,
-  treeBulkActions: true
+  treeBulkActions: true,
+  branchHistory: true
 });
 var DEFAULT_SETTINGS = Object.freeze({
   features: DEFAULT_FEATURE_FLAGS,
@@ -883,6 +1160,9 @@ var FORBIDDEN_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "proto
 function isSafeId(id) {
   return typeof id === "string" && id.trim().length > 0 && id.length <= 160 && !FORBIDDEN_KEYS.has(id);
 }
+function isSafeFileId(id) {
+  return typeof id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(id.trim()) && !id.includes("..");
+}
 function normalizeStringArray(raw, maxItems = 2e3) {
   if (!Array.isArray(raw)) return [];
   const seen = /* @__PURE__ */ new Set();
@@ -912,6 +1192,7 @@ function normalizeLineage(raw) {
       parentId,
       forkTurnIndex: typeof edge.forkTurnIndex === "number" && edge.forkTurnIndex > 0 ? Math.floor(edge.forkTurnIndex) : 1,
       ...typeof edge.forkStepIndex === "number" && edge.forkStepIndex >= 0 ? { forkStepIndex: Math.floor(edge.forkStepIndex) } : {},
+      ...typeof edge.ordinal === "number" && edge.ordinal > 0 ? { ordinal: Math.floor(edge.ordinal) } : {},
       createdAt: typeof edge.createdAt === "number" && Number.isFinite(edge.createdAt) ? edge.createdAt : 0
     };
   }
@@ -1022,6 +1303,18 @@ var ThreadKitStore = class {
     }
     return count;
   }
+  getNextBranchOrdinal(parentId) {
+    let count = 0;
+    let maxOrdinal = 0;
+    for (const edge of Object.values(this.state.lineage)) {
+      if (edge.parentId !== parentId) continue;
+      count += 1;
+      if (typeof edge.ordinal === "number" && edge.ordinal > maxOrdinal) {
+        maxOrdinal = edge.ordinal;
+      }
+    }
+    return Math.max(count, maxOrdinal) + 1;
+  }
   recordLineage(edge) {
     if (!isSafeId(edge.childId) || !isSafeId(edge.parentId) || edge.childId === edge.parentId) return;
     const nextLineage = { ...this.state.lineage, [edge.childId]: edge };
@@ -1048,12 +1341,43 @@ var ThreadKitStore = class {
     };
     this.saveToDisk();
   }
+  getTrackedConversationIds() {
+    const ids = /* @__PURE__ */ new Set();
+    for (const [cid, edge] of Object.entries(this.state.lineage)) {
+      ids.add(cid);
+      ids.add(edge.parentId);
+    }
+    for (const id of this.state.detachedIds) ids.add(id);
+    for (const id of this.state.collapsedIds) ids.add(id);
+    for (const cid of Object.keys(this.state.bookmarks)) ids.add(cid);
+    return [...ids];
+  }
   removeConversations(conversationIds) {
     const removed = new Set(conversationIds.filter((id) => isSafeId(id)));
     if (removed.size === 0) return;
+    const resolveSurvivingParent = (startParentId) => {
+      let cursor = startParentId;
+      const visited = /* @__PURE__ */ new Set();
+      while (cursor && !visited.has(cursor)) {
+        visited.add(cursor);
+        if (!removed.has(cursor)) return cursor;
+        cursor = this.state.lineage[cursor]?.parentId;
+      }
+      return null;
+    };
     const nextLineage = {};
     for (const [cid, edge] of Object.entries(this.state.lineage)) {
-      if (removed.has(cid) || removed.has(edge.parentId)) continue;
+      if (removed.has(cid)) continue;
+      if (removed.has(edge.parentId)) {
+        const survivingParent = resolveSurvivingParent(edge.parentId);
+        if (survivingParent && survivingParent !== cid) {
+          nextLineage[cid] = {
+            ...edge,
+            parentId: survivingParent
+          };
+        }
+        continue;
+      }
       nextLineage[cid] = edge;
     }
     const nextBookmarks = {};
@@ -1068,6 +1392,19 @@ var ThreadKitStore = class {
       bookmarks: nextBookmarks
     };
     this.saveToDisk();
+    for (const id of removed) {
+      if (!isSafeFileId(id)) continue;
+      for (const rel of [
+        path3.join("pending-hydration", `${id}.json`),
+        path3.join("hydrated", `${id}.done`),
+        path3.join("history-snapshots", `${id}.json`)
+      ]) {
+        try {
+          fs3.rmSync(path3.join(this.dataDir, rel), { force: true });
+        } catch {
+        }
+      }
+    }
   }
   toggleCollapsed(conversationId, explicitCollapsed) {
     if (!isSafeId(conversationId)) return false;
@@ -1135,8 +1472,77 @@ var ThreadKitStore = class {
     this.saveToDisk();
     return { added: true, bookmark };
   }
+  isHydrated(conversationId) {
+    if (!isSafeFileId(conversationId)) return false;
+    const donePath = path3.join(this.dataDir, "hydrated", `${conversationId.trim()}.done`);
+    return fs3.existsSync(donePath);
+  }
+  readPendingHydration(conversationId) {
+    if (!isSafeFileId(conversationId)) return null;
+    const filePath = path3.join(this.dataDir, "pending-hydration", `${conversationId.trim()}.json`);
+    try {
+      if (!fs3.existsSync(filePath)) return null;
+      const parsed = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+      if (typeof parsed?.systemMessage !== "string" || !parsed.systemMessage.trim()) return null;
+      return {
+        conversationId: conversationId.trim(),
+        sourceConversationId: String(parsed.sourceConversationId || ""),
+        sourceTitle: String(parsed.sourceTitle || "Untitled"),
+        forkTurnIndex: typeof parsed.forkTurnIndex === "number" ? parsed.forkTurnIndex : 1,
+        systemMessage: parsed.systemMessage,
+        userMarkdown: typeof parsed.userMarkdown === "string" ? parsed.userMarkdown : "",
+        createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0
+      };
+    } catch {
+      return null;
+    }
+  }
   writePendingHydration(payload) {
+    if (!isSafeFileId(payload.conversationId)) {
+      throw new Error(`Invalid conversationId for pending hydration: ${payload.conversationId}`);
+    }
     const filePath = path3.join(this.dataDir, "pending-hydration", `${payload.conversationId}.json`);
+    writeJsonAtomicSync(filePath, payload);
+    return filePath;
+  }
+  readHistorySnapshot(conversationId) {
+    if (!isSafeFileId(conversationId)) return null;
+    const filePath = path3.join(this.dataDir, "history-snapshots", `${conversationId.trim()}.json`);
+    try {
+      if (!fs3.existsSync(filePath)) return null;
+      const raw = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+      if (!raw || typeof raw !== "object" || !Array.isArray(raw.turns)) return null;
+      const turns = [];
+      for (const item of raw.turns) {
+        if (!item || typeof item !== "object") continue;
+        const t = item;
+        turns.push({
+          sourceConversationId: typeof t.sourceConversationId === "string" ? t.sourceConversationId : "",
+          sourceTitle: typeof t.sourceTitle === "string" ? t.sourceTitle : "Untitled",
+          turnIndex: typeof t.turnIndex === "number" && t.turnIndex > 0 ? Math.floor(t.turnIndex) : turns.length + 1,
+          userText: typeof t.userText === "string" ? t.userText : "",
+          assistantText: typeof t.assistantText === "string" ? t.assistantText : "",
+          toolNames: Array.isArray(t.toolNames) ? t.toolNames.filter((x) => typeof x === "string" && x.trim() !== "") : [],
+          ...typeof t.createdAt === "string" ? { createdAt: t.createdAt } : {}
+        });
+      }
+      return {
+        conversationId: conversationId.trim(),
+        parentId: typeof raw.parentId === "string" ? raw.parentId : "",
+        parentTitle: typeof raw.parentTitle === "string" ? raw.parentTitle : "Untitled",
+        forkTurnIndex: typeof raw.forkTurnIndex === "number" && raw.forkTurnIndex > 0 ? Math.floor(raw.forkTurnIndex) : 1,
+        hydrated: Boolean(raw.hydrated),
+        turns
+      };
+    } catch {
+      return null;
+    }
+  }
+  writeHistorySnapshot(payload) {
+    if (!isSafeFileId(payload.conversationId)) {
+      throw new Error(`Invalid conversationId for history snapshot: ${payload.conversationId}`);
+    }
+    const filePath = path3.join(this.dataDir, "history-snapshots", `${payload.conversationId}.json`);
     writeJsonAtomicSync(filePath, payload);
     return filePath;
   }
@@ -1145,6 +1551,7 @@ var ThreadKitStore = class {
 // src/daemon/main.ts
 var BINDING_NAME = "__agyThreadKitCall";
 var POLL_INTERVAL_MS = 2500;
+var PRUNE_INTERVAL_MS = 3e4;
 function resolveUiBundlePath() {
   const pluginRoot = process.env.PLUGIN_ROOT?.trim();
   const selfDir = path4.dirname(fileURLToPath(import.meta.url));
@@ -1159,9 +1566,20 @@ function resolveUiBundlePath() {
   }
   return candidates[0];
 }
-function readUiBundleCode() {
+function readUiBundleWithSig() {
   const bundlePath = resolveUiBundlePath();
-  return fs4.readFileSync(bundlePath, "utf8");
+  const stat = fs4.statSync(bundlePath);
+  const sig = `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+  return { code: fs4.readFileSync(bundlePath, "utf8"), sig };
+}
+function getUiBundleSigSafe() {
+  try {
+    const bundlePath = resolveUiBundlePath();
+    const stat = fs4.statSync(bundlePath);
+    return `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+  } catch {
+    return "";
+  }
 }
 function serializeForEval(value) {
   return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, (c) => {
@@ -1174,15 +1592,18 @@ function buildInjectPayload(uiBundleCode, initialState) {
 }
 var ThreadKitDaemon = class {
   store;
+  forkService;
   router;
   configPath;
   attached = /* @__PURE__ */ new Map();
   api;
   uiBundleCode = "";
+  uiBundleSig = "";
   pollTimer = null;
   ticking = false;
   stopped = false;
   lastLogStatus = "";
+  lastPruneAt = 0;
   constructor() {
     const dataDir = resolveDaemonDataDir();
     const appDataDir = resolveAppDataDir();
@@ -1190,10 +1611,10 @@ var ThreadKitDaemon = class {
     this.configPath = resolveGlobalConfigPath();
     this.store = new ThreadKitStore(dataDir);
     this.api = new ConversationServiceClient();
-    const forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs });
+    this.forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs });
     this.router = createRpcRouter({
       store: this.store,
-      forkService,
+      forkService: this.forkService,
       onStateChanged: (nextState) => {
         void this.broadcastState(nextState);
       }
@@ -1204,11 +1625,27 @@ var ThreadKitDaemon = class {
     this.lastLogStatus = key;
     console.log(`[thread-kit] ${message}`);
   }
+  async refreshNewDocumentScript(entry, state) {
+    if (!this.uiBundleCode || entry.conn.isClosed()) return;
+    const prevId = entry.newDocScriptId;
+    const scriptSource = buildInjectPayload(this.uiBundleCode, state);
+    const added = await entry.conn.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: scriptSource
+    }).catch(() => null);
+    if (added?.identifier) {
+      entry.newDocScriptId = added.identifier;
+      if (prevId && prevId !== added.identifier) {
+        await entry.conn.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: prevId }).catch(() => {
+        });
+      }
+    }
+  }
   async broadcastState(state) {
     const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`;
     for (const entry of this.attached.values()) {
       await entry.conn.evaluate(expr).catch(() => {
       });
+      await this.refreshNewDocumentScript(entry, state);
     }
   }
   async attachPage(targetId, wsUrl) {
@@ -1236,6 +1673,9 @@ var ThreadKitDaemon = class {
         entry.mainContextIds.delete(params.executionContextId);
       }
     });
+    conn.on("Runtime.executionContextsCleared", () => {
+      entry.mainContextIds.clear();
+    });
     conn.on("Runtime.bindingCalled", (params) => {
       if (params.name !== BINDING_NAME) return;
       const ctxId = typeof params.executionContextId === "number" ? params.executionContextId : -1;
@@ -1249,23 +1689,29 @@ var ThreadKitDaemon = class {
         });
       });
     });
-    await conn.send("Page.enable");
-    await conn.send("Runtime.enable");
     try {
-      const tree = await conn.send("Page.getFrameTree");
-      if (tree?.frameTree?.frame?.id) {
-        entry.mainFrameId = tree.frameTree.frame.id;
+      await conn.send("Page.enable");
+      try {
+        const tree = await conn.send("Page.getFrameTree");
+        if (tree?.frameTree?.frame?.id) {
+          entry.mainFrameId = tree.frameTree.frame.id;
+        }
+      } catch {
       }
-    } catch {
+      await conn.send("Runtime.enable");
+      await conn.send("Runtime.addBinding", { name: BINDING_NAME });
+      const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState());
+      const added = await conn.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: scriptSource
+      }).catch(() => null);
+      entry.newDocScriptId = added?.identifier ?? null;
+      await conn.evaluate(scriptSource).catch(() => {
+      });
+    } catch (err) {
+      this.attached.delete(targetId);
+      conn.close();
+      throw err;
     }
-    await conn.send("Runtime.addBinding", { name: BINDING_NAME });
-    const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState());
-    const added = await conn.send("Page.addScriptToEvaluateOnNewDocument", {
-      source: scriptSource
-    }).catch(() => null);
-    entry.newDocScriptId = added?.identifier ?? null;
-    await conn.evaluate(scriptSource).catch(() => {
-    });
   }
   async teardownPage(entry) {
     try {
@@ -1293,8 +1739,22 @@ var ThreadKitDaemon = class {
         await this.teardownAll();
         return;
       }
-      if (!this.uiBundleCode) {
-        this.uiBundleCode = readUiBundleCode();
+      const latestSig = getUiBundleSigSafe();
+      const bundleChanged = Boolean(this.uiBundleCode && latestSig && latestSig !== this.uiBundleSig);
+      if (!this.uiBundleCode || bundleChanged) {
+        const loaded = readUiBundleWithSig();
+        this.uiBundleCode = loaded.code;
+        this.uiBundleSig = loaded.sig;
+        if (bundleChanged && this.attached.size > 0) {
+          const state = this.store.getClientState();
+          const scriptSource = buildInjectPayload(this.uiBundleCode, state);
+          for (const entry of this.attached.values()) {
+            await this.refreshNewDocumentScript(entry, state);
+            await entry.conn.evaluate(scriptSource).catch(() => {
+            });
+          }
+          console.log("[thread-kit] hot-reloaded updated ui-bundle.js into attached page(s)");
+        }
       }
       const found = discoverDevToolsPort();
       if (!found) {
@@ -1324,6 +1784,14 @@ var ThreadKitDaemon = class {
           `attached:${found.port}:${this.attached.size}`,
           `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? "ready" : "env-missing"})`
         );
+      }
+      const now = Date.now();
+      if (this.api.isConfigured() && now - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
+        this.lastPruneAt = now;
+        const pruned = await this.forkService.pruneDeletedConversations().catch(() => []);
+        if (pruned.length > 0) {
+          await this.broadcastState(this.store.getClientState());
+        }
       }
     } finally {
       this.ticking = false;

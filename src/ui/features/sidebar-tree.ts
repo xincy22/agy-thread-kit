@@ -1,5 +1,6 @@
 import { buildConversationForest, collectDescendantIds } from '../../core/lineage-tree.ts'
 import type { ForestResult, TreeNode } from '../../core/types.ts'
+import type { PopoverAnchor } from '../components/popover.ts'
 import { getRowConversationId, isOwnedElement, markOwned } from '../host-bridge.ts'
 import { createIcon } from '../icons.ts'
 import {
@@ -20,15 +21,91 @@ const CHILDREN_CLASS = 'atk-tree-children'
 const TOOLBAR_CLASS = 'atk-tree-toolbar'
 const HEADER_HOST_ATTR = 'data-atk-header-host'
 const ROOT_CHILDREN_ATTR = 'data-atk-root-children'
+const HIDDEN_CHILD_ATTR = 'data-atk-hidden-child'
 
 const HEADER_HOST_SELECTOR =
   '.sec-title, [data-testid="pinned-section-header"], [data-testid="section-header"], [data-testid="coordinator-section-header"]'
+
+const NON_ROW_WRAPPER_SELECTOR =
+  '[data-testid="conversation-list-sidebar"], [data-sidebar-section-drop-id], [data-sidebar-section-id], [role="list"]'
+
+const SECTION_HEADER_INSIDE_SELECTOR =
+  '[data-testid="section-header"], [data-testid="project-header"], [data-testid="pinned-section-header"], [data-testid="coordinator-section-header"]'
 
 function cssEscape(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value)
   }
   return value.replace(/["\\]/g, '\\$&')
+}
+
+function stopHostBubble(el: HTMLElement): void {
+  for (const evtType of ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'click', 'dblclick', 'auxclick']) {
+    el.addEventListener(evtType, (evt) => {
+      evt.stopPropagation()
+    })
+  }
+  el.addEventListener('contextmenu', (evt) => {
+    evt.preventDefault()
+    evt.stopPropagation()
+    evt.stopImmediatePropagation()
+  })
+}
+
+function isVirtualizedPositionedElement(el: HTMLElement): boolean {
+  if (el.hasAttribute('data-index')) return true
+  const pos = el.style?.position || ''
+  if (pos === 'absolute' || pos === 'fixed') return true
+  const tf = el.style?.transform || ''
+  return /translate(?:3d|Y)\s*\(/i.test(tf)
+}
+
+/**
+ * 向上脱出单行包装层（如宿主 ContextMenu.Trigger），使子分支容器不被包裹在父行的右键触发器内部；
+ * 同时绝不越过虚拟列表绝对定位槽位或分组容器，避免破坏原生排版与滚动定位。
+ */
+function resolveRowMountAnchor(row: HTMLElement, listEl: HTMLElement): HTMLElement {
+  let anchor: HTMLElement = row
+  while (anchor.parentElement && anchor.parentElement !== listEl) {
+    if (isVirtualizedPositionedElement(anchor)) break
+    const parent = anchor.parentElement
+    if (!isHtmlElement(parent)) break
+    if (parent.matches(NON_ROW_WRAPPER_SELECTOR)) break
+    if (isVirtualizedPositionedElement(parent)) break
+    if (parent.querySelector(SECTION_HEADER_INSIDE_SELECTOR)) break
+    const nativeRowsInParent = queryAll(parent, HOST_SELECTORS.sidebarRow).filter(
+      (el) => !isOwnedElement(el),
+    )
+    if (nativeRowsInParent.length !== 1) break
+    anchor = parent
+  }
+  return anchor
+}
+
+function isProjectsHeader(el: Element): boolean {
+  const title = (el.getAttribute('data-title') || el.textContent || '').trim().toLowerCase()
+  if (!title) return false
+  return /^(?:projects?|项目|项目列表|workspaces?|工作区)$/.test(title)
+}
+
+function isConversationsHeader(el: Element): boolean {
+  if (el.classList.contains('sec-title')) return true
+  const tid = el.getAttribute('data-testid') || ''
+  if (tid === 'pinned-section-header' || tid === 'coordinator-section-header') return true
+  const title = (el.getAttribute('data-title') || el.textContent || '').trim().toLowerCase()
+  return /(?:conversation|thread|chat|recent|会话|对话|最近)/i.test(title)
+}
+
+function findConversationHeaderHost(firstList: Element): HTMLElement | null {
+  const prevEl = firstList.previousElementSibling
+  if (prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) && !isProjectsHeader(prevEl)) {
+    return prevEl
+  }
+  const innerHeaders = Array.from(firstList.querySelectorAll(HEADER_HOST_SELECTOR)).filter(
+    (el): el is HTMLElement => isHtmlElement(el) && !isOwnedElement(el) && !isProjectsHeader(el),
+  )
+  const preferred = innerHeaders.find((el) => isConversationsHeader(el))
+  return preferred ?? innerHeaders[0] ?? null
 }
 
 function syncHideStyle(doc: Document, hiddenIds: ReadonlySet<string>): void {
@@ -47,6 +124,7 @@ function syncHideStyle(doc: Document, hiddenIds: ReadonlySet<string>): void {
     selectors.push(
       `[data-testid="conversation-list-sidebar"] [data-testid="conversation-row-sidebar"][data-cascade-id="${esc}"]:not([data-agy-thread-kit="1"])`,
       `[data-testid="conversation-list-sidebar"] [data-testid="conversation-row-sidebar"][data-conv-id="${esc}"]:not([data-agy-thread-kit="1"])`,
+      `[data-testid="conversation-list-sidebar"] [data-testid="conversation-row-sidebar"][data-conversation-id="${esc}"]:not([data-agy-thread-kit="1"])`,
     )
   }
   const cssText = `${selectors.join(',\n')}{display:none !important;}`
@@ -60,7 +138,7 @@ function syncHideStyle(doc: Document, hiddenIds: ReadonlySet<string>): void {
   }
 }
 
-async function promptRename(ctx: UiContext, anchorEl: Element, node: TreeNode): Promise<void> {
+async function promptRename(ctx: UiContext, anchorEl: PopoverAnchor, node: TreeNode): Promise<void> {
   const strings = ctx.getStrings()
   const nextTitle = await ctx.popovers.openPrompt({
     anchorEl,
@@ -76,35 +154,121 @@ async function promptRename(ctx: UiContext, anchorEl: Element, node: TreeNode): 
     title: nextTitle,
   })
   if (res.state) ctx.applyState(res.state)
+  if (!res.ok) {
+    ctx.toast.show(strings.renameFailed(res.error || 'Unknown error'), 'error')
+  }
 }
 
 async function confirmAndArchive(
   ctx: UiContext,
-  anchorEl: Element,
+  anchorEl: PopoverAnchor,
   ids: readonly string[],
   isBatchChildren: boolean,
+  fallbackParentId?: string | null,
 ): Promise<void> {
-  if (ids.length === 0) return
+  const uniqueIds = [...new Set(ids.filter(Boolean))]
+  if (uniqueIds.length === 0) return
   const strings = ctx.getStrings()
   if (isBatchChildren) {
     const confirmed = await ctx.popovers.openConfirm({
       anchorEl,
       title: strings.archiveConfirmTitle,
-      message: strings.archiveConfirmBody(ids.length),
+      message: strings.archiveConfirmBody(uniqueIds.length),
       confirmLabel: strings.confirm,
       cancelLabel: strings.cancel,
       danger: true,
     })
     if (!confirmed) return
   }
-  const res = await ctx.rpc.call('archiveBranches', {
-    conversationIds: ids,
+  const activeBefore = ctx.host.getActiveConversationId()
+  const res = await ctx.rpc.call<{ processedIds?: string[]; failedIds?: string[] }>('archiveBranches', {
+    conversationIds: uniqueIds,
     mode: 'archive',
   })
   if (res.state) ctx.applyState(res.state)
-  if (res.ok) {
-    ctx.toast.show(strings.archivedToast(ids.length), 'success')
+  const processed = Array.isArray(res.data?.processedIds) ? res.data.processedIds : res.ok ? uniqueIds : []
+  if (!res.ok || processed.length === 0) {
+    ctx.toast.show(strings.archiveFailed(res.error || 'ConversationService unavailable'), 'error')
+    return
   }
+  ctx.toast.show(strings.archivedToast(processed.length), 'success')
+  if (fallbackParentId && activeBefore && processed.includes(activeBefore) && fallbackParentId !== activeBefore) {
+    ctx.host.navigateToConversation(fallbackParentId)
+  }
+}
+
+async function confirmAndDeleteBranch(
+  ctx: UiContext,
+  anchorEl: PopoverAnchor,
+  node: TreeNode,
+): Promise<void> {
+  const cid = node.conversation.id
+  const strings = ctx.getStrings()
+  const confirmed = await ctx.popovers.openConfirm({
+    anchorEl,
+    title: strings.deleteConfirmTitle,
+    message: strings.deleteConfirmBody(node.conversation.title, node.children.length),
+    confirmLabel: strings.deleteBranch,
+    cancelLabel: strings.cancel,
+    danger: true,
+  })
+  if (!confirmed) return
+
+  const activeBefore = ctx.host.getActiveConversationId()
+  // 严格只删除当前子分支本身，绝不级联删除父会话或其他兄弟/子分支
+  const res = await ctx.rpc.call<{ processedIds?: string[]; failedIds?: string[] }>('archiveBranches', {
+    conversationIds: [cid],
+    mode: 'delete',
+  })
+  if (res.state) ctx.applyState(res.state)
+  const processed = Array.isArray(res.data?.processedIds) ? res.data.processedIds : res.ok ? [cid] : []
+  if (!res.ok || !processed.includes(cid)) {
+    ctx.toast.show(strings.deleteFailed(res.error || 'ConversationService unavailable'), 'error')
+    return
+  }
+  ctx.toast.show(strings.deletedToast(node.conversation.title), 'success')
+  if (activeBefore === cid && node.parentId) {
+    ctx.host.navigateToConversation(node.parentId)
+  }
+}
+
+function openBranchMenu(ctx: UiContext, anchor: PopoverAnchor, node: TreeNode): void {
+  const strings = ctx.getStrings()
+  const cid = node.conversation.id
+  ctx.popovers.openMenu(anchor, [
+    {
+      id: 'rename',
+      label: strings.rename,
+      onSelect: () => {
+        void promptRename(ctx, anchor, node)
+      },
+    },
+    {
+      id: 'detach',
+      label: strings.detach,
+      onSelect: async () => {
+        const res = await ctx.rpc.call('detachBranch', { conversationId: cid })
+        if (res.state) ctx.applyState(res.state)
+        if (res.ok) ctx.toast.show(strings.detachedToast, 'info')
+      },
+    },
+    {
+      id: 'archive',
+      label: strings.archiveBranch,
+      onSelect: () => {
+        void confirmAndArchive(ctx, anchor, [cid], false, node.parentId)
+      },
+    },
+    {
+      id: 'delete',
+      label: strings.deleteBranch,
+      danger: true,
+      separatorBefore: true,
+      onSelect: () => {
+        void confirmAndDeleteBranch(ctx, anchor, node)
+      },
+    },
+  ])
 }
 
 function buildBranchRowElement(
@@ -138,6 +302,8 @@ function buildBranchRowElement(
     chev.setAttribute('data-collapsed', String(node.collapsed))
     chev.setAttribute('aria-expanded', String(!node.collapsed))
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
+    chev.addEventListener('pointerdown', (evt) => evt.stopPropagation())
+    chev.addEventListener('mousedown', (evt) => evt.stopPropagation())
     chev.addEventListener('click', async (evt) => {
       evt.preventDefault()
       evt.stopPropagation()
@@ -190,7 +356,7 @@ function buildBranchRowElement(
     row.appendChild(metaWrap)
   }
 
-  // 悬停轻操作菜单按钮（重命名 / 脱离 / 归档）
+  // 悬停轻操作菜单按钮（重命名 / 脱离 / 归档 / 删除）
   const actions = ctx.doc.createElement('div')
   actions.className = 'atk-tree-row-actions'
 
@@ -200,46 +366,37 @@ function buildBranchRowElement(
   moreBtn.setAttribute('aria-label', strings.moreActions)
   moreBtn.setAttribute('data-atk-tip', strings.moreActions)
   moreBtn.appendChild(createIcon(ctx.doc, 'more', 13))
+  moreBtn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
+  moreBtn.addEventListener('mousedown', (evt) => evt.stopPropagation())
   moreBtn.addEventListener('click', (evt) => {
+    evt.preventDefault()
     evt.stopPropagation()
-    const menuItems = [
-      {
-        id: 'rename',
-        label: strings.rename,
-        onSelect: () => {
-          void promptRename(ctx, moreBtn, node)
-        },
-      },
-      {
-        id: 'detach',
-        label: strings.detach,
-        onSelect: async () => {
-          const res = await ctx.rpc.call('detachBranch', { conversationId: cid })
-          if (res.state) ctx.applyState(res.state)
-          if (res.ok) ctx.toast.show(strings.detachedToast, 'info')
-        },
-      },
-      {
-        id: 'archive',
-        label: strings.archiveBranch,
-        danger: true,
-        onSelect: () => {
-          const toArchive = [cid, ...collectDescendantIds(forest, cid)]
-          void confirmAndArchive(ctx, moreBtn, toArchive, toArchive.length > 1)
-        },
-      },
-    ]
-    ctx.popovers.openMenu(moreBtn, menuItems)
+    openBranchMenu(ctx, moreBtn, node)
   })
   actions.appendChild(moreBtn)
   row.appendChild(actions)
 
-  row.addEventListener('click', () => {
+  row.addEventListener('click', (evt) => {
+    evt.stopPropagation()
     ctx.host.navigateToConversation(cid)
+  })
+  row.addEventListener('contextmenu', (evt) => {
+    evt.preventDefault()
+    evt.stopPropagation()
+    evt.stopImmediatePropagation()
+    const me = evt as MouseEvent
+    const anchor: PopoverAnchor =
+      typeof me.clientX === 'number' &&
+      typeof me.clientY === 'number' &&
+      (me.clientX !== 0 || me.clientY !== 0)
+        ? { x: me.clientX, y: me.clientY }
+        : row
+    openBranchMenu(ctx, anchor, node)
   })
   row.addEventListener('keydown', (evt) => {
     if (evt.key === 'Enter' || evt.key === ' ') {
       evt.preventDefault()
+      evt.stopPropagation()
       ctx.host.navigateToConversation(cid)
     }
   })
@@ -263,18 +420,26 @@ function buildBranchRowElement(
   return wrapper
 }
 
-function buildTreeSignature(node: TreeNode, activeId: string, bulkEnabled: boolean): string {
+function buildTreeSignature(
+  node: TreeNode,
+  activeId: string,
+  bulkEnabled: boolean,
+  localeTag: string,
+): string {
   const parts: string[] = [
     node.conversation.id,
     node.conversation.title,
+    String(node.forkTurnIndex ?? ''),
+    String(node.visualDepth),
     String(node.collapsed),
     String(node.conversation.running ? 1 : 0),
     String(node.hasRunningDescendant ? 1 : 0),
     String(node.conversation.id === activeId ? 1 : 0),
     String(bulkEnabled ? 1 : 0),
+    localeTag,
   ]
   for (const ch of node.children) {
-    parts.push(buildTreeSignature(ch, activeId, bulkEnabled))
+    parts.push(buildTreeSignature(ch, activeId, bulkEnabled, localeTag))
   }
   return parts.join('\x1f')
 }
@@ -283,7 +448,6 @@ function attachChevronAndMetaToNativeRow(
   ctx: UiContext,
   nativeRow: HTMLElement,
   node: TreeNode,
-  forest: ForestResult,
   bulkEnabled: boolean,
 ): void {
   const strings = ctx.getStrings()
@@ -298,10 +462,18 @@ function attachChevronAndMetaToNativeRow(
     chev.type = 'button'
     chev.className = CHEVRON_CLASS
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
+    chev.addEventListener('pointerdown', (evt) => evt.stopPropagation())
+    chev.addEventListener('mousedown', (evt) => evt.stopPropagation())
+    chev.addEventListener('contextmenu', (evt) => {
+      evt.preventDefault()
+      evt.stopPropagation()
+    })
     chev.addEventListener('click', async (evt) => {
       evt.preventDefault()
       evt.stopPropagation()
-      const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
+      const targetId = chev.getAttribute('data-atk-parent-id') || ''
+      if (!targetId) return
+      const res = await ctx.rpc.call('toggleCollapse', { conversationId: targetId })
       if (res.state) ctx.applyState(res.state)
     })
     lead.appendChild(chev)
@@ -309,6 +481,7 @@ function attachChevronAndMetaToNativeRow(
   }
   const chev = findDirectChildByClass(lead, CHEVRON_CLASS)
   if (chev) {
+    chev.setAttribute('data-atk-parent-id', cid)
     chev.setAttribute('data-collapsed', String(node.collapsed))
     chev.setAttribute('aria-expanded', String(!node.collapsed))
   }
@@ -327,7 +500,7 @@ function attachChevronAndMetaToNativeRow(
     nativeRow.appendChild(meta)
   }
 
-  const metaSig = `${node.descendantCount}:${needBadge}:${needRunningDot}:${bulkEnabled}`
+  const metaSig = `${cid}:${node.descendantCount}:${needBadge}:${needRunningDot}:${bulkEnabled}:${strings.archiveChildren}`
   if (meta.getAttribute('data-atk-meta-sig') === metaSig) return
   meta.setAttribute('data-atk-meta-sig', metaSig)
   meta.replaceChildren()
@@ -352,13 +525,31 @@ function attachChevronAndMetaToNativeRow(
     const bulkBtn = markOwned(ctx.doc.createElement('button'))
     bulkBtn.type = 'button'
     bulkBtn.className = 'atk-tree-icon-btn'
+    bulkBtn.setAttribute('data-atk-parent-id', cid)
     bulkBtn.setAttribute('aria-label', strings.archiveChildren)
     bulkBtn.setAttribute('data-atk-tip', strings.archiveChildren)
     bulkBtn.appendChild(createIcon(ctx.doc, 'archive', 12))
-    bulkBtn.addEventListener('click', (evt) => {
+    bulkBtn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
+    bulkBtn.addEventListener('mousedown', (evt) => evt.stopPropagation())
+    bulkBtn.addEventListener('contextmenu', (evt) => {
+      evt.preventDefault()
       evt.stopPropagation()
-      const descendants = collectDescendantIds(forest, cid)
-      void confirmAndArchive(ctx, bulkBtn, descendants, true)
+    })
+    bulkBtn.addEventListener('click', (evt) => {
+      evt.preventDefault()
+      evt.stopPropagation()
+      const targetPid = bulkBtn.getAttribute('data-atk-parent-id') || ''
+      if (!targetPid) return
+      const liveConversations = ctx.host.readConversations(ctx.getStrings().untitled)
+      const liveState = ctx.getState()
+      const liveForest = buildConversationForest(
+        liveConversations,
+        liveState.lineage,
+        liveState.collapsedIds,
+        liveState.detachedIds,
+      )
+      const descendants = collectDescendantIds(liveForest, targetPid).filter((id) => id !== targetPid)
+      void confirmAndArchive(ctx, bulkBtn, descendants, true, targetPid)
     })
     hoverWrap.appendChild(bulkBtn)
     meta.appendChild(hoverWrap)
@@ -389,7 +580,9 @@ function createBulkToolbar(ctx: UiContext): HTMLElement {
     btn.setAttribute('data-atk-tip-pos', 'bottom')
     btn.setAttribute('aria-label', tip)
     btn.appendChild(createIcon(ctx.doc, iconName, 12))
+    btn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
     btn.addEventListener('click', async (evt) => {
+      evt.preventDefault()
       evt.stopPropagation()
       const curConversations = ctx.host.readConversations(ctx.getStrings().untitled)
       const curForest = buildConversationForest(
@@ -443,7 +636,7 @@ export const sidebarTreeFeature: FeatureModule = {
         (el): el is HTMLElement => isHtmlElement(el) && !isOwnedElement(el),
       )
 
-      const activeParentIdsInList = new Set<string>()
+      const mountedBoxByParentId = new Map<string, HTMLElement>()
       for (const row of nativeRows) {
         const cid = getRowConversationId(row)
         const node = cid ? forest.byId[cid] : undefined
@@ -453,15 +646,15 @@ export const sidebarTreeFeature: FeatureModule = {
           continue
         }
 
-        activeParentIdsInList.add(cid)
         for (const descId of collectDescendantIds(forest, cid)) {
           hiddenDescendantIds.add(descId)
         }
 
-        attachChevronAndMetaToNativeRow(ctx, row, node, forest, bulkEnabled)
+        attachChevronAndMetaToNativeRow(ctx, row, node, bulkEnabled)
 
-        const sig = buildTreeSignature(node, activeId, bulkEnabled)
-        const nextSib = row.nextElementSibling
+        const mountAnchor = resolveRowMountAnchor(row, listEl)
+        const sig = buildTreeSignature(node, activeId, bulkEnabled, strings.moreActions)
+        const nextSib = mountAnchor.nextElementSibling
         const existingBox =
           isHtmlElement(nextSib) &&
           nextSib.classList.contains(CHILDREN_CLASS) &&
@@ -470,6 +663,7 @@ export const sidebarTreeFeature: FeatureModule = {
             : null
 
         if (existingBox && existingBox.getAttribute('data-atk-sig') === sig) {
+          mountedBoxByParentId.set(cid, existingBox)
           continue
         }
 
@@ -480,6 +674,8 @@ export const sidebarTreeFeature: FeatureModule = {
         box.setAttribute('data-atk-depth', '0')
         box.setAttribute('data-atk-sig', sig)
         box.setAttribute('data-collapsed', String(node.collapsed))
+        // 彻底隔离树容器内的所有点击/右键事件，绝不冒泡到父会话的宿主行或右键菜单触发器
+        stopHostBubble(box)
 
         const inner = ctx.doc.createElement('div')
         inner.className = 'atk-tree-children-inner'
@@ -491,23 +687,41 @@ export const sidebarTreeFeature: FeatureModule = {
         if (existingBox) {
           existingBox.replaceWith(box)
         } else {
-          row.after(box)
+          mountAnchor.after(box)
         }
+        mountedBoxByParentId.set(cid, box)
       }
 
-      // 清理已失去子分支的旧容器（兼容行节点被包裹在分区/虚拟列表包装层中的真实宿主 DOM）
+      // 清理已失去子分支或挂载位置已迁移的旧容器（兼容行节点被包裹在分区/虚拟列表包装层中的真实宿主 DOM）
       for (const orphanBox of listEl.querySelectorAll(`.${CHILDREN_CLASS}[${ROOT_CHILDREN_ATTR}="1"]`)) {
         const pid = orphanBox.getAttribute('data-atk-parent-id') || ''
-        if (!activeParentIdsInList.has(pid)) {
+        if (mountedBoxByParentId.get(pid) !== orphanBox) {
           orphanBox.remove()
         }
       }
     }
 
-    // 仅隐藏父节点已经安全接管的子分支原生扁平行，绝不导致会话丢失
+    // 仅隐藏父节点已经安全接管的子分支原生扁平行，绝不导致会话丢失；同时折叠其单行包装层以兼容虚拟列表
     syncHideStyle(ctx.doc, hiddenDescendantIds)
+    const activeHiddenWrappers = new Set<Element>()
+    for (const listEl of lists) {
+      if (!isHtmlElement(listEl)) continue
+      for (const row of queryAll(listEl, HOST_SELECTORS.sidebarRow)) {
+        if (!isHtmlElement(row) || isOwnedElement(row)) continue
+        const cid = getRowConversationId(row)
+        if (!cid || !hiddenDescendantIds.has(cid)) continue
+        const wrapper = resolveRowMountAnchor(row, listEl)
+        wrapper.setAttribute(HIDDEN_CHILD_ATTR, '1')
+        activeHiddenWrappers.add(wrapper)
+      }
+    }
+    for (const stale of ctx.doc.querySelectorAll(`[${HIDDEN_CHILD_ATTR}="1"]`)) {
+      if (!activeHiddenWrappers.has(stale)) {
+        stale.removeAttribute(HIDDEN_CHILD_ATTR)
+      }
+    }
 
-    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在侧栏分区标题右侧，无标题时回退独立微条）
+    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在会话分区标题右侧，绝不误挂到 Projects 标题栏）
     const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`)
     if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
       existingToolbar?.remove()
@@ -518,19 +732,18 @@ export const sidebarTreeFeature: FeatureModule = {
     }
 
     const firstList = lists[0]
-    const prevEl = firstList.previousElementSibling
-    const innerHeader = firstList.querySelector(HEADER_HOST_SELECTOR)
-    const headerHost =
-      prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR)
-        ? prevEl
-        : isHtmlElement(innerHeader)
-          ? innerHeader
-          : null
+    const headerHost = findConversationHeaderHost(firstList)
 
     if (existingToolbar) {
       if (headerHost && existingToolbar.parentElement !== headerHost) {
+        for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
+          if (h !== headerHost) h.removeAttribute(HEADER_HOST_ATTR)
+        }
         headerHost.setAttribute(HEADER_HOST_ATTR, '1')
         headerHost.appendChild(existingToolbar)
+      } else if (!headerHost && existingToolbar.parentElement?.hasAttribute(HEADER_HOST_ATTR)) {
+        existingToolbar.parentElement.removeAttribute(HEADER_HOST_ATTR)
+        if (firstList.parentElement) firstList.before(existingToolbar)
       }
       const buttons = existingToolbar.querySelectorAll('.atk-tree-tool-btn')
       if (buttons[0]) {
@@ -555,6 +768,9 @@ export const sidebarTreeFeature: FeatureModule = {
 
   unmount(ctx: UiContext): void {
     ctx.doc.getElementById(HIDE_STYLE_ID)?.remove()
+    for (const hidden of ctx.doc.querySelectorAll(`[${HIDDEN_CHILD_ATTR}]`)) {
+      hidden.removeAttribute(HIDDEN_CHILD_ATTR)
+    }
     for (const row of ctx.doc.querySelectorAll(`.${PARENT_ROW_CLASS}`)) {
       row.classList.remove(PARENT_ROW_CLASS)
     }

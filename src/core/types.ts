@@ -9,6 +9,7 @@ export type FeatureId =
   | 'breadcrumbBar'
   | 'turnBookmarks'
   | 'treeBulkActions'
+  | 'branchHistory'
 
 export type FeatureFlags = Record<FeatureId, boolean>
 
@@ -27,6 +28,7 @@ export interface LineageEdge {
   readonly parentId: string
   readonly forkTurnIndex: number
   readonly forkStepIndex?: number
+  readonly ordinal?: number
   readonly createdAt: number
 }
 
@@ -114,6 +116,27 @@ export interface PendingHydration {
   readonly createdAt: number
 }
 
+/** 单条继承的历史对话轮次（供分支对话区可视化还原父/祖先历史）。 */
+export interface InheritedHistoryTurn {
+  readonly sourceConversationId: string
+  readonly sourceTitle: string
+  readonly turnIndex: number
+  readonly userText: string
+  readonly assistantText: string
+  readonly toolNames: readonly string[]
+  readonly createdAt?: string
+}
+
+/** 某条分叉子分支的完整继承历史快照（按时间升序，支持多级祖先拼接）。 */
+export interface InheritedHistoryPayload {
+  readonly conversationId: string
+  readonly parentId: string
+  readonly parentTitle: string
+  readonly forkTurnIndex: number
+  readonly hydrated: boolean
+  readonly turns: readonly InheritedHistoryTurn[]
+}
+
 /** 下发给前端注入 UI 的紧凑状态快照。 */
 export interface ClientStateSnapshot {
   readonly lineage: Readonly<Record<string, LineageEdge>>
@@ -125,6 +148,7 @@ export interface ClientStateSnapshot {
 
 export type RpcAction =
   | 'getState'
+  | 'getInheritedHistory'
   | 'forkAtTurn'
   | 'toggleCollapse'
   | 'setCollapseAll'

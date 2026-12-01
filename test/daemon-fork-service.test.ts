@@ -139,4 +139,195 @@ describe('daemon/fork-service & rpc-router', () => {
     expect(archiveRes.ok).toBe(true)
     expect(calls.some((c) => c.method === 'UpdateConversation' && (c.body.annotations as { archived?: boolean }).archived === true)).toBe(true)
   })
+
+  it('deletes only the targeted branch, handles 404 idempotently, and prunes only confirmed 404 conversations', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const store = new ThreadKitStore(dataDir)
+    store.recordLineage({ childId: 'child-live', parentId: 'parent-live', forkTurnIndex: 1, createdAt: 10 })
+    store.recordLineage({ childId: 'child-gone', parentId: 'parent-live', forkTurnIndex: 2, createdAt: 20 })
+    store.recordLineage({ childId: 'child-500', parentId: 'parent-live', forkTurnIndex: 3, createdAt: 30 })
+
+    const deletedIds: string[] = []
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      const cid = String(body.conversationId || '')
+      if (method === 'DeleteConversation') {
+        deletedIds.push(cid)
+        if (cid === 'child-gone') {
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 })
+        }
+        return new Response('{}', { status: 200 })
+      }
+      if (method === 'GetConversation') {
+        if (cid === 'child-gone') {
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 })
+        }
+        if (cid === 'child-500') {
+          return new Response(JSON.stringify({ message: 'temporary failure' }), { status: 500 })
+        }
+        return new Response(JSON.stringify({ id: cid }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const api = new ConversationServiceClient({
+      lsAddress: '127.0.0.1:51000',
+      csrfToken: 'tok',
+      fetchImpl: fakeFetch,
+    })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    // Prune should remove ONLY confirmed 404 ('child-gone'), never 200 or 500
+    const pruned = await forkService.pruneDeletedConversations()
+    expect(pruned).toEqual(['child-gone'])
+    expect(store.getClientState().lineage['child-gone']).toBeUndefined()
+    expect(store.getClientState().lineage['child-live']?.parentId).toBe('parent-live')
+    expect(store.getClientState().lineage['child-500']?.parentId).toBe('parent-live')
+
+    // Deleting a single branch calls DeleteConversation strictly on that branch and leaves parent intact
+    const delRes = await forkService.archiveBranches(['child-live'], 'delete')
+    expect(deletedIds).toEqual(['child-live'])
+    expect(delRes.processedIds).toEqual(['child-live'])
+    expect(delRes.failedIds).toEqual([])
+    expect(store.getClientState().lineage['child-live']).toBeUndefined()
+    expect(store.getClientState().lineage['child-500']?.parentId).toBe('parent-live')
+  })
+
+  it('preserves ancestor context on fork-of-fork and avoids sibling branch ordinal collisions after delete', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const rootId = 'conv-root-multi'
+    const logDir = path.join(appDataDir, 'brain', rootId, '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot objective\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Root plan finalized.' }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    let seq = 1
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'GetConversation') {
+        return new Response(
+          JSON.stringify({ id: body.conversationId, annotations: { title: '系统架构' } }),
+          { status: 200 },
+        )
+      }
+      if (method === 'CreateConversation') {
+        return new Response(
+          JSON.stringify({ conversation: { id: `conv-b-${seq++}`, annotations: { title: body.title } } }),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const store = new ThreadKitStore(dataDir)
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    const b1 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
+    const b2 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
+    expect(b1.title).toBe('系统架构 · 分支 1')
+    expect(b2.title).toBe('系统架构 · 分支 2')
+
+    // Forking directly from b1 (before b1 even has its own transcript) must still inherit root context
+    const g1 = await forkService.forkAtTurn({ sourceConversationId: b1.conversationId, turnIndex: 1 })
+    const g1Hydration = store.readPendingHydration(g1.conversationId)
+    expect(g1Hydration?.systemMessage).toContain('Root objective')
+    expect(g1Hydration?.systemMessage).toContain('Root plan finalized.')
+
+    // Deleting Branch 1 and forking again from root must advance to 分支 3 (not duplicate 分支 2)
+    await forkService.archiveBranches([b1.conversationId], 'delete')
+    const b3 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
+    expect(b3.title).toBe('系统架构 · 分支 3')
+  })
+
+  it('returns chronological inherited history across multi-level forks and falls back to snapshot after parent transcript removal', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const rootId = 'conv-hist-root'
+    const writeTranscript = (cid: string, lines: object[]) => {
+      const dir = path.join(appDataDir, 'brain', cid, '.system_generated', 'logs')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(
+        path.join(dir, 'transcript.jsonl'),
+        lines.map((l) => JSON.stringify(l)).join('\n'),
+        'utf8',
+      )
+    }
+
+    writeTranscript(rootId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot turn 1\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Root reply 1', tool_calls: [{ name: 'read_file' }] },
+      { step_index: 2, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot turn 2\n</USER_REQUEST>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'Root reply 2' },
+    ])
+
+    let seq = 1
+    const titles: Record<string, string> = { [rootId]: 'UI 重新设计' }
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'GetConversation') {
+        const id = String(body.conversationId || '')
+        return new Response(JSON.stringify({ id, annotations: { title: titles[id] || 'Untitled' } }), { status: 200 })
+      }
+      if (method === 'CreateConversation') {
+        const id = `conv-hist-child-${seq++}`
+        titles[id] = String(body.title || 'Untitled')
+        return new Response(JSON.stringify({ conversation: { id, annotations: { title: titles[id] } } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const store = new ThreadKitStore(dataDir)
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    // 1-level fork at Turn #1
+    const b1 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
+    const h1 = await forkService.getInheritedHistory(b1.conversationId)
+    expect(h1).not.toBeNull()
+    expect(h1?.parentTitle).toBe('UI 重新设计')
+    expect(h1?.hydrated).toBe(false)
+    expect(h1?.turns).toHaveLength(1)
+    expect(h1?.turns[0].userText).toBe('Root turn 1')
+    expect(h1?.turns[0].assistantText).toBe('Root reply 1')
+    expect(h1?.turns[0].toolNames).toEqual(['read_file'])
+
+    // Add 1 turn to b1 and create 2-level grandchild fork
+    writeTranscript(b1.conversationId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nBranch 1 turn\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Branch 1 reply' },
+    ])
+    const g1 = await forkService.forkAtTurn({ sourceConversationId: b1.conversationId, turnIndex: 1 })
+    const h2 = await forkService.getInheritedHistory(g1.conversationId)
+    expect(h2?.turns).toHaveLength(2)
+    expect(h2?.turns[0].userText).toBe('Root turn 1')
+    expect(h2?.turns[0].sourceConversationId).toBe(rootId)
+    expect(h2?.turns[1].userText).toBe('Branch 1 turn')
+    expect(h2?.turns[1].sourceConversationId).toBe(b1.conversationId)
+
+    // Even if root & parent transcripts are removed from disk, snapshot preserves full readable history
+    fs.rmSync(path.join(appDataDir, 'brain', rootId), { recursive: true, force: true })
+    fs.rmSync(path.join(appDataDir, 'brain', b1.conversationId), { recursive: true, force: true })
+    const h2Fallback = await forkService.getInheritedHistory(g1.conversationId)
+    expect(h2Fallback?.turns).toHaveLength(2)
+    expect(h2Fallback?.turns[0].userText).toBe('Root turn 1')
+    expect(h2Fallback?.turns[1].userText).toBe('Branch 1 turn')
+
+    // Deleting g1 cleans up its history snapshot file too
+    const snapPath = path.join(dataDir, 'history-snapshots', `${g1.conversationId}.json`)
+    expect(fs.existsSync(snapPath)).toBe(true)
+    await forkService.archiveBranches([g1.conversationId], 'delete')
+    expect(fs.existsSync(snapPath)).toBe(false)
+  })
 })

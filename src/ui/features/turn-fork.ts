@@ -90,7 +90,15 @@ async function performFork(
     }
     ctx.toast.show(strings.forkSuccess(res.data.title, res.data.forkTurnIndex), 'success')
     if (ctx.getState().settings.navigateAfterFork) {
-      ctx.host.navigateToConversation(res.data.conversationId)
+      const targetId = res.data.conversationId
+      const navigated = ctx.host.navigateToConversation(targetId)
+      if (!navigated) {
+        setTimeout(() => {
+          if (ctx.host.getActiveConversationId() !== targetId) {
+            ctx.host.navigateToConversation(targetId)
+          }
+        }, 250)
+      }
     }
   } finally {
     btn.disabled = false

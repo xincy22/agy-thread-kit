@@ -27,13 +27,13 @@ function canonicalPluginDataDir(homeDir = os.homedir()) {
   return path.join(homeDir, ".gemini", "config", "plugin-data", PLUGIN_DIR_NAME);
 }
 function resolveCandidateDataDirs(env = process.env, homeDir = os.homedir()) {
+  const appDirs = resolveCandidateAppDataDirs(env, homeDir);
   return dedupePaths([
     env.THREAD_KIT_DATA_DIR,
     env.PLUGIN_DATA,
     canonicalPluginDataDir(homeDir),
-    ...resolveCandidateAppDataDirs(env, homeDir).map(
-      (base) => path.join(base, "sidecar_data", PLUGIN_DIR_NAME, "daemon", "data")
-    )
+    ...appDirs.map((base) => path.join(base, "plugin_data", PLUGIN_DIR_NAME)),
+    ...appDirs.map((base) => path.join(base, "sidecar_data", PLUGIN_DIR_NAME, "daemon", "data"))
   ]);
 }
 function resolveCandidateAppDataDirs(env = process.env, homeDir = os.homedir()) {

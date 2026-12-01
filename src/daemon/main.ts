@@ -29,6 +29,7 @@ import { ThreadKitStore } from './store.ts'
 
 const BINDING_NAME = '__agyThreadKitCall'
 const POLL_INTERVAL_MS = 2500
+const PRUNE_INTERVAL_MS = 30_000
 
 interface AttachedPage {
   readonly targetId: string
@@ -53,9 +54,21 @@ function resolveUiBundlePath(): string {
   return candidates[0]
 }
 
-function readUiBundleCode(): string {
+function readUiBundleWithSig(): { code: string; sig: string } {
   const bundlePath = resolveUiBundlePath()
-  return fs.readFileSync(bundlePath, 'utf8')
+  const stat = fs.statSync(bundlePath)
+  const sig = `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+  return { code: fs.readFileSync(bundlePath, 'utf8'), sig }
+}
+
+function getUiBundleSigSafe(): string {
+  try {
+    const bundlePath = resolveUiBundlePath()
+    const stat = fs.statSync(bundlePath)
+    return `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+  } catch {
+    return ''
+  }
 }
 
 function serializeForEval(value: unknown): string {
@@ -70,15 +83,18 @@ function buildInjectPayload(uiBundleCode: string, initialState: ClientStateSnaps
 
 export class ThreadKitDaemon {
   private readonly store: ThreadKitStore
+  private readonly forkService: ForkService
   private readonly router: ReturnType<typeof createRpcRouter>
   private readonly configPath: string
   private readonly attached = new Map<string, AttachedPage>()
   private readonly api: ConversationServiceClient
   private uiBundleCode = ''
+  private uiBundleSig = ''
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private ticking = false
   private stopped = false
   private lastLogStatus = ''
+  private lastPruneAt = 0
 
   constructor() {
     const dataDir = resolveDaemonDataDir()
@@ -87,10 +103,10 @@ export class ThreadKitDaemon {
     this.configPath = resolveGlobalConfigPath()
     this.store = new ThreadKitStore(dataDir)
     this.api = new ConversationServiceClient()
-    const forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs })
+    this.forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs })
     this.router = createRpcRouter({
       store: this.store,
-      forkService,
+      forkService: this.forkService,
       onStateChanged: (nextState) => {
         void this.broadcastState(nextState)
       },
@@ -103,10 +119,30 @@ export class ThreadKitDaemon {
     console.log(`[thread-kit] ${message}`)
   }
 
+  private async refreshNewDocumentScript(entry: AttachedPage, state: ClientStateSnapshot): Promise<void> {
+    if (!this.uiBundleCode || entry.conn.isClosed()) return
+    const prevId = entry.newDocScriptId
+    const scriptSource = buildInjectPayload(this.uiBundleCode, state)
+    const added = await entry.conn
+      .send<{ identifier?: string }>('Page.addScriptToEvaluateOnNewDocument', {
+        source: scriptSource,
+      })
+      .catch(() => null)
+    if (added?.identifier) {
+      entry.newDocScriptId = added.identifier
+      if (prevId && prevId !== added.identifier) {
+        await entry.conn
+          .send('Page.removeScriptToEvaluateOnNewDocument', { identifier: prevId })
+          .catch(() => {})
+      }
+    }
+  }
+
   private async broadcastState(state: ClientStateSnapshot): Promise<void> {
     const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`
     for (const entry of this.attached.values()) {
       await entry.conn.evaluate(expr).catch(() => {})
+      await this.refreshNewDocumentScript(entry, state)
     }
   }
 
@@ -145,6 +181,10 @@ export class ThreadKitDaemon {
       }
     })
 
+    conn.on('Runtime.executionContextsCleared', () => {
+      entry.mainContextIds.clear()
+    })
+
     conn.on('Runtime.bindingCalled', (params) => {
       if (params.name !== BINDING_NAME) return
       // 主 frame 隔离校验：拒绝来自子 iframe 的 RPC 调用
@@ -159,26 +199,33 @@ export class ThreadKitDaemon {
       })
     })
 
-    await conn.send('Page.enable')
-    await conn.send('Runtime.enable')
     try {
-      const tree = await conn.send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree')
-      if (tree?.frameTree?.frame?.id) {
-        entry.mainFrameId = tree.frameTree.frame.id
+      await conn.send('Page.enable')
+      try {
+        // 必须在 Runtime.enable 之前拿到主 frameId，防止初始化期子 iframe 上下文混入 mainContextIds
+        const tree = await conn.send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree')
+        if (tree?.frameTree?.frame?.id) {
+          entry.mainFrameId = tree.frameTree.frame.id
+        }
+      } catch {
+        // ignore if unavailable
       }
-    } catch {
-      // ignore if unavailable
-    }
+      await conn.send('Runtime.enable')
 
-    await conn.send('Runtime.addBinding', { name: BINDING_NAME })
-    const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState())
-    const added = await conn
-      .send<{ identifier?: string }>('Page.addScriptToEvaluateOnNewDocument', {
-        source: scriptSource,
-      })
-      .catch(() => null)
-    entry.newDocScriptId = added?.identifier ?? null
-    await conn.evaluate(scriptSource).catch(() => {})
+      await conn.send('Runtime.addBinding', { name: BINDING_NAME })
+      const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState())
+      const added = await conn
+        .send<{ identifier?: string }>('Page.addScriptToEvaluateOnNewDocument', {
+          source: scriptSource,
+        })
+        .catch(() => null)
+      entry.newDocScriptId = added?.identifier ?? null
+      await conn.evaluate(scriptSource).catch(() => {})
+    } catch (err: unknown) {
+      this.attached.delete(targetId)
+      conn.close()
+      throw err
+    }
   }
 
   private async teardownPage(entry: AttachedPage): Promise<void> {
@@ -210,8 +257,21 @@ export class ThreadKitDaemon {
         return
       }
 
-      if (!this.uiBundleCode) {
-        this.uiBundleCode = readUiBundleCode()
+      const latestSig = getUiBundleSigSafe()
+      const bundleChanged = Boolean(this.uiBundleCode && latestSig && latestSig !== this.uiBundleSig)
+      if (!this.uiBundleCode || bundleChanged) {
+        const loaded = readUiBundleWithSig()
+        this.uiBundleCode = loaded.code
+        this.uiBundleSig = loaded.sig
+        if (bundleChanged && this.attached.size > 0) {
+          const state = this.store.getClientState()
+          const scriptSource = buildInjectPayload(this.uiBundleCode, state)
+          for (const entry of this.attached.values()) {
+            await this.refreshNewDocumentScript(entry, state)
+            await entry.conn.evaluate(scriptSource).catch(() => {})
+          }
+          console.log('[thread-kit] hot-reloaded updated ui-bundle.js into attached page(s)')
+        }
       }
 
       const found = discoverDevToolsPort()
@@ -245,6 +305,15 @@ export class ThreadKitDaemon {
           `attached:${found.port}:${this.attached.size}`,
           `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? 'ready' : 'env-missing'})`,
         )
+      }
+
+      const now = Date.now()
+      if (this.api.isConfigured() && now - this.lastPruneAt >= PRUNE_INTERVAL_MS) {
+        this.lastPruneAt = now
+        const pruned = await this.forkService.pruneDeletedConversations().catch(() => [])
+        if (pruned.length > 0) {
+          await this.broadcastState(this.store.getClientState())
+        }
       }
     } finally {
       this.ticking = false

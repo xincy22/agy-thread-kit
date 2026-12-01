@@ -190,6 +190,7 @@
       <label class="sim-pill"><input type="checkbox" data-flag="turnFork" checked /> 每轮 Fork</label>
       <label class="sim-pill"><input type="checkbox" data-flag="sidebarTree" checked /> 左侧分支树</label>
       <label class="sim-pill"><input type="checkbox" data-flag="breadcrumbBar" checked /> 顶栏快切条</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="branchHistory" checked /> 分支历史回放</label>
       <label class="sim-pill"><input type="checkbox" data-flag="turnBookmarks" checked /> 轮次书签</label>
       <label class="sim-pill"><input type="checkbox" data-flag="treeBulkActions" checked /> 批量操作</label>
       <button type="button" id="sim-theme-btn" class="sim-pill">切换浅色/深色</button>
@@ -229,7 +230,6 @@
           title: '插件架构方案设计 · 分支 1',
           running: false,
           turns: [
-            { user: '先调研一下 Antigravity 的现有能力边界。', ai: '已完成调研：ConversationService 提供了 Create/Get/Update/Delete 接口，搭配 SessionStart 一次性注入上下文即可实现无痕分叉。' },
             { user: '分支 1：验证纯 Sidecar 交互对比。', ai: '纯 Sidecar 无需 CDP，但无法在主对话区和左侧栏原生渲染；路线 A 体验最佳。' },
           ],
         },
@@ -237,18 +237,14 @@
           id: 'c-b2',
           title: '插件架构方案设计 · 分支 2',
           running: true,
-          turns: [
-            { user: '先调研一下 Antigravity 的现有能力边界。', ai: '已完成调研：ConversationService 提供了 Create/Get/Update/Delete 接口，搭配 SessionStart 一次性注入上下文即可实现无痕分叉。' },
-            { user: '那历史每一轮回答结束后都能分叉吗？', ai: '是的，会在每一轮已完成的 AI 回复底部渲染 Fork 按钮（包括所有历史轮次），鼠标悬停时会在操作栏同排轻量高亮继承轮次与分叉节点。' },
-            { user: '分支 2：后台运行测试（模拟运行中分支）。', ai: '正在运行端到端验证测试套件...' },
-          ],
+          turns: [],
         },
         'c-b1-1': {
           id: 'c-b1-1',
           title: '分支 1 · 二级子试验',
           running: false,
           turns: [
-            { user: '在分支 1 第 2 轮基础上继续测试三级树缩进。', ai: '多级树支持逐层引导线与任意深度折叠/展开。' },
+            { user: '在分支 1 基础上继续测试三级树缩进。', ai: '多级树支持逐层引导线与任意深度折叠/展开，并完整拼接多级祖先历史。' },
           ],
         },
         'c-plain': {
@@ -266,7 +262,7 @@
         lineage: {
           'c-b1': { childId: 'c-b1', parentId: 'c-root', forkTurnIndex: 1, createdAt: 10 },
           'c-b2': { childId: 'c-b2', parentId: 'c-root', forkTurnIndex: 2, createdAt: 20 },
-          'c-b1-1': { childId: 'c-b1-1', parentId: 'c-b1', forkTurnIndex: 2, createdAt: 30 },
+          'c-b1-1': { childId: 'c-b1-1', parentId: 'c-b1', forkTurnIndex: 1, createdAt: 30 },
         },
         detachedIds: [],
         collapsedIds: [],
@@ -274,7 +270,7 @@
           'c-root': [{ id: 'bm1', conversationId: 'c-root', turnIndex: 2, label: '关键结论', excerpt: '会在每一轮已完成的 AI 回复底部渲染 Fork 按钮', createdAt: 50 }],
         },
         settings: {
-          features: { turnFork: true, sidebarTree: true, breadcrumbBar: true, turnBookmarks: true, treeBulkActions: true },
+          features: { turnFork: true, sidebarTree: true, breadcrumbBar: true, branchHistory: true, turnBookmarks: true, treeBulkActions: true },
           navigateAfterFork: true,
           showHoverCutLine: true,
           language: 'zh-CN',
@@ -321,6 +317,46 @@
           }
         })
         rt.setTransport(async (action, params = {}) => {
+          if (action === 'getInheritedHistory') {
+            const cid = params.conversationId
+            const edge = state.lineage[cid]
+            if (!edge || state.detachedIds.includes(cid)) return { ok: true, data: null, state }
+            const chain = []
+            let cur = edge
+            while (cur && chain.length < 8) {
+              chain.push(cur)
+              cur = state.lineage[cur.parentId]
+            }
+            chain.reverse()
+            const turns = []
+            for (const item of chain) {
+              const src = convs[item.parentId]
+              if (!src) continue
+              src.turns.slice(0, item.forkTurnIndex).forEach((t, idx) => {
+                turns.push({
+                  sourceConversationId: src.id,
+                  sourceTitle: src.title,
+                  turnIndex: idx + 1,
+                  userText: t.user,
+                  assistantText: t.ai,
+                  toolNames: idx === 0 ? ['read_file', 'run_command'] : [],
+                })
+              })
+            }
+            const directParent = convs[edge.parentId]
+            return {
+              ok: true,
+              data: {
+                conversationId: cid,
+                parentId: edge.parentId,
+                parentTitle: directParent?.title || 'Untitled',
+                forkTurnIndex: edge.forkTurnIndex,
+                hydrated: (convs[cid]?.turns?.length || 0) > 0,
+                turns,
+              },
+              state,
+            }
+          }
           if (action === 'forkAtTurn') {
             const src = convs[params.sourceConversationId]
             const turnIdx = Number(params.turnIndex) || 1
@@ -331,7 +367,7 @@
               id: newId,
               title,
               running: false,
-              turns: src.turns.slice(0, turnIdx),
+              turns: [],
             }
             state = {
               ...state,
@@ -364,13 +400,26 @@
             return { ok: true, state }
           }
           if (action === 'archiveBranches') {
-            for (const id of params.conversationIds || []) {
-              delete convs[id]
-              delete state.lineage[id]
+            const ids = Array.isArray(params.conversationIds) ? params.conversationIds : []
+            const removed = new Set(ids)
+            const nextLineage = {}
+            for (const [cid, edge] of Object.entries(state.lineage)) {
+              if (removed.has(cid)) continue
+              let parentId = edge.parentId
+              while (parentId && removed.has(parentId)) {
+                parentId = state.lineage[parentId]?.parentId || null
+              }
+              if (parentId && parentId !== cid) {
+                nextLineage[cid] = { ...edge, parentId }
+              }
             }
+            for (const id of removed) {
+              delete convs[id]
+            }
+            state = { ...state, lineage: nextLineage }
             if (!convs[activeId]) activeId = 'c-root'
             setTimeout(() => renderHost(), 0)
-            return { ok: true, state }
+            return { ok: true, data: { processedIds: [...removed], failedIds: [] }, state }
           }
           if (action === 'toggleBookmark') {
             const cid = params.conversationId

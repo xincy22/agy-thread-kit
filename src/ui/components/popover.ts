@@ -1,8 +1,15 @@
 import { markOwned } from '../host-bridge.ts'
 import { ensurePortal } from './toast.ts'
 
+export interface AnchorPoint {
+  readonly x: number
+  readonly y: number
+}
+
+export type PopoverAnchor = Element | AnchorPoint
+
 export interface PromptPopoverOptions {
-  readonly anchorEl: Element
+  readonly anchorEl: PopoverAnchor
   readonly title: string
   readonly placeholder: string
   readonly initialValue?: string
@@ -11,7 +18,7 @@ export interface PromptPopoverOptions {
 }
 
 export interface ConfirmPopoverOptions {
-  readonly anchorEl: Element
+  readonly anchorEl: PopoverAnchor
   readonly title: string
   readonly message: string
   readonly confirmLabel: string
@@ -23,27 +30,63 @@ export interface MenuItemSpec {
   readonly id: string
   readonly label: string
   readonly danger?: boolean
+  readonly separatorBefore?: boolean
   readonly onSelect: () => void
 }
 
 export interface PopoverManager {
   openPrompt: (opts: PromptPopoverOptions) => Promise<string | null>
   openConfirm: (opts: ConfirmPopoverOptions) => Promise<boolean>
-  openMenu: (anchorEl: Element, items: readonly MenuItemSpec[]) => void
-  openCustom: (anchorEl: Element, buildBody: (close: () => void) => HTMLElement) => void
+  openMenu: (anchorEl: PopoverAnchor, items: readonly MenuItemSpec[]) => void
+  openCustom: (anchorEl: PopoverAnchor, buildBody: (close: () => void) => HTMLElement) => void
   close: () => void
   destroy: () => void
 }
 
-function positionPanel(panel: HTMLElement, anchorEl: Element, win: Window): void {
-  const rect = anchorEl.getBoundingClientRect()
+function isAnchorElement(anchor: PopoverAnchor): anchor is Element {
+  return Boolean(anchor && typeof (anchor as Element).getBoundingClientRect === 'function')
+}
+
+function resolveAnchorRect(
+  anchor: PopoverAnchor,
+  fallbackRect: { left: number; top: number; bottom: number; width: number; height: number } | null,
+): { left: number; top: number; bottom: number; width: number; height: number } {
+  if (!isAnchorElement(anchor)) {
+    return {
+      left: anchor.x,
+      top: anchor.y,
+      bottom: anchor.y,
+      width: 1,
+      height: 1,
+    }
+  }
+  const rect = anchor.getBoundingClientRect()
+  if ((rect.width === 0 && rect.height === 0) && fallbackRect) {
+    return fallbackRect
+  }
+  return {
+    left: rect.left,
+    top: rect.top,
+    bottom: rect.bottom,
+    width: rect.width,
+    height: rect.height,
+  }
+}
+
+function positionPanel(
+  panel: HTMLElement,
+  anchor: PopoverAnchor,
+  win: Window,
+  fallbackRect: { left: number; top: number; bottom: number; width: number; height: number } | null,
+): { left: number; top: number; bottom: number; width: number; height: number } {
+  const rect = resolveAnchorRect(anchor, fallbackRect)
   const vw = win.innerWidth || 1280
   const vh = win.innerHeight || 800
   const pw = panel.offsetWidth || 260
   const ph = panel.offsetHeight || 120
 
   let left = Math.min(Math.max(8, rect.left), Math.max(8, vw - pw - 10))
-  let top = rect.bottom + 6
+  let top = rect.bottom + (isAnchorElement(anchor) ? 6 : 2)
   if (top + ph > vh - 10) {
     top = Math.max(8, rect.top - ph - 6)
   }
@@ -53,11 +96,13 @@ function positionPanel(panel: HTMLElement, anchorEl: Element, win: Window): void
   }
   panel.style.left = `${Math.round(left)}px`
   panel.style.top = `${Math.round(top)}px`
+  return rect
 }
 
 export function createPopoverManager(doc: Document, win: Window): PopoverManager {
   let activeEl: HTMLElement | null = null
   let cleanupFns: Array<() => void> = []
+  let lastAnchorRect: { left: number; top: number; bottom: number; width: number; height: number } | null = null
 
   function close(): void {
     for (const fn of cleanupFns) fn()
@@ -66,16 +111,22 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     activeEl = null
   }
 
-  function mountPanel(anchorEl: Element, panel: HTMLElement, onDismiss?: () => void): void {
+  function mountPanel(anchor: PopoverAnchor, panel: HTMLElement, onDismiss?: () => void): void {
     close()
     const portal = ensurePortal(doc)
     if (!portal) {
       onDismiss?.()
       return
     }
+    for (const evtType of ['pointerdown', 'mousedown', 'click', 'contextmenu']) {
+      panel.addEventListener(evtType, (e) => {
+        e.stopPropagation()
+        if (evtType === 'contextmenu') e.preventDefault()
+      })
+    }
     portal.appendChild(panel)
     activeEl = panel
-    positionPanel(panel, anchorEl, win)
+    lastAnchorRect = positionPanel(panel, anchor, win, lastAnchorRect)
 
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
@@ -86,7 +137,8 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     }
     const onPointerDown = (e: Event): void => {
       const target = e.target as Node | null
-      if (target && (panel.contains(target) || anchorEl.contains(target))) return
+      if (target && panel.contains(target)) return
+      if (target && isAnchorElement(anchor) && anchor.isConnected && anchor.contains(target)) return
       close()
       onDismiss?.()
     }
@@ -204,15 +256,22 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     })
   }
 
-  function openMenu(anchorEl: Element, items: readonly MenuItemSpec[]): void {
+  function openMenu(anchorEl: PopoverAnchor, items: readonly MenuItemSpec[]): void {
     const panel = markOwned(doc.createElement('div'))
     panel.className = 'atk-popover atk-menu'
     panel.setAttribute('role', 'menu')
 
     for (const item of items) {
+      if (item.separatorBefore) {
+        const sep = doc.createElement('div')
+        sep.className = 'atk-menu-sep'
+        sep.setAttribute('role', 'separator')
+        panel.appendChild(sep)
+      }
       const btn = doc.createElement('button')
       btn.type = 'button'
       btn.role = 'menuitem'
+      btn.setAttribute('data-atk-menu-id', item.id)
       btn.className = item.danger ? 'atk-menu-item is-danger' : 'atk-menu-item'
       btn.textContent = item.label
       btn.addEventListener('click', (e) => {
@@ -226,9 +285,10 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     mountPanel(anchorEl, panel)
   }
 
-  function openCustom(anchorEl: Element, buildBody: (closeFn: () => void) => HTMLElement): void {
+  function openCustom(anchorEl: PopoverAnchor, buildBody: (closeFn: () => void) => HTMLElement): void {
     const panel = markOwned(doc.createElement('div'))
     panel.className = 'atk-popover'
+    panel.setAttribute('role', 'dialog')
     panel.appendChild(buildBody(close))
     mountPanel(anchorEl, panel)
   }

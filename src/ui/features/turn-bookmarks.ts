@@ -79,7 +79,6 @@ async function handleBookmarkToggle(
 function openBookmarksDropdown(
   ctx: UiContext,
   anchorEl: HTMLElement,
-  convView: HTMLElement,
   activeId: string,
   bookmarks: readonly TurnBookmark[],
 ): void {
@@ -118,7 +117,10 @@ function openBookmarksDropdown(
       jumpBtn.textContent = strings.bookmarkJump
       jumpBtn.addEventListener('click', () => {
         close()
-        scrollToTurn(ctx.doc, convView, bm.turnIndex)
+        const liveConvView = findPrimaryConversationView(ctx.doc)
+        if (liveConvView) {
+          scrollToTurn(ctx.doc, liveConvView, bm.turnIndex)
+        }
       })
 
       const forkBtn = ctx.doc.createElement('button')
@@ -138,15 +140,39 @@ function openBookmarksDropdown(
           },
         )
         if (res.state) ctx.applyState(res.state)
-        if (res.ok && res.data?.conversationId) {
-          ctx.toast.show(strings.forkSuccess(res.data.title, res.data.forkTurnIndex), 'success')
-          if (ctx.getState().settings.navigateAfterFork) {
-            ctx.host.navigateToConversation(res.data.conversationId)
+        if (!res.ok || !res.data?.conversationId) {
+          ctx.toast.show(strings.forkFailed(res.error || 'Unknown error'), 'error')
+          return
+        }
+        ctx.toast.show(strings.forkSuccess(res.data.title, res.data.forkTurnIndex), 'success')
+        if (ctx.getState().settings.navigateAfterFork) {
+          const targetId = res.data.conversationId
+          const navigated = ctx.host.navigateToConversation(targetId)
+          if (!navigated) {
+            setTimeout(() => {
+              if (ctx.host.getActiveConversationId() !== targetId) {
+                ctx.host.navigateToConversation(targetId)
+              }
+            }, 250)
           }
         }
       })
 
-      actions.append(jumpBtn, forkBtn)
+      const removeBtn = ctx.doc.createElement('button')
+      removeBtn.type = 'button'
+      removeBtn.className = 'atk-btn atk-btn-ghost'
+      removeBtn.setAttribute('data-atk-bm-remove', String(bm.turnIndex))
+      removeBtn.textContent = strings.bookmarkRemoveBtn
+      removeBtn.addEventListener('click', async () => {
+        close()
+        const res = await ctx.rpc.call('toggleBookmark', {
+          conversationId: activeId,
+          turnIndex: bm.turnIndex,
+        })
+        if (res.state) ctx.applyState(res.state)
+      })
+
+      actions.append(jumpBtn, forkBtn, removeBtn)
       row.append(info, actions)
       wrap.appendChild(row)
     }
@@ -190,7 +216,11 @@ export const turnBookmarksFeature: FeatureModule = {
         btn.addEventListener('click', (evt) => {
           evt.stopPropagation()
           const t = Number(btn?.getAttribute('data-atk-turn') || '1')
-          void handleBookmarkToggle(ctx, btn!, responseEl, t, evt.shiftKey)
+          const liveResponse =
+            btn?.closest(HOST_SELECTORS.agentResponse.primary) ??
+            btn?.closest('.atk-turn-bar')?.parentElement ??
+            responseEl
+          void handleBookmarkToggle(ctx, btn!, liveResponse, t, evt.shiftKey)
         })
         bar.appendChild(btn)
       }
@@ -236,7 +266,7 @@ export const turnBookmarksFeature: FeatureModule = {
         evt.stopPropagation()
         const curId = ctx.host.getActiveConversationId()
         const curList = curId ? (ctx.getState().bookmarks[curId] ?? []) : []
-        openBookmarksDropdown(ctx, pill!, convView, curId, curList)
+        openBookmarksDropdown(ctx, pill!, curId, curList)
       })
       rightSlot.appendChild(pill)
     }

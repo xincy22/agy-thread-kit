@@ -11,6 +11,12 @@ interface HostFiberStore {
 
 interface HostFiberRouter {
   navigate?: (arg: unknown) => unknown
+  subscribe?: (event: string, cb: () => void) => (() => void) | void
+  state?: {
+    location?: {
+      pathname?: string
+    }
+  }
 }
 
 interface RawHostSummary {
@@ -66,14 +72,25 @@ export function isOwnedElement(node: Node | null | undefined): boolean {
 }
 
 function parseTsMs(raw: unknown): number {
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
-    return raw < 1e11 ? Math.floor(raw * 1000) : Math.floor(raw)
+  if (raw === null || raw === undefined || raw === '') return 0
+  if (typeof raw === 'bigint' || typeof raw === 'number') {
+    const num = Number(raw)
+    if (!Number.isFinite(num) || num <= 0) return 0
+    return num < 1e11 ? Math.floor(num * 1000) : Math.floor(num)
   }
   if (typeof raw === 'string' && raw.trim()) {
-    const num = Number(raw)
-    if (Number.isFinite(num) && num > 0) return parseTsMs(num)
-    const parsed = Date.parse(raw)
+    const s = raw.trim()
+    if (/^\d+(?:\.\d+)?$/.test(s)) return parseTsMs(Number(s))
+    const parsed = Date.parse(s)
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as { seconds?: unknown; sec?: unknown; nanos?: unknown }
+    const sec = Number(obj.seconds ?? obj.sec)
+    if (Number.isFinite(sec) && sec > 0) {
+      const nanos = Number(obj.nanos ?? 0)
+      return Math.floor(sec * 1000 + (Number.isFinite(nanos) ? nanos / 1e6 : 0))
+    }
   }
   return 0
 }
@@ -93,6 +110,7 @@ function isSummaryRunning(s: RawHostSummary): boolean {
   const st = s.status
   return (
     st === 2 ||
+    st === 4 ||
     st === 'RUNNING' ||
     st === 'CASCADE_RUN_STATUS_RUNNING' ||
     Boolean(s.notFullyIdle || s.hasRunningSubagents || s.hasActiveChildren)
@@ -137,9 +155,12 @@ export function getRowConversationId(rowEl: Element | null | undefined): string 
 export function extractRowTitle(rowEl: Element, fallback: string): string {
   const explicit = rowEl.getAttribute('data-title') || rowEl.querySelector('[data-atk-row-title]')?.textContent
   if (explicit?.trim()) return explicit.trim()
-  const span = rowEl.querySelector('.truncate, span')
-  const text = span?.textContent?.trim() || ''
-  return text || fallback
+  for (const el of rowEl.querySelectorAll('.truncate, span')) {
+    if (isOwnedElement(el)) continue
+    const text = el.textContent?.trim() || ''
+    if (text) return text
+  }
+  return fallback
 }
 
 export interface HostBridge {
@@ -147,7 +168,7 @@ export interface HostBridge {
   subscribe: (onChange: () => void) => () => void
   getActiveConversationId: () => string
   readConversations: (untitledLabel: string) => ConversationSummary[]
-  navigateToConversation: (conversationId: string) => void
+  navigateToConversation: (conversationId: string) => boolean
   setNavigateHandler: (handler: ((conversationId: string) => void) | null) => void
   setExternalConversationsProvider: (provider: (() => ConversationSummary[]) | null) => void
 }
@@ -160,15 +181,70 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
   let router: HostFiberRouter | null = null
   let customNavigate: ((id: string) => void) | null = null
   let externalProvider: (() => ConversationSummary[]) | null = null
+  const listeners = new Set<() => void>()
+  let storeUnsub: (() => void) | null = null
+  let routerUnsub: (() => void) | null = null
+
+  function notifyListeners(): void {
+    for (const cb of listeners) {
+      try {
+        cb()
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
+  function bindHostSubscriptions(): void {
+    if (listeners.size === 0) return
+    if (store && !storeUnsub && typeof store.subscribe === 'function') {
+      try {
+        const unsub = store.subscribe(() => notifyListeners())
+        storeUnsub = typeof unsub === 'function' ? unsub : () => {}
+      } catch {
+        storeUnsub = null
+      }
+    }
+    if (router && !routerUnsub && typeof router.subscribe === 'function') {
+      try {
+        const unsub = router.subscribe('onResolved', () => notifyListeners())
+        routerUnsub = typeof unsub === 'function' ? unsub : () => {}
+      } catch {
+        routerUnsub = null
+      }
+    }
+  }
+
+  function disposeHostSubscriptions(): void {
+    if (storeUnsub) {
+      try {
+        storeUnsub()
+      } catch {
+        // ignore
+      }
+      storeUnsub = null
+    }
+    if (routerUnsub) {
+      try {
+        routerUnsub()
+      } catch {
+        // ignore
+      }
+      routerUnsub = null
+    }
+  }
 
   function probe(): void {
-    if (store && router) return
+    if (store && router) {
+      bindHostSubscriptions()
+      return
+    }
     const start = findFiberRoot(doc)
     if (!start) return
 
     const seen = new Set<object>()
     const queue: Array<Record<string, unknown>> = [start]
-    for (let i = 0; i < queue.length && i < 6000; i++) {
+    for (let i = 0; i < queue.length && i < 9000; i++) {
       const fiber = queue[i]
       if (!fiber || typeof fiber !== 'object' || seen.has(fiber)) continue
       seen.add(fiber)
@@ -177,7 +253,14 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       if (!store && val?.store && typeof (val.store as HostFiberStore).getState === 'function') {
         store = val.store as HostFiberStore
       }
-      if (!router && val && typeof val.navigate === 'function') {
+      if (
+        !router &&
+        val &&
+        typeof val.navigate === 'function' &&
+        typeof val.state === 'object' &&
+        val.state !== null &&
+        'location' in val.state
+      ) {
         router = val as unknown as HostFiberRouter
       }
       if (!router && mp?.router && typeof (mp.router as HostFiberRouter).navigate === 'function') {
@@ -187,17 +270,23 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       if (fiber.child && typeof fiber.child === 'object') queue.push(fiber.child as Record<string, unknown>)
       if (fiber.sibling && typeof fiber.sibling === 'object') queue.push(fiber.sibling as Record<string, unknown>)
     }
+    bindHostSubscriptions()
   }
 
   function subscribe(onChange: () => void): () => void {
+    listeners.add(onChange)
     probe()
-    if (!store || typeof store.subscribe !== 'function') return () => {}
-    const unsub = store.subscribe(onChange)
-    return typeof unsub === 'function' ? unsub : () => {}
+    return () => {
+      listeners.delete(onChange)
+      if (listeners.size === 0) {
+        disposeHostSubscriptions()
+      }
+    }
   }
 
   function getActiveConversationId(): string {
-    const match = /\/c\/([^/?#]+)/.exec(win.location?.pathname || '')
+    const pathname = router?.state?.location?.pathname || win.location?.pathname || ''
+    const match = /\/c\/([^/?#]+)/.exec(pathname)
     if (match?.[1]) {
       try {
         return decodeURIComponent(match[1])
@@ -277,41 +366,25 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
     return domList
   }
 
-  function navigateToConversation(conversationId: string): void {
-    if (!conversationId) return
-    if (customNavigate) {
-      customNavigate(conversationId)
-      return
-    }
-    probe()
-    const href = `/c/${encodeURIComponent(conversationId)}`
-    if (router && typeof router.navigate === 'function') {
-      try {
-        router.navigate({ to: '/c/$cascadeId', params: { cascadeId: conversationId } })
-        return
-      } catch {
-        try {
-          router.navigate({ to: href })
-          return
-        } catch {
-          // fallback below
-        }
-      }
-    }
-
-    // 查找原生侧栏行并点击切换
+  function navigateViaDomFallback(conversationId: string, href: string): boolean {
+    // 查找原生侧栏行并优先点击内部链接切换（比点击外层容器更稳定）
     for (const row of queryAll(doc, HOST_SELECTORS.sidebarRow)) {
       if (isOwnedElement(row)) continue
       if (getRowConversationId(row) === conversationId && isHtmlElement(row)) {
+        const innerLink = row.querySelector('a[href]')
+        if (isHtmlElement(innerLink)) {
+          innerLink.click()
+          return true
+        }
         row.click()
-        return
+        return true
       }
     }
 
     const link = doc.querySelector(`a[href="${href}"]`)
     if (isHtmlElement(link)) {
       link.click()
-      return
+      return true
     }
 
     if (win.history?.pushState) {
@@ -323,6 +396,41 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
         win.dispatchEvent(new PopEvt('popstate'))
       }
     }
+    return false
+  }
+
+  function navigateToConversation(conversationId: string): boolean {
+    if (!conversationId) return false
+    if (customNavigate) {
+      customNavigate(conversationId)
+      return true
+    }
+    probe()
+    const href = `/c/${encodeURIComponent(conversationId)}`
+    if (router && typeof router.navigate === 'function') {
+      const tryHrefThenDom = (): void => {
+        try {
+          const second = router?.navigate?.({ to: href })
+          if (second && typeof (second as Promise<unknown>).catch === 'function') {
+            ;(second as Promise<unknown>).catch(() => navigateViaDomFallback(conversationId, href))
+          }
+        } catch {
+          navigateViaDomFallback(conversationId, href)
+        }
+      }
+      try {
+        const first = router.navigate({ to: '/c/$cascadeId', params: { cascadeId: conversationId } })
+        if (first && typeof (first as Promise<unknown>).catch === 'function') {
+          ;(first as Promise<unknown>).catch(() => tryHrefThenDom())
+        }
+        return true
+      } catch {
+        tryHrefThenDom()
+        return true
+      }
+    }
+
+    return navigateViaDomFallback(conversationId, href)
   }
 
   return {

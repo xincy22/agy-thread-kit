@@ -40,6 +40,10 @@ export function createRpcRouter(deps: RpcRouterDeps) {
           data = store.getClientState()
           break
         }
+        case 'getInheritedHistory': {
+          data = await forkService.getInheritedHistory(asString(params.conversationId))
+          break
+        }
         case 'forkAtTurn': {
           const result = await forkService.forkAtTurn({
             sourceConversationId: asString(params.sourceConversationId),

@@ -67,7 +67,8 @@ describe('daemon/platform & store', () => {
   it('resolves candidate data dirs deduplicated and persists store mutations atomically', () => {
     const dir = makeTempDir()
     const cands = resolveCandidateDataDirs({ PLUGIN_DATA: dir }, dir)
-    expect(cands.length).toBeGreaterThanOrEqual(3)
+    expect(cands.length).toBeGreaterThanOrEqual(4)
+    expect(cands.some((p) => p.includes('plugin_data'))).toBe(true)
     expect(cands.some((p) => p.includes('sidecar_data'))).toBe(true)
 
     const store = new ThreadKitStore(dir)
@@ -91,5 +92,28 @@ describe('daemon/platform & store', () => {
     expect(reloaded.getClientState().lineage['child-1'].forkTurnIndex).toBe(3)
     expect(reloaded.getClientState().settings.features.breadcrumbBar).toBe(false)
     expect(reloaded.getClientState().bookmarks['parent-1']).toBeUndefined()
+  })
+
+  it('re-parents surviving grandchildren and removes stale hydration files when a middle branch is removed', () => {
+    const dir = makeTempDir()
+    const store = new ThreadKitStore(dir)
+    store.recordLineage({ childId: 'mid', parentId: 'root', forkTurnIndex: 1, createdAt: 10 })
+    store.recordLineage({ childId: 'leaf', parentId: 'mid', forkTurnIndex: 2, createdAt: 20 })
+    const hydrationPath = store.writePendingHydration({
+      conversationId: 'mid',
+      sourceConversationId: 'root',
+      sourceTitle: 'Root',
+      forkTurnIndex: 1,
+      systemMessage: 'ctx',
+      userMarkdown: '> forked',
+      createdAt: 10,
+    })
+    expect(fs.existsSync(hydrationPath)).toBe(true)
+
+    store.removeConversations(['mid'])
+    const next = store.getClientState()
+    expect(next.lineage['mid']).toBeUndefined()
+    expect(next.lineage['leaf']?.parentId).toBe('root')
+    expect(fs.existsSync(hydrationPath)).toBe(false)
   })
 })

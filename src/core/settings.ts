@@ -6,6 +6,7 @@ export const FEATURE_IDS: readonly FeatureId[] = Object.freeze([
   'breadcrumbBar',
   'turnBookmarks',
   'treeBulkActions',
+  'branchHistory',
 ])
 
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = Object.freeze({
@@ -14,6 +15,7 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = Object.freeze({
   breadcrumbBar: true,
   turnBookmarks: true,
   treeBulkActions: true,
+  branchHistory: true,
 })
 
 export const DEFAULT_SETTINGS: ThreadKitSettings = Object.freeze({

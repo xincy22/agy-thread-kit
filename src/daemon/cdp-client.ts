@@ -186,7 +186,13 @@ export class CdpConnection {
         reject,
         timer,
       })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }))
+      } catch (err: unknown) {
+        clearTimeout(timer)
+        this.pending.delete(id)
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
     })
   }
 

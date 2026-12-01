@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   buildForkHydrationPayload,
   cleanUserContent,
+  extractInheritedForkContext,
+  parseHydrationSystemMessageTurns,
   parseTranscriptTurns,
   sliceTurnsUpTo,
 } from '../src/core/transcript.ts'
@@ -117,5 +119,100 @@ describe('core/transcript', () => {
     expect(bounded.systemMessage).toContain('Turn 1')
     expect(bounded.systemMessage).toContain('Turn 6')
     expect(bounded.systemMessage).toContain('abbreviated')
+  })
+
+  it('preserves literal </USER_REQUEST> in prompts, joins multi-step assistant replies, and carries inherited ancestor context', () => {
+    const nested = cleanUserContent(
+      '<USER_REQUEST>\nFix regex for </USER_REQUEST> tag parsing\n</USER_REQUEST>\n<ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>',
+    )
+    expect(nested).toBe('Fix regex for </USER_REQUEST> tag parsing')
+
+    const multiStepJsonl = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        content: 'This conversation was forked from "Root" (conversationId: root-1) right after Turn #1.\n\n### Turn 1\nOriginal root discussion.',
+      }),
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\nContinue on branch\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', content: 'Found root cause in parser.' }),
+      JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: 'Applied fix and verified tests.' }),
+    ].join('\n')
+
+    const inherited = extractInheritedForkContext(multiStepJsonl)
+    expect(inherited).toContain('Original root discussion.')
+
+    const turns = parseTranscriptTurns(multiStepJsonl)
+    expect(turns).toHaveLength(1)
+    expect(turns[0].assistantText).toContain('Found root cause in parser.')
+    expect(turns[0].assistantText).toContain('Applied fix and verified tests.')
+
+    const grandchild = buildForkHydrationPayload('grandchild-1', {
+      sourceConversationId: 'child-1',
+      sourceTitle: 'Branch 1',
+      turns,
+      forkTurnIndex: 1,
+      inheritedContext: inherited,
+    })
+    expect(grandchild.systemMessage).toContain('Inherited Ancestor Context')
+    expect(grandchild.systemMessage).toContain('Original root discussion.')
+    expect(grandchild.systemMessage).toContain('Applied fix and verified tests.')
+
+    // Even with zero turns on child, inherited ancestor context is preserved without empty-branch placeholder
+    const emptyChildFork = buildForkHydrationPayload('grandchild-2', {
+      sourceConversationId: 'child-empty',
+      sourceTitle: 'Empty Child',
+      turns: [],
+      forkTurnIndex: 1,
+      inheritedContext: inherited,
+    })
+    expect(emptyChildFork.systemMessage).toContain('Original root discussion.')
+    expect(emptyChildFork.systemMessage).not.toContain('No earlier transcript turns')
+  })
+
+  it('reconstructs structured turns from hydration systemMessage as a fallback', () => {
+    const hydration = buildForkHydrationPayload('child-fb', {
+      sourceConversationId: 'parent-fb',
+      sourceTitle: 'Design Review',
+      turns: [
+        {
+          turnIndex: 1,
+          userStepIndex: 0,
+          assistantStepIndex: 2,
+          userText: 'Audit the layout',
+          assistantText: 'Found 2 issues in header.',
+          toolNames: ['read_file', 'run_command'],
+        },
+        {
+          turnIndex: 2,
+          userStepIndex: 3,
+          assistantStepIndex: 3,
+          userText: 'Fix them right now',
+          assistantText: '',
+          toolNames: ['edit_file'],
+        },
+      ],
+      forkTurnIndex: 2,
+    })
+
+    const recovered = parseHydrationSystemMessageTurns(
+      hydration.systemMessage,
+      'parent-fb',
+      'Design Review',
+    )
+    expect(recovered).toHaveLength(2)
+    expect(recovered[0]).toMatchObject({
+      sourceConversationId: 'parent-fb',
+      sourceTitle: 'Design Review',
+      turnIndex: 1,
+      userText: 'Audit the layout',
+      assistantText: 'Found 2 issues in header.',
+      toolNames: ['read_file', 'run_command'],
+    })
+    expect(recovered[1]).toMatchObject({
+      turnIndex: 2,
+      userText: 'Fix them right now',
+      assistantText: '',
+      toolNames: ['edit_file'],
+    })
   })
 })
