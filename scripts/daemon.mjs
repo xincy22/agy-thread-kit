@@ -1310,7 +1310,7 @@ function requireSafeIdArray(v, fieldName, options = {}) {
 }
 function createRpcRouter(deps) {
   const { store, forkService, onStateChanged } = deps;
-  async function dispatch(action, params = {}) {
+  async function dispatch(action, params = {}, originId) {
     try {
       let mutatesState = false;
       let data;
@@ -1397,7 +1397,7 @@ function createRpcRouter(deps) {
       }
       const nextState = store.getClientState();
       if (mutatesState) {
-        onStateChanged?.(nextState);
+        onStateChanged?.(nextState, originId);
       }
       return { ok: true, data, state: nextState };
     } catch (err) {
@@ -1408,7 +1408,7 @@ function createRpcRouter(deps) {
       };
     }
   }
-  async function handleRawPayload(rawPayload) {
+  async function handleRawPayload(rawPayload, originId) {
     let req;
     try {
       req = JSON.parse(rawPayload);
@@ -1418,7 +1418,7 @@ function createRpcRouter(deps) {
     const id = typeof req.id === "string" ? req.id : "";
     const action = req.action;
     const params = req.params && typeof req.params === "object" ? req.params : {};
-    const response = await dispatch(action, params);
+    const response = await dispatch(action, params, originId);
     return { id, response };
   }
   return {
@@ -1592,10 +1592,14 @@ var ThreadKitStore = class {
   dataDir;
   stateFile;
   state;
+  hydrationCache = null;
   constructor(dataDir) {
     this.dataDir = path3.resolve(dataDir);
     this.stateFile = path3.join(this.dataDir, "state.json");
     this.state = this.loadFromDisk();
+  }
+  invalidateHydrationCache() {
+    this.hydrationCache = null;
   }
   loadFromDisk() {
     try {
@@ -1607,21 +1611,37 @@ var ThreadKitStore = class {
     }
   }
   saveToDisk() {
+    this.invalidateHydrationCache();
     writeJsonAtomicSync(this.stateFile, this.state);
   }
   getState() {
     return this.state;
   }
   getClientState() {
-    const hydratedIds = [];
-    const pendingHydrationIds = [];
-    for (const childId of Object.keys(this.state.lineage)) {
-      if (!isSafeFileId(childId)) continue;
-      if (this.isHydrated(childId)) {
-        hydratedIds.push(childId);
-      } else if (fs3.existsSync(path3.join(this.dataDir, "pending-hydration", `${childId}.json`))) {
-        pendingHydrationIds.push(childId);
+    const childIds = Object.keys(this.state.lineage);
+    const now = Date.now();
+    let hydratedIds;
+    let pendingHydrationIds;
+    if (this.hydrationCache && this.hydrationCache.lineageCount === childIds.length && now - this.hydrationCache.at < 2e3) {
+      hydratedIds = this.hydrationCache.hydratedIds;
+      pendingHydrationIds = this.hydrationCache.pendingHydrationIds;
+    } else {
+      hydratedIds = [];
+      pendingHydrationIds = [];
+      for (const childId of childIds) {
+        if (!isSafeFileId(childId)) continue;
+        if (this.isHydrated(childId)) {
+          hydratedIds.push(childId);
+        } else if (fs3.existsSync(path3.join(this.dataDir, "pending-hydration", `${childId}.json`))) {
+          pendingHydrationIds.push(childId);
+        }
       }
+      this.hydrationCache = {
+        at: now,
+        lineageCount: childIds.length,
+        hydratedIds,
+        pendingHydrationIds
+      };
     }
     return {
       lineage: this.state.lineage,
@@ -1901,6 +1921,7 @@ var ThreadKitStore = class {
     }
     const filePath = path3.join(this.dataDir, "pending-hydration", `${payload.conversationId}.json`);
     writeJsonAtomicSync(filePath, payload);
+    this.invalidateHydrationCache();
     return filePath;
   }
 };
@@ -2056,8 +2077,8 @@ var ThreadKitDaemon = class {
     this.router = createRpcRouter({
       store: this.store,
       forkService: this.forkService,
-      onStateChanged: (nextState) => {
-        void this.broadcastState(nextState);
+      onStateChanged: (nextState, originId) => {
+        void this.broadcastState(nextState, originId ?? null);
       }
     });
   }
@@ -2066,9 +2087,10 @@ var ThreadKitDaemon = class {
     this.lastLogStatus = key;
     console.log(`[thread-kit] ${message}`);
   }
-  async broadcastState(state) {
+  async broadcastState(state, excludeTargetId = null) {
     const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`;
-    for (const entry of this.attached.values()) {
+    for (const [tid, entry] of this.attached.entries()) {
+      if (excludeTargetId && tid === excludeTargetId) continue;
       await entry.conn.evaluate(expr).catch(() => {
       });
     }
@@ -2151,7 +2173,7 @@ var ThreadKitDaemon = class {
           );
           return;
         }
-        const { id, response } = await this.router.handleRawPayload(payload);
+        const { id, response } = await this.router.handleRawPayload(payload, targetId);
         const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`;
         await conn.evaluate(expr).catch((err) => {
           console.error(

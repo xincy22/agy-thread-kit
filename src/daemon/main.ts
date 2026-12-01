@@ -254,8 +254,9 @@ export class ThreadKitDaemon {
     this.router = createRpcRouter({
       store: this.store,
       forkService: this.forkService,
-      onStateChanged: (nextState) => {
-        void this.broadcastState(nextState)
+      onStateChanged: (nextState, originId) => {
+        // RPC 发起页会直接从响应里拿到 state，仅向其余附着窗口广播，消除单窗口双次重绘
+        void this.broadcastState(nextState, originId ?? null)
       },
     })
   }
@@ -266,10 +267,14 @@ export class ThreadKitDaemon {
     console.log(`[thread-kit] ${message}`)
   }
 
-  private async broadcastState(state: ClientStateSnapshot): Promise<void> {
+  private async broadcastState(
+    state: ClientStateSnapshot,
+    excludeTargetId: string | null = null,
+  ): Promise<void> {
     // 仅实时推送紧凑状态快照（重载后由 entry.ts 主动拉取 getState），不再重复上传整份 ui-bundle.js
     const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`
-    for (const entry of this.attached.values()) {
+    for (const [tid, entry] of this.attached.entries()) {
+      if (excludeTargetId && tid === excludeTargetId) continue
       await entry.conn.evaluate(expr).catch(() => {})
     }
   }
@@ -369,7 +374,7 @@ export class ThreadKitDaemon {
           )
           return
         }
-        const { id, response } = await this.router.handleRawPayload(payload)
+        const { id, response } = await this.router.handleRawPayload(payload, targetId)
         const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`
         await conn.evaluate(expr).catch((err: unknown) => {
           console.error(

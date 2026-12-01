@@ -25,11 +25,10 @@ interface SyncMemoEntry {
   readonly convView: Element
   readonly activeId: string
   readonly count: number
-  readonly firstEl: Element | null
-  readonly lastEl: Element | null
-  readonly stablePrefixEls: readonly Element[]
+  readonly responses: readonly Element[]
+  readonly lastStreaming: boolean
+  readonly lastTextLen: number
   readonly metaSig: string
-  readonly at: number
   readonly result: ResolvedTurnInfo[]
 }
 
@@ -37,7 +36,6 @@ const META_CACHE_MAX = 24
 const FAILED_CACHE_MAX = 32
 const RETRY_COOLDOWN_MS = 4000
 const MIN_FETCH_INTERVAL_MS = 1500
-const SYNC_MEMO_TTL_MS = 30
 
 const metaCache = new Map<string, MetaCacheEntry>()
 const inFlightConvIds = new Set<string>()
@@ -178,34 +176,31 @@ export function resolveMountedResponseTurns(
 
   const activeId = ctx.host.getActiveConversationId()
   const now = Date.now()
-  if (
-    syncMemo &&
-    syncMemo.convView === convView &&
-    syncMemo.activeId === activeId &&
-    syncMemo.count === m &&
-    syncMemo.firstEl === responses[0] &&
-    syncMemo.lastEl === responses[m - 1] &&
-    now - syncMemo.at <= SYNC_MEMO_TTL_MS
-  ) {
-    return syncMemo.result
-  }
-
   const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc)
   const cachedMetaEntry = activeId ? metaCache.get(activeId) : undefined
   const currentMetaSig = cachedMetaEntry?.metaSig ?? ''
+  const lastTextLen = lastStreaming ? -1 : (responses[m - 1].textContent?.length ?? 0)
 
-  // M-2：流式输出期间，若已完成前缀回复节点与元数据未变，直接复用已对齐结果，避免每 60ms 全量 DOM 文本提取与 DP
+  // 零冗余计算快速路径：只要挂载的回复节点、流式态、末轮长度与服务端元数据均未变，直接 O(M) 复用上次对齐结果
   if (
-    lastStreaming &&
     syncMemo &&
     syncMemo.convView === convView &&
     syncMemo.activeId === activeId &&
     syncMemo.count === m &&
     syncMemo.metaSig === currentMetaSig &&
-    syncMemo.stablePrefixEls.length === m - 1 &&
-    syncMemo.stablePrefixEls.every((el, idx) => el === responses[idx])
+    syncMemo.lastStreaming === lastStreaming
   ) {
-    return syncMemo.result
+    const checkCount = lastStreaming ? m - 1 : m
+    let nodesSame = true
+    for (let i = 0; i < checkCount; i++) {
+      if (syncMemo.responses[i] !== responses[i]) {
+        nodesSame = false
+        break
+      }
+    }
+    if (nodesSame && (lastStreaming || syncMemo.lastTextLen === lastTextLen)) {
+      return syncMemo.result
+    }
   }
 
   const respTexts = responses.map((el) => extractCleanResponseText(el))
@@ -300,11 +295,10 @@ export function resolveMountedResponseTurns(
     convView,
     activeId,
     count: m,
-    firstEl: responses[0],
-    lastEl: responses[m - 1],
-    stablePrefixEls: lastStreaming ? responses.slice(0, m - 1) : responses.slice(),
+    responses: responses.slice(),
+    lastStreaming,
+    lastTextLen,
     metaSig: currentMetaSig,
-    at: now,
     result,
   }
   return result

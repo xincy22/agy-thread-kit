@@ -282,6 +282,68 @@ function syncChildRowMeta(
   }
 }
 
+let collapseOpSeq = 0
+const pendingCollapseOps = new Map<string, { seq: number; desiredCollapsed: boolean }>()
+
+async function toggleCollapseOptimistic(ctx: UiContext, targetId: string): Promise<void> {
+  if (!targetId) return
+  const prevState = ctx.getState()
+  const wasCollapsed = prevState.collapsedIds.includes(targetId)
+  const nextCollapsed = !wasCollapsed
+  const seq = ++collapseOpSeq
+  pendingCollapseOps.set(targetId, { seq, desiredCollapsed: nextCollapsed })
+
+  const nextCollapsedIds = nextCollapsed
+    ? [...prevState.collapsedIds, targetId]
+    : prevState.collapsedIds.filter((id) => id !== targetId)
+
+  // 0ms 乐观更新本地折叠态，点击瞬间即可启动平滑过渡动画，无需等待 CDP + 写盘往返
+  ctx.applyState({
+    ...prevState,
+    collapsedIds: nextCollapsedIds,
+  })
+
+  const res = await ctx.rpc.call('toggleCollapse', {
+    conversationId: targetId,
+    collapsed: nextCollapsed,
+  })
+  // 若该节点在往返期间已被更新的点击覆盖，忽略过期的旧响应
+  if (pendingCollapseOps.get(targetId)?.seq !== seq) return
+  pendingCollapseOps.delete(targetId)
+
+  if (res.ok) {
+    if (res.state) {
+      if (pendingCollapseOps.size === 0) {
+        ctx.applyState(res.state)
+      } else {
+        // 仍有其他节点处于在途乐观折叠，合并权威快照同时保留在途节点的乐观态
+        const merged = new Set(res.state.collapsedIds)
+        for (const [id, op] of pendingCollapseOps.entries()) {
+          if (op.desiredCollapsed) merged.add(id)
+          else merged.delete(id)
+        }
+        ctx.applyState({
+          ...res.state,
+          collapsedIds: [...merged],
+        })
+      }
+    }
+  } else {
+    // 仅回滚本节点的折叠位，绝不用过时的 prevState 覆盖其他并发状态变更
+    const cur = ctx.getState()
+    const revertedIds = wasCollapsed
+      ? cur.collapsedIds.includes(targetId)
+        ? cur.collapsedIds
+        : [...cur.collapsedIds, targetId]
+      : cur.collapsedIds.filter((id) => id !== targetId)
+    ctx.applyState({
+      ...cur,
+      collapsedIds: revertedIds,
+    })
+    if (res.error) ctx.toast.show(res.error, 'error')
+  }
+}
+
 function buildBranchRowElement(
   ctx: UiContext,
   node: TreeNode,
@@ -316,12 +378,10 @@ function buildBranchRowElement(
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
     chev.addEventListener('pointerdown', (evt) => evt.stopPropagation())
     chev.addEventListener('mousedown', (evt) => evt.stopPropagation())
-    chev.addEventListener('click', async (evt) => {
+    chev.addEventListener('click', (evt) => {
       evt.preventDefault()
       evt.stopPropagation()
-      const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
-      if (res.state) ctx.applyState(res.state)
-      else if (!res.ok && res.error) ctx.toast.show(res.error, 'error')
+      void toggleCollapseOptimistic(ctx, cid)
     })
     lead.appendChild(chev)
   } else {
@@ -518,14 +578,11 @@ function attachChevronAndMetaToNativeRow(
       evt.preventDefault()
       evt.stopPropagation()
     })
-    chev.addEventListener('click', async (evt) => {
+    chev.addEventListener('click', (evt) => {
       evt.preventDefault()
       evt.stopPropagation()
       const targetId = chev.getAttribute('data-atk-parent-id') || ''
-      if (!targetId) return
-      const res = await ctx.rpc.call('toggleCollapse', { conversationId: targetId })
-      if (res.state) ctx.applyState(res.state)
-      else if (!res.ok && res.error) ctx.toast.show(res.error, 'error')
+      void toggleCollapseOptimistic(ctx, targetId)
     })
     lead.appendChild(chev)
     nativeRow.prepend(lead)
@@ -732,6 +789,7 @@ export const sidebarTreeFeature: FeatureModule = {
   },
 
   unmount(ctx: UiContext): void {
+    pendingCollapseOps.clear()
     ctx.doc.getElementById(HIDE_STYLE_ID)?.remove()
     for (const hidden of ctx.doc.querySelectorAll(`[${HIDDEN_CHILD_ATTR}]`)) {
       hidden.removeAttribute(HIDDEN_CHILD_ATTR)

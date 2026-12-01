@@ -185,7 +185,20 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
   let storeUnsub: (() => void) | null = null
   let routerUnsub: (() => void) | null = null
   let lastProbeFailAt = 0
-  const PROBE_COOLDOWN_MS = 2000
+  let probeFailCount = 0
+  let lastStoreSummariesRef: unknown = null
+  let lastStoreSummariesLabel = ''
+  let lastStoreById = new Map<string, ConversationSummary>()
+  let lastNotifiedSummariesRef: unknown = null
+  let lastNotifiedPathname = ''
+
+  function getProbeCooldownMs(): number {
+    // 指数退避（2s -> 6s -> 15s -> 30s），避免未命中 Fiber 结构时周期性卡顿主线程
+    if (probeFailCount <= 1) return 2000
+    if (probeFailCount === 2) return 6000
+    if (probeFailCount === 3) return 15_000
+    return 30_000
+  }
 
   function notifyListeners(): void {
     for (const cb of listeners) {
@@ -201,7 +214,22 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
     if (listeners.size === 0) return
     if (store && !storeUnsub && typeof store.subscribe === 'function') {
       try {
-        const unsub = store.subscribe(() => notifyListeners())
+        const initState = store.getState?.()
+        lastNotifiedSummariesRef =
+          initState?.trajectorySummaries?.summaries ?? initState?.conversation?.summaries ?? null
+        lastNotifiedPathname = router?.state?.location?.pathname ?? win.location?.pathname ?? ''
+        const unsub = store.subscribe(() => {
+          // 仅在会话摘要对象引用或当前路由真正变化时才通知 UI，过滤掉流式吐字/编辑器等高频无关 dispatch
+          const st = store?.getState?.()
+          const curSummaries = st?.trajectorySummaries?.summaries ?? st?.conversation?.summaries ?? null
+          const curPath = router?.state?.location?.pathname ?? win.location?.pathname ?? ''
+          if (curSummaries === lastNotifiedSummariesRef && curPath === lastNotifiedPathname) {
+            return
+          }
+          lastNotifiedSummariesRef = curSummaries
+          lastNotifiedPathname = curPath
+          notifyListeners()
+        })
         storeUnsub = typeof unsub === 'function' ? unsub : () => {}
       } catch {
         storeUnsub = null
@@ -209,7 +237,13 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
     }
     if (router && !routerUnsub && typeof router.subscribe === 'function') {
       try {
-        const unsub = router.subscribe('onResolved', () => notifyListeners())
+        lastNotifiedPathname = router.state?.location?.pathname ?? win.location?.pathname ?? ''
+        const unsub = router.subscribe('onResolved', () => {
+          const curPath = router?.state?.location?.pathname ?? win.location?.pathname ?? ''
+          if (curPath === lastNotifiedPathname) return
+          lastNotifiedPathname = curPath
+          notifyListeners()
+        })
         routerUnsub = typeof unsub === 'function' ? unsub : () => {}
       } catch {
         routerUnsub = null
@@ -242,18 +276,19 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       return
     }
     const now = Date.now()
-    if (lastProbeFailAt > 0 && now - lastProbeFailAt < PROBE_COOLDOWN_MS) {
+    if (lastProbeFailAt > 0 && now - lastProbeFailAt < getProbeCooldownMs()) {
       return
     }
     const start = findFiberRoot(doc)
     if (!start) {
+      probeFailCount += 1
       lastProbeFailAt = now
       return
     }
 
     const seen = new Set<object>()
     const queue: Array<Record<string, unknown>> = [start]
-    for (let i = 0; i < queue.length && i < 9000; i++) {
+    for (let i = 0; i < queue.length && i < 3000; i++) {
       const fiber = queue[i]
       if (!fiber || typeof fiber !== 'object' || seen.has(fiber)) continue
       seen.add(fiber)
@@ -280,8 +315,10 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       if (fiber.sibling && typeof fiber.sibling === 'object') queue.push(fiber.sibling as Record<string, unknown>)
     }
     if (!store || !router) {
+      probeFailCount += 1
       lastProbeFailAt = now
     } else {
+      probeFailCount = 0
       lastProbeFailAt = 0
     }
     bindHostSubscriptions()
@@ -324,56 +361,66 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
     }
     probe()
 
-    const byId = new Map<string, ConversationSummary>()
     const st = store?.getState?.()
     const summaries = st?.trajectorySummaries?.summaries || st?.conversation?.summaries
+    let byId: Map<string, ConversationSummary>
     if (summaries && typeof summaries === 'object') {
-      for (const [id, s] of Object.entries(summaries)) {
-        if (!id || !isSummaryVisible(s)) continue
-        byId.set(id, {
-          id,
-          title: (s.annotations?.title || s.summary || s.title || '').trim() || untitledLabel,
-          projectId: s.projectId || s.workspaceId || undefined,
-          updatedAt: parseTsMs(s.lastModifiedTime) || parseTsMs(s.updatedAt) || parseTsMs(s.createdTime),
-          pinned: Boolean(s.annotations?.pinned),
-          running: isSummaryRunning(s),
-          forkParentConversationId: s.forkParentConversationId || undefined,
-        })
+      if (summaries === lastStoreSummariesRef && untitledLabel === lastStoreSummariesLabel) {
+        byId = lastStoreById
+      } else {
+        byId = new Map<string, ConversationSummary>()
+        for (const [id, s] of Object.entries(summaries)) {
+          if (!id || !isSummaryVisible(s)) continue
+          byId.set(id, {
+            id,
+            title: (s.annotations?.title || s.summary || s.title || '').trim() || untitledLabel,
+            projectId: s.projectId || s.workspaceId || undefined,
+            updatedAt: parseTsMs(s.lastModifiedTime) || parseTsMs(s.updatedAt) || parseTsMs(s.createdTime),
+            pinned: Boolean(s.annotations?.pinned),
+            running: isSummaryRunning(s),
+            forkParentConversationId: s.forkParentConversationId || undefined,
+          })
+        }
+        lastStoreSummariesRef = summaries
+        lastStoreSummariesLabel = untitledLabel
+        lastStoreById = byId
       }
+    } else {
+      byId = new Map<string, ConversationSummary>()
     }
 
-    // 补充扫描当前侧栏 DOM 行，保留宿主可见顺序与模拟环境兼容
+    // 补充扫描当前侧栏 DOM 行，保留宿主可见顺序与模拟环境兼容；已从 Store 命中的行跳过 DOM 标题查询
     const domList: ConversationSummary[] = []
     const seenDom = new Set<string>()
+    const nowMs = Date.now()
     for (const row of queryAll(doc, HOST_SELECTORS.sidebarRow)) {
       if (isOwnedElement(row)) continue
       const id = getRowConversationId(row)
       if (!id || seenDom.has(id)) continue
       seenDom.add(id)
       const fromStore = byId.get(id)
-      const domRunning = Boolean(
-        row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary) ||
-          row.getAttribute('data-running') === 'true',
-      )
-      const domTitle = extractRowTitle(row, untitledLabel)
-      domList.push(
-        fromStore
-          ? {
-              ...fromStore,
-              running: fromStore.running || domRunning,
-            }
-          : {
-              id,
-              title: domTitle,
-              updatedAt: Date.now() - domList.length * 1000,
-              pinned: row.getAttribute('data-pinned') === 'true',
-              running: domRunning,
-              forkParentConversationId: row.getAttribute('data-fork-parent-id') || undefined,
-            },
-      )
+      if (fromStore) {
+        const domRunning =
+          fromStore.running ||
+          row.getAttribute('data-running') === 'true' ||
+          Boolean(row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary))
+        domList.push(domRunning === fromStore.running ? fromStore : { ...fromStore, running: domRunning })
+      } else {
+        const domRunning =
+          row.getAttribute('data-running') === 'true' ||
+          Boolean(row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary))
+        domList.push({
+          id,
+          title: extractRowTitle(row, untitledLabel),
+          updatedAt: nowMs - domList.length * 1000,
+          pinned: row.getAttribute('data-pinned') === 'true',
+          running: domRunning,
+          forkParentConversationId: row.getAttribute('data-fork-parent-id') || undefined,
+        })
+      }
     }
 
-    // 把 Store 中但未在 DOM 渲染的会话也并入末尾，确保跨项目面包屑也能查到祖先标题
+    // 把 Store 中但未在 DOM 渲染的会话也并入末尾，确保跨项目也能查到祖先标题
     for (const [id, item] of byId.entries()) {
       if (!seenDom.has(id)) domList.push(item)
     }

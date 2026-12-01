@@ -421,12 +421,13 @@ describe('ui/features end-to-end', () => {
 
     // 5) Reusing a native row DOM node for a different parent must NOT keep stale chevron/archive closures
     const reusedNativeRow = doc.querySelector('[data-cascade-id="conv-other"]') as HTMLElement
-    // First collapse conv-other via its chevron
+    // First collapse conv-other via its chevron (optimistic 0ms DOM collapse + explicit collapsed flag sent in RPC)
     ;(reusedNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement).click()
+    expect(reusedNativeRow.querySelector('.atk-tree-chevron')?.getAttribute('data-collapsed')).toBe('true')
     await new Promise((r) => setTimeout(r, 10))
     expect(calls[calls.length - 1]).toEqual({
       action: 'toggleCollapse',
-      params: { conversationId: 'conv-other' },
+      params: { conversationId: 'conv-other', collapsed: true },
     })
 
     // Simulate virtual list reusing the same DOM node for conv-root (with a new child)
@@ -443,7 +444,7 @@ describe('ui/features end-to-end', () => {
     await new Promise((r) => setTimeout(r, 10))
     expect(calls[calls.length - 1]).toEqual({
       action: 'toggleCollapse',
-      params: { conversationId: 'conv-root' },
+      params: { conversationId: 'conv-root', collapsed: true },
     })
   })
 

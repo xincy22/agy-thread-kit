@@ -57,11 +57,15 @@ export function mountThreadKitRuntime(
   }
 
   let state = createDefaultClientState()
+  let stateSig = JSON.stringify(state)
   let stateRevision = 0
   let destroyed = false
   let syncTimer: ReturnType<typeof setTimeout> | null = null
+  let syncTimerDueAt = 0
   let hydrateTimer: ReturnType<typeof setTimeout> | null = null
   let observedBody: HTMLElement | null = null
+  let dirtySidebar = true
+  let dirtyConv = true
   const mountedFeatures = new Set<string>()
 
   function ensureStylesInjected(): void {
@@ -101,6 +105,17 @@ export function mountThreadKitRuntime(
     return syncForestCache
   }
 
+  function applyStateIfChanged(next: ClientStateSnapshot): void {
+    const nextSig = JSON.stringify(next)
+    if (stateRevision > 0 && nextSig === stateSig) return
+    stateSig = nextSig
+    stateRevision += 1
+    state = next
+    dirtySidebar = true
+    dirtyConv = true
+    sync()
+  }
+
   const ctx: UiContext = {
     doc,
     win,
@@ -109,22 +124,23 @@ export function mountThreadKitRuntime(
     toast,
     popovers,
     getState: () => state,
-    applyState: (next) => {
-      stateRevision += 1
-      state = next
-      sync()
-    },
+    applyState: applyStateIfChanged,
     getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
     getConversationsAndForest,
-    syncAll: () => scheduleSync(),
+    syncAll: () => scheduleSync(true, true, 16),
   }
 
-  // 监听 DOM 变化但严格忽略插件自身节点（含插入/移除自有子节点的 childList 记录），防止触发冗余空转 sync
+  const SIDEBAR_SCOPE_SELECTOR = '[data-testid="conversation-list-sidebar"], aside'
+  const CONV_SCOPE_SELECTOR = '[data-testid="conversation-view"], main'
+
+  // 监听 DOM 变化：过滤插件自有节点 + 按侧栏/对话区定向标脏，完全忽略编辑器/终端/无关面板的高频 DOM 变动
   const Observer =
     (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
     globalThis.MutationObserver
   const observer = Observer
     ? new Observer((records: MutationRecord[]) => {
+        let hitSidebar = false
+        let hitConv = false
         for (const rec of records) {
           if (isOwnedElement(rec.target)) continue
           if (rec.type === 'childList') {
@@ -139,8 +155,20 @@ export function mountThreadKitRuntime(
               continue
             }
           }
-          scheduleSync()
-          break
+          const targetEl = rec.target.nodeType === 1 ? (rec.target as Element) : rec.target.parentElement
+          if (!targetEl) continue
+          if (targetEl.closest(SIDEBAR_SCOPE_SELECTOR)) {
+            hitSidebar = true
+          } else if (targetEl.closest(CONV_SCOPE_SELECTOR)) {
+            hitConv = true
+          } else if (targetEl === doc.body || targetEl.querySelector?.(`${SIDEBAR_SCOPE_SELECTOR}, ${CONV_SCOPE_SELECTOR}`)) {
+            hitSidebar = true
+            hitConv = true
+          }
+          if (hitSidebar && hitConv) break
+        }
+        if (hitSidebar || hitConv) {
+          scheduleSync(hitSidebar, hitConv)
         }
       })
     : null
@@ -157,8 +185,19 @@ export function mountThreadKitRuntime(
     observedBody = doc.body
   }
 
-  function sync(): void {
+  function sync(forceAll = false): void {
     if (destroyed) return
+    if (syncTimer !== null) {
+      clearTimeout(syncTimer)
+      syncTimer = null
+      syncTimerDueAt = 0
+    }
+    const runSidebar = forceAll || dirtySidebar
+    const runConv = forceAll || dirtyConv
+    dirtySidebar = false
+    dirtyConv = false
+    if (!runSidebar && !runConv) return
+
     syncForestCache = null
     ensureStylesInjected()
     ensureBodyObserver()
@@ -168,6 +207,9 @@ export function mountThreadKitRuntime(
       for (const mod of FEATURES) {
         const enabled = flags[mod.id] !== false
         if (enabled) {
+          const isSidebarMod = mod.id === 'sidebarTree'
+          if (isSidebarMod && !runSidebar && mountedFeatures.has(mod.id)) continue
+          if (!isSidebarMod && !runConv && mountedFeatures.has(mod.id)) continue
           if (!mountedFeatures.has(mod.id)) {
             mod.mount?.(ctx)
             mountedFeatures.add(mod.id)
@@ -183,26 +225,35 @@ export function mountThreadKitRuntime(
     }
   }
 
-  function scheduleSync(): void {
-    if (destroyed || syncTimer !== null) return
+  function scheduleSync(sidebar = true, conv = true, delayMs = 140): void {
+    if (destroyed) return
+    if (sidebar) dirtySidebar = true
+    if (conv) dirtyConv = true
+    const dueAt = Date.now() + delayMs
+    if (syncTimer !== null) {
+      if (dueAt >= syncTimerDueAt) return
+      clearTimeout(syncTimer)
+    }
+    syncTimerDueAt = dueAt
     syncTimer = setTimeout(() => {
       syncTimer = null
+      syncTimerDueAt = 0
       sync()
-    }, 60)
+    }, delayMs)
   }
 
   ensureBodyObserver()
   const onDomReady = (): void => {
     ensureStylesInjected()
     ensureBodyObserver()
-    scheduleSync()
+    scheduleSync(true, true, 16)
   }
   if (!doc.body) {
     doc.addEventListener('DOMContentLoaded', onDomReady, { once: true })
   }
 
-  const unsubStore = host.subscribe(() => scheduleSync())
-  const onPopState = (): void => scheduleSync()
+  const unsubStore = host.subscribe(() => scheduleSync(true, true, 32))
+  const onPopState = (): void => scheduleSync(true, true, 16)
   win.addEventListener('popstate', onPopState)
 
   // 窗口刷新（Ctrl+R）或重载后主动向守护进程拉取最新权威状态，避免停留在旧文档注入快照
@@ -215,9 +266,7 @@ export function mountThreadKitRuntime(
         if (destroyed || stateRevision !== revBefore) return
         const fresh = res.state ?? (res.ok ? res.data : undefined)
         if (fresh) {
-          stateRevision += 1
-          state = fresh
-          sync()
+          applyStateIfChanged(fresh)
         }
       })
     }, 0)
@@ -262,13 +311,14 @@ export function mountThreadKitRuntime(
   const runtime: ThreadKitRuntime = {
     setInitialState: (next) => {
       state = next
+      stateSig = JSON.stringify(next)
+      dirtySidebar = true
+      dirtyConv = true
     },
     applyState: (next) => {
-      stateRevision += 1
-      state = next
-      sync()
+      applyStateIfChanged(next)
     },
-    sync,
+    sync: () => sync(true),
     destroy,
     setTransport: (transport) => {
       rpc.setTransport(transport)

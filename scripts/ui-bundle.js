@@ -332,7 +332,18 @@
     let storeUnsub = null;
     let routerUnsub = null;
     let lastProbeFailAt = 0;
-    const PROBE_COOLDOWN_MS = 2e3;
+    let probeFailCount = 0;
+    let lastStoreSummariesRef = null;
+    let lastStoreSummariesLabel = "";
+    let lastStoreById = /* @__PURE__ */ new Map();
+    let lastNotifiedSummariesRef = null;
+    let lastNotifiedPathname = "";
+    function getProbeCooldownMs() {
+      if (probeFailCount <= 1) return 2e3;
+      if (probeFailCount === 2) return 6e3;
+      if (probeFailCount === 3) return 15e3;
+      return 3e4;
+    }
     function notifyListeners() {
       for (const cb of listeners) {
         try {
@@ -345,7 +356,20 @@
       if (listeners.size === 0) return;
       if (store && !storeUnsub && typeof store.subscribe === "function") {
         try {
-          const unsub = store.subscribe(() => notifyListeners());
+          const initState = store.getState?.();
+          lastNotifiedSummariesRef = initState?.trajectorySummaries?.summaries ?? initState?.conversation?.summaries ?? null;
+          lastNotifiedPathname = router?.state?.location?.pathname ?? win.location?.pathname ?? "";
+          const unsub = store.subscribe(() => {
+            const st = store?.getState?.();
+            const curSummaries = st?.trajectorySummaries?.summaries ?? st?.conversation?.summaries ?? null;
+            const curPath = router?.state?.location?.pathname ?? win.location?.pathname ?? "";
+            if (curSummaries === lastNotifiedSummariesRef && curPath === lastNotifiedPathname) {
+              return;
+            }
+            lastNotifiedSummariesRef = curSummaries;
+            lastNotifiedPathname = curPath;
+            notifyListeners();
+          });
           storeUnsub = typeof unsub === "function" ? unsub : () => {
           };
         } catch {
@@ -354,7 +378,13 @@
       }
       if (router && !routerUnsub && typeof router.subscribe === "function") {
         try {
-          const unsub = router.subscribe("onResolved", () => notifyListeners());
+          lastNotifiedPathname = router.state?.location?.pathname ?? win.location?.pathname ?? "";
+          const unsub = router.subscribe("onResolved", () => {
+            const curPath = router?.state?.location?.pathname ?? win.location?.pathname ?? "";
+            if (curPath === lastNotifiedPathname) return;
+            lastNotifiedPathname = curPath;
+            notifyListeners();
+          });
           routerUnsub = typeof unsub === "function" ? unsub : () => {
           };
         } catch {
@@ -384,17 +414,18 @@
         return;
       }
       const now = Date.now();
-      if (lastProbeFailAt > 0 && now - lastProbeFailAt < PROBE_COOLDOWN_MS) {
+      if (lastProbeFailAt > 0 && now - lastProbeFailAt < getProbeCooldownMs()) {
         return;
       }
       const start = findFiberRoot(doc);
       if (!start) {
+        probeFailCount += 1;
         lastProbeFailAt = now;
         return;
       }
       const seen = /* @__PURE__ */ new Set();
       const queue = [start];
-      for (let i = 0; i < queue.length && i < 9e3; i++) {
+      for (let i = 0; i < queue.length && i < 3e3; i++) {
         const fiber = queue[i];
         if (!fiber || typeof fiber !== "object" || seen.has(fiber)) continue;
         seen.add(fiber);
@@ -414,8 +445,10 @@
         if (fiber.sibling && typeof fiber.sibling === "object") queue.push(fiber.sibling);
       }
       if (!store || !router) {
+        probeFailCount += 1;
         lastProbeFailAt = now;
       } else {
+        probeFailCount = 0;
         lastProbeFailAt = 0;
       }
       bindHostSubscriptions();
@@ -453,48 +486,56 @@
         return externalProvider();
       }
       probe();
-      const byId = /* @__PURE__ */ new Map();
       const st = store?.getState?.();
       const summaries = st?.trajectorySummaries?.summaries || st?.conversation?.summaries;
+      let byId;
       if (summaries && typeof summaries === "object") {
-        for (const [id, s] of Object.entries(summaries)) {
-          if (!id || !isSummaryVisible(s)) continue;
-          byId.set(id, {
-            id,
-            title: (s.annotations?.title || s.summary || s.title || "").trim() || untitledLabel,
-            projectId: s.projectId || s.workspaceId || void 0,
-            updatedAt: parseTsMs(s.lastModifiedTime) || parseTsMs(s.updatedAt) || parseTsMs(s.createdTime),
-            pinned: Boolean(s.annotations?.pinned),
-            running: isSummaryRunning(s),
-            forkParentConversationId: s.forkParentConversationId || void 0
-          });
+        if (summaries === lastStoreSummariesRef && untitledLabel === lastStoreSummariesLabel) {
+          byId = lastStoreById;
+        } else {
+          byId = /* @__PURE__ */ new Map();
+          for (const [id, s] of Object.entries(summaries)) {
+            if (!id || !isSummaryVisible(s)) continue;
+            byId.set(id, {
+              id,
+              title: (s.annotations?.title || s.summary || s.title || "").trim() || untitledLabel,
+              projectId: s.projectId || s.workspaceId || void 0,
+              updatedAt: parseTsMs(s.lastModifiedTime) || parseTsMs(s.updatedAt) || parseTsMs(s.createdTime),
+              pinned: Boolean(s.annotations?.pinned),
+              running: isSummaryRunning(s),
+              forkParentConversationId: s.forkParentConversationId || void 0
+            });
+          }
+          lastStoreSummariesRef = summaries;
+          lastStoreSummariesLabel = untitledLabel;
+          lastStoreById = byId;
         }
+      } else {
+        byId = /* @__PURE__ */ new Map();
       }
       const domList = [];
       const seenDom = /* @__PURE__ */ new Set();
+      const nowMs = Date.now();
       for (const row of queryAll(doc, HOST_SELECTORS.sidebarRow)) {
         if (isOwnedElement(row)) continue;
         const id = getRowConversationId(row);
         if (!id || seenDom.has(id)) continue;
         seenDom.add(id);
         const fromStore = byId.get(id);
-        const domRunning = Boolean(
-          row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary) || row.getAttribute("data-running") === "true"
-        );
-        const domTitle = extractRowTitle(row, untitledLabel);
-        domList.push(
-          fromStore ? {
-            ...fromStore,
-            running: fromStore.running || domRunning
-          } : {
+        if (fromStore) {
+          const domRunning = fromStore.running || row.getAttribute("data-running") === "true" || Boolean(row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary));
+          domList.push(domRunning === fromStore.running ? fromStore : { ...fromStore, running: domRunning });
+        } else {
+          const domRunning = row.getAttribute("data-running") === "true" || Boolean(row.querySelector(HOST_SELECTORS.sidebarRunningSpinner.primary));
+          domList.push({
             id,
-            title: domTitle,
-            updatedAt: Date.now() - domList.length * 1e3,
+            title: extractRowTitle(row, untitledLabel),
+            updatedAt: nowMs - domList.length * 1e3,
             pinned: row.getAttribute("data-pinned") === "true",
             running: domRunning,
             forkParentConversationId: row.getAttribute("data-fork-parent-id") || void 0
-          }
-        );
+          });
+        }
       }
       for (const [id, item] of byId.entries()) {
         if (!seenDom.has(id)) domList.push(item);
@@ -1266,6 +1307,52 @@
       metaWrap.appendChild(badge);
     }
   }
+  var collapseOpSeq = 0;
+  var pendingCollapseOps = /* @__PURE__ */ new Map();
+  async function toggleCollapseOptimistic(ctx, targetId) {
+    if (!targetId) return;
+    const prevState = ctx.getState();
+    const wasCollapsed = prevState.collapsedIds.includes(targetId);
+    const nextCollapsed = !wasCollapsed;
+    const seq = ++collapseOpSeq;
+    pendingCollapseOps.set(targetId, { seq, desiredCollapsed: nextCollapsed });
+    const nextCollapsedIds = nextCollapsed ? [...prevState.collapsedIds, targetId] : prevState.collapsedIds.filter((id) => id !== targetId);
+    ctx.applyState({
+      ...prevState,
+      collapsedIds: nextCollapsedIds
+    });
+    const res = await ctx.rpc.call("toggleCollapse", {
+      conversationId: targetId,
+      collapsed: nextCollapsed
+    });
+    if (pendingCollapseOps.get(targetId)?.seq !== seq) return;
+    pendingCollapseOps.delete(targetId);
+    if (res.ok) {
+      if (res.state) {
+        if (pendingCollapseOps.size === 0) {
+          ctx.applyState(res.state);
+        } else {
+          const merged = new Set(res.state.collapsedIds);
+          for (const [id, op] of pendingCollapseOps.entries()) {
+            if (op.desiredCollapsed) merged.add(id);
+            else merged.delete(id);
+          }
+          ctx.applyState({
+            ...res.state,
+            collapsedIds: [...merged]
+          });
+        }
+      }
+    } else {
+      const cur = ctx.getState();
+      const revertedIds = wasCollapsed ? cur.collapsedIds.includes(targetId) ? cur.collapsedIds : [...cur.collapsedIds, targetId] : cur.collapsedIds.filter((id) => id !== targetId);
+      ctx.applyState({
+        ...cur,
+        collapsedIds: revertedIds
+      });
+      if (res.error) ctx.toast.show(res.error, "error");
+    }
+  }
   function buildBranchRowElement(ctx, node, activeId, forest) {
     const strings = ctx.getStrings();
     const cid = node.conversation.id;
@@ -1291,12 +1378,10 @@
       chev.appendChild(createIcon(ctx.doc, "chevronRight", 12));
       chev.addEventListener("pointerdown", (evt) => evt.stopPropagation());
       chev.addEventListener("mousedown", (evt) => evt.stopPropagation());
-      chev.addEventListener("click", async (evt) => {
+      chev.addEventListener("click", (evt) => {
         evt.preventDefault();
         evt.stopPropagation();
-        const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
-        if (res.state) ctx.applyState(res.state);
-        else if (!res.ok && res.error) ctx.toast.show(res.error, "error");
+        void toggleCollapseOptimistic(ctx, cid);
       });
       lead.appendChild(chev);
     } else {
@@ -1447,14 +1532,11 @@
         evt.preventDefault();
         evt.stopPropagation();
       });
-      chev2.addEventListener("click", async (evt) => {
+      chev2.addEventListener("click", (evt) => {
         evt.preventDefault();
         evt.stopPropagation();
         const targetId = chev2.getAttribute("data-atk-parent-id") || "";
-        if (!targetId) return;
-        const res = await ctx.rpc.call("toggleCollapse", { conversationId: targetId });
-        if (res.state) ctx.applyState(res.state);
-        else if (!res.ok && res.error) ctx.toast.show(res.error, "error");
+        void toggleCollapseOptimistic(ctx, targetId);
       });
       lead.appendChild(chev2);
       nativeRow.prepend(lead);
@@ -1626,6 +1708,7 @@
       }
     },
     unmount(ctx) {
+      pendingCollapseOps.clear();
       ctx.doc.getElementById(HIDE_STYLE_ID)?.remove();
       for (const hidden of ctx.doc.querySelectorAll(`[${HIDDEN_CHILD_ATTR}]`)) {
         hidden.removeAttribute(HIDDEN_CHILD_ATTR);
@@ -1830,7 +1913,6 @@
   var FAILED_CACHE_MAX = 32;
   var RETRY_COOLDOWN_MS = 4e3;
   var MIN_FETCH_INTERVAL_MS = 1500;
-  var SYNC_MEMO_TTL_MS = 30;
   var metaCache = /* @__PURE__ */ new Map();
   var inFlightConvIds = /* @__PURE__ */ new Set();
   var lastFetchAt = /* @__PURE__ */ new Map();
@@ -1938,14 +2020,22 @@
     if (m === 0) return [];
     const activeId = ctx.host.getActiveConversationId();
     const now = Date.now();
-    if (syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.firstEl === responses[0] && syncMemo.lastEl === responses[m - 1] && now - syncMemo.at <= SYNC_MEMO_TTL_MS) {
-      return syncMemo.result;
-    }
     const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc);
     const cachedMetaEntry = activeId ? metaCache.get(activeId) : void 0;
     const currentMetaSig = cachedMetaEntry?.metaSig ?? "";
-    if (lastStreaming && syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.metaSig === currentMetaSig && syncMemo.stablePrefixEls.length === m - 1 && syncMemo.stablePrefixEls.every((el, idx) => el === responses[idx])) {
-      return syncMemo.result;
+    const lastTextLen = lastStreaming ? -1 : responses[m - 1].textContent?.length ?? 0;
+    if (syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.metaSig === currentMetaSig && syncMemo.lastStreaming === lastStreaming) {
+      const checkCount = lastStreaming ? m - 1 : m;
+      let nodesSame = true;
+      for (let i = 0; i < checkCount; i++) {
+        if (syncMemo.responses[i] !== responses[i]) {
+          nodesSame = false;
+          break;
+        }
+      }
+      if (nodesSame && (lastStreaming || syncMemo.lastTextLen === lastTextLen)) {
+        return syncMemo.result;
+      }
     }
     const respTexts = responses.map((el) => extractCleanResponseText(el));
     const userTexts = mapPrecedingUserTexts(convView, responses);
@@ -2022,11 +2112,10 @@
       convView,
       activeId,
       count: m,
-      firstEl: responses[0],
-      lastEl: responses[m - 1],
-      stablePrefixEls: lastStreaming ? responses.slice(0, m - 1) : responses.slice(),
+      responses: responses.slice(),
+      lastStreaming,
+      lastTextLen,
       metaSig: currentMetaSig,
-      at: now,
       result
     };
     return result;
@@ -3017,7 +3106,8 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
   grid-template-rows: 1fr;
   opacity: 1;
   padding-left: 25px;
-  transition: grid-template-rows 160ms ease, opacity 140ms ease;
+  contain: layout style;
+  transition: grid-template-rows 135ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease;
 }
 
 .atk-tree-children[data-atk-depth="0"] {
@@ -3672,11 +3762,15 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
       existing.destroy();
     }
     let state = createDefaultClientState();
+    let stateSig = JSON.stringify(state);
     let stateRevision = 0;
     let destroyed = false;
     let syncTimer = null;
+    let syncTimerDueAt = 0;
     let hydrateTimer = null;
     let observedBody = null;
+    let dirtySidebar = true;
+    let dirtyConv = true;
     const mountedFeatures = /* @__PURE__ */ new Set();
     function ensureStylesInjected() {
       const target = doc.head || doc.documentElement;
@@ -3706,6 +3800,16 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
       syncForestCache = { conversations, forest };
       return syncForestCache;
     }
+    function applyStateIfChanged(next) {
+      const nextSig = JSON.stringify(next);
+      if (stateRevision > 0 && nextSig === stateSig) return;
+      stateSig = nextSig;
+      stateRevision += 1;
+      state = next;
+      dirtySidebar = true;
+      dirtyConv = true;
+      sync();
+    }
     const ctx = {
       doc,
       win,
@@ -3714,17 +3818,17 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
       toast,
       popovers,
       getState: () => state,
-      applyState: (next) => {
-        stateRevision += 1;
-        state = next;
-        sync();
-      },
+      applyState: applyStateIfChanged,
       getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
       getConversationsAndForest,
-      syncAll: () => scheduleSync()
+      syncAll: () => scheduleSync(true, true, 16)
     };
+    const SIDEBAR_SCOPE_SELECTOR = '[data-testid="conversation-list-sidebar"], aside';
+    const CONV_SCOPE_SELECTOR = '[data-testid="conversation-view"], main';
     const Observer = win.MutationObserver ?? globalThis.MutationObserver;
     const observer = Observer ? new Observer((records) => {
+      let hitSidebar = false;
+      let hitConv = false;
       for (const rec of records) {
         if (isOwnedElement(rec.target)) continue;
         if (rec.type === "childList") {
@@ -3735,8 +3839,20 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
             continue;
           }
         }
-        scheduleSync();
-        break;
+        const targetEl = rec.target.nodeType === 1 ? rec.target : rec.target.parentElement;
+        if (!targetEl) continue;
+        if (targetEl.closest(SIDEBAR_SCOPE_SELECTOR)) {
+          hitSidebar = true;
+        } else if (targetEl.closest(CONV_SCOPE_SELECTOR)) {
+          hitConv = true;
+        } else if (targetEl === doc.body || targetEl.querySelector?.(`${SIDEBAR_SCOPE_SELECTOR}, ${CONV_SCOPE_SELECTOR}`)) {
+          hitSidebar = true;
+          hitConv = true;
+        }
+        if (hitSidebar && hitConv) break;
+      }
+      if (hitSidebar || hitConv) {
+        scheduleSync(hitSidebar, hitConv);
       }
     }) : null;
     function ensureBodyObserver() {
@@ -3750,8 +3866,18 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
       });
       observedBody = doc.body;
     }
-    function sync() {
+    function sync(forceAll = false) {
       if (destroyed) return;
+      if (syncTimer !== null) {
+        clearTimeout(syncTimer);
+        syncTimer = null;
+        syncTimerDueAt = 0;
+      }
+      const runSidebar = forceAll || dirtySidebar;
+      const runConv = forceAll || dirtyConv;
+      dirtySidebar = false;
+      dirtyConv = false;
+      if (!runSidebar && !runConv) return;
       syncForestCache = null;
       ensureStylesInjected();
       ensureBodyObserver();
@@ -3761,6 +3887,9 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
         for (const mod of FEATURES) {
           const enabled = flags[mod.id] !== false;
           if (enabled) {
+            const isSidebarMod = mod.id === "sidebarTree";
+            if (isSidebarMod && !runSidebar && mountedFeatures.has(mod.id)) continue;
+            if (!isSidebarMod && !runConv && mountedFeatures.has(mod.id)) continue;
             if (!mountedFeatures.has(mod.id)) {
               mod.mount?.(ctx);
               mountedFeatures.add(mod.id);
@@ -3775,24 +3904,33 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
         syncForestCache = null;
       }
     }
-    function scheduleSync() {
-      if (destroyed || syncTimer !== null) return;
+    function scheduleSync(sidebar = true, conv = true, delayMs = 140) {
+      if (destroyed) return;
+      if (sidebar) dirtySidebar = true;
+      if (conv) dirtyConv = true;
+      const dueAt = Date.now() + delayMs;
+      if (syncTimer !== null) {
+        if (dueAt >= syncTimerDueAt) return;
+        clearTimeout(syncTimer);
+      }
+      syncTimerDueAt = dueAt;
       syncTimer = setTimeout(() => {
         syncTimer = null;
+        syncTimerDueAt = 0;
         sync();
-      }, 60);
+      }, delayMs);
     }
     ensureBodyObserver();
     const onDomReady = () => {
       ensureStylesInjected();
       ensureBodyObserver();
-      scheduleSync();
+      scheduleSync(true, true, 16);
     };
     if (!doc.body) {
       doc.addEventListener("DOMContentLoaded", onDomReady, { once: true });
     }
-    const unsubStore = host.subscribe(() => scheduleSync());
-    const onPopState = () => scheduleSync();
+    const unsubStore = host.subscribe(() => scheduleSync(true, true, 32));
+    const onPopState = () => scheduleSync(true, true, 16);
     win.addEventListener("popstate", onPopState);
     if (typeof win.__agyThreadKitCall === "function") {
       hydrateTimer = setTimeout(() => {
@@ -3803,9 +3941,7 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
           if (destroyed || stateRevision !== revBefore) return;
           const fresh = res.state ?? (res.ok ? res.data : void 0);
           if (fresh) {
-            stateRevision += 1;
-            state = fresh;
-            sync();
+            applyStateIfChanged(fresh);
           }
         });
       }, 0);
@@ -3846,13 +3982,14 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
     const runtime = {
       setInitialState: (next) => {
         state = next;
+        stateSig = JSON.stringify(next);
+        dirtySidebar = true;
+        dirtyConv = true;
       },
       applyState: (next) => {
-        stateRevision += 1;
-        state = next;
-        sync();
+        applyStateIfChanged(next);
       },
-      sync,
+      sync: () => sync(true),
       destroy,
       setTransport: (transport) => {
         rpc.setTransport(transport);

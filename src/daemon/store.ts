@@ -131,11 +131,21 @@ export class ThreadKitStore {
   public readonly dataDir: string
   public readonly stateFile: string
   private state: PersistedState
+  private hydrationCache: {
+    at: number
+    lineageCount: number
+    hydratedIds: string[]
+    pendingHydrationIds: string[]
+  } | null = null
 
   constructor(dataDir: string) {
     this.dataDir = path.resolve(dataDir)
     this.stateFile = path.join(this.dataDir, 'state.json')
     this.state = this.loadFromDisk()
+  }
+
+  private invalidateHydrationCache(): void {
+    this.hydrationCache = null
   }
 
   private loadFromDisk(): PersistedState {
@@ -149,6 +159,7 @@ export class ThreadKitStore {
   }
 
   private saveToDisk(): void {
+    this.invalidateHydrationCache()
     writeJsonAtomicSync(this.stateFile, this.state)
   }
 
@@ -157,14 +168,33 @@ export class ThreadKitStore {
   }
 
   public getClientState(): ClientStateSnapshot {
-    const hydratedIds: string[] = []
-    const pendingHydrationIds: string[] = []
-    for (const childId of Object.keys(this.state.lineage)) {
-      if (!isSafeFileId(childId)) continue
-      if (this.isHydrated(childId)) {
-        hydratedIds.push(childId)
-      } else if (fs.existsSync(path.join(this.dataDir, 'pending-hydration', `${childId}.json`))) {
-        pendingHydrationIds.push(childId)
+    const childIds = Object.keys(this.state.lineage)
+    const now = Date.now()
+    let hydratedIds: string[]
+    let pendingHydrationIds: string[]
+    if (
+      this.hydrationCache &&
+      this.hydrationCache.lineageCount === childIds.length &&
+      now - this.hydrationCache.at < 2000
+    ) {
+      hydratedIds = this.hydrationCache.hydratedIds
+      pendingHydrationIds = this.hydrationCache.pendingHydrationIds
+    } else {
+      hydratedIds = []
+      pendingHydrationIds = []
+      for (const childId of childIds) {
+        if (!isSafeFileId(childId)) continue
+        if (this.isHydrated(childId)) {
+          hydratedIds.push(childId)
+        } else if (fs.existsSync(path.join(this.dataDir, 'pending-hydration', `${childId}.json`))) {
+          pendingHydrationIds.push(childId)
+        }
+      }
+      this.hydrationCache = {
+        at: now,
+        lineageCount: childIds.length,
+        hydratedIds,
+        pendingHydrationIds,
       }
     }
     return {
@@ -488,6 +518,7 @@ export class ThreadKitStore {
     }
     const filePath = path.join(this.dataDir, 'pending-hydration', `${payload.conversationId}.json`)
     writeJsonAtomicSync(filePath, payload)
+    this.invalidateHydrationCache()
     return filePath
   }
 }

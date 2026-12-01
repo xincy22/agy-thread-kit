@@ -11,7 +11,7 @@ import type { ThreadKitStore } from './store.ts'
 export interface RpcRouterDeps {
   readonly store: ThreadKitStore
   readonly forkService: ForkService
-  readonly onStateChanged?: (state: ClientStateSnapshot) => void
+  readonly onStateChanged?: (state: ClientStateSnapshot, originId?: string) => void
 }
 
 function asString(v: unknown): string {
@@ -63,7 +63,11 @@ function requireSafeIdArray(
 export function createRpcRouter(deps: RpcRouterDeps) {
   const { store, forkService, onStateChanged } = deps
 
-  async function dispatch(action: RpcAction, params: Record<string, unknown> = {}): Promise<RpcResponse> {
+  async function dispatch(
+    action: RpcAction,
+    params: Record<string, unknown> = {},
+    originId?: string,
+  ): Promise<RpcResponse> {
     try {
       let mutatesState = false
       let data: unknown
@@ -152,7 +156,7 @@ export function createRpcRouter(deps: RpcRouterDeps) {
 
       const nextState = store.getClientState()
       if (mutatesState) {
-        onStateChanged?.(nextState)
+        onStateChanged?.(nextState, originId)
       }
       return { ok: true, data, state: nextState }
     } catch (err: unknown) {
@@ -164,7 +168,10 @@ export function createRpcRouter(deps: RpcRouterDeps) {
     }
   }
 
-  async function handleRawPayload(rawPayload: string): Promise<{ id: string; response: RpcResponse }> {
+  async function handleRawPayload(
+    rawPayload: string,
+    originId?: string,
+  ): Promise<{ id: string; response: RpcResponse }> {
     let req: Partial<RpcRequest>
     try {
       req = JSON.parse(rawPayload) as Partial<RpcRequest>
@@ -174,7 +181,7 @@ export function createRpcRouter(deps: RpcRouterDeps) {
     const id = typeof req.id === 'string' ? req.id : ''
     const action = req.action as RpcAction
     const params = req.params && typeof req.params === 'object' ? req.params : {}
-    const response = await dispatch(action, params)
+    const response = await dispatch(action, params, originId)
     return { id, response }
   }
 

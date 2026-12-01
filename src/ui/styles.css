@@ -347,7 +347,8 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
   grid-template-rows: 1fr;
   opacity: 1;
   padding-left: 25px;
-  transition: grid-template-rows 160ms ease, opacity 140ms ease;
+  contain: layout style;
+  transition: grid-template-rows 135ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms ease;
 }
 
 .atk-tree-children[data-atk-depth="0"] {
