@@ -1,10 +1,129 @@
 "use strict";
 (() => {
+  // src/core/lineage-tree.ts
+  var MAX_VISUAL_DEPTH = 4;
+  function wouldCreateCycle(childId, candidateParentId, parentById) {
+    let cursor = candidateParentId;
+    const visited = /* @__PURE__ */ new Set([childId]);
+    while (cursor) {
+      if (visited.has(cursor)) return true;
+      visited.add(cursor);
+      cursor = parentById.get(cursor);
+    }
+    return false;
+  }
+  function buildConversationForest(conversations, lineage, collapsedIds, detachedIds = []) {
+    const collapsedSet = collapsedIds instanceof Set ? collapsedIds : new Set(collapsedIds);
+    const detachedSet = detachedIds instanceof Set ? detachedIds : new Set(detachedIds);
+    const convById = /* @__PURE__ */ new Map();
+    const inputOrder = /* @__PURE__ */ new Map();
+    for (let i = 0; i < conversations.length; i++) {
+      const conv = conversations[i];
+      if (!conv || !conv.id || convById.has(conv.id)) continue;
+      convById.set(conv.id, conv);
+      inputOrder.set(conv.id, i);
+    }
+    const parentById = /* @__PURE__ */ new Map();
+    const turnByChildId = /* @__PURE__ */ new Map();
+    for (const conv of convById.values()) {
+      if (detachedSet.has(conv.id)) continue;
+      const edge = Object.prototype.hasOwnProperty.call(lineage, conv.id) ? lineage[conv.id] : void 0;
+      const candidateParentId = edge?.parentId || conv.forkParentConversationId || "";
+      if (!candidateParentId || candidateParentId === conv.id || !convById.has(candidateParentId)) {
+        continue;
+      }
+      if (!wouldCreateCycle(conv.id, candidateParentId, parentById)) {
+        parentById.set(conv.id, candidateParentId);
+        if (typeof edge?.forkTurnIndex === "number" && edge.forkTurnIndex > 0) {
+          turnByChildId.set(conv.id, edge.forkTurnIndex);
+        }
+      }
+    }
+    const nodeMap = /* @__PURE__ */ new Map();
+    for (const conv of convById.values()) {
+      const parentId = parentById.get(conv.id) ?? null;
+      nodeMap.set(conv.id, {
+        conversation: conv,
+        parentId,
+        forkTurnIndex: turnByChildId.get(conv.id),
+        depth: 0,
+        visualDepth: 0,
+        collapsed: collapsedSet.has(conv.id),
+        children: [],
+        descendantCount: 0,
+        hasRunningDescendant: false
+      });
+    }
+    const rootNodes = [];
+    for (const node of nodeMap.values()) {
+      if (node.parentId && nodeMap.has(node.parentId)) {
+        nodeMap.get(node.parentId).children.push(node);
+      } else {
+        rootNodes.push(node);
+      }
+    }
+    rootNodes.sort(
+      (a, b) => (inputOrder.get(a.conversation.id) ?? 0) - (inputOrder.get(b.conversation.id) ?? 0)
+    );
+    const sortChildren = (node) => {
+      node.children.sort((a, b) => {
+        const ea = lineage[a.conversation.id]?.createdAt ?? a.conversation.updatedAt;
+        const eb = lineage[b.conversation.id]?.createdAt ?? b.conversation.updatedAt;
+        if (ea !== eb) return ea - eb;
+        return (inputOrder.get(a.conversation.id) ?? 0) - (inputOrder.get(b.conversation.id) ?? 0);
+      });
+      for (const child of node.children) sortChildren(child);
+    };
+    for (const root of rootNodes) sortChildren(root);
+    const attachedChildIds = /* @__PURE__ */ new Set();
+    const finalizeNode = (node, depth) => {
+      node.depth = depth;
+      node.visualDepth = Math.min(depth, MAX_VISUAL_DEPTH);
+      let totalDescendants = 0;
+      let anyChildRunning = false;
+      for (const child of node.children) {
+        attachedChildIds.add(child.conversation.id);
+        finalizeNode(child, depth + 1);
+        totalDescendants += 1 + child.descendantCount;
+        if (child.conversation.running || child.hasRunningDescendant) {
+          anyChildRunning = true;
+        }
+      }
+      node.descendantCount = totalDescendants;
+      node.hasRunningDescendant = anyChildRunning;
+    };
+    for (const root of rootNodes) finalizeNode(root, 0);
+    const byId = {};
+    const childrenOf = {};
+    for (const [id, node] of nodeMap.entries()) {
+      byId[id] = node;
+      childrenOf[id] = node.children;
+    }
+    return {
+      roots: rootNodes,
+      byId,
+      childrenOf,
+      attachedChildIds
+    };
+  }
+  function collectDescendantIds(forest, conversationId) {
+    const root = forest.byId[conversationId];
+    if (!root) return [];
+    const result = [];
+    const walk = (node) => {
+      for (const child of node.children) {
+        walk(child);
+        result.push(child.conversation.id);
+      }
+    };
+    walk(root);
+    return result;
+  }
+
   // src/core/settings.ts
   var FEATURE_IDS = Object.freeze([
     "turnFork",
     "sidebarTree",
-    "breadcrumbBar",
     "turnBookmarks",
     "treeBulkActions",
     "branchHistory"
@@ -12,7 +131,6 @@
   var DEFAULT_FEATURE_FLAGS = Object.freeze({
     turnFork: true,
     sidebarTree: true,
-    breadcrumbBar: true,
     turnBookmarks: true,
     treeBulkActions: true,
     branchHistory: true
@@ -563,6 +681,7 @@
       cleanupFns = [];
       activeEl?.remove();
       activeEl = null;
+      lastAnchorRect = null;
       dismiss?.();
     }
     function mountPanel(anchor, panel, onDismiss) {
@@ -759,34 +878,10 @@
         }
       }
     ],
-    edit: [
-      { tag: "path", attrs: { d: "M12 20h9" } },
-      { tag: "path", attrs: { d: "M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" } }
-    ],
-    unlink: [
-      { tag: "path", attrs: { d: "m18.84 12.25 1.72-1.71h-.02a5.004 5.004 0 0 0-.12-7.07 5.006 5.006 0 0 0-6.95 0l-1.72 1.71" } },
-      { tag: "path", attrs: { d: "m5.17 11.75-1.71 1.71a5.004 5.004 0 0 0 .12 7.07 5.006 5.006 0 0 0 6.95 0l1.71-1.71" } },
-      { tag: "line", attrs: { x1: "8", y1: "2", x2: "8", y2: "5" } },
-      { tag: "line", attrs: { x1: "2", y1: "8", x2: "5", y2: "8" } },
-      { tag: "line", attrs: { x1: "16", y1: "19", x2: "16", y2: "22" } },
-      { tag: "line", attrs: { x1: "19", y1: "16", x2: "22", y2: "16" } }
-    ],
     archive: [
       { tag: "rect", attrs: { width: "20", height: "5", x: "2", y: "3", rx: "1" } },
       { tag: "path", attrs: { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" } },
       { tag: "path", attrs: { d: "M10 12h4" } }
-    ],
-    expandAll: [
-      { tag: "path", attrs: { d: "m7 15 5 5 5-5" } },
-      { tag: "path", attrs: { d: "m7 9 5-5 5 5" } }
-    ],
-    collapseAll: [
-      { tag: "path", attrs: { d: "m7 20 5-5 5 5" } },
-      { tag: "path", attrs: { d: "m7 4 5 5 5-5" } }
-    ],
-    arrowUpLeft: [
-      { tag: "path", attrs: { d: "M9 14 4 9l5-5" } },
-      { tag: "path", attrs: { d: "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" } }
     ],
     externalLink: [
       { tag: "path", attrs: { d: "M15 3h6v6" } },
@@ -873,10 +968,14 @@
         return;
       }
       const strings = ctx.getStrings();
-      const parentConv = ctx.host.readConversations(strings.untitled).find((c) => c.id === edge.parentId);
+      const { conversations } = ctx.getConversationsAndForest();
+      const parentConv = conversations.find((c) => c.id === edge.parentId);
       const parentTitle = parentConv?.title || strings.untitled;
+      const hasHydrationTelemetry = Array.isArray(state.pendingHydrationIds) || Array.isArray(state.hydratedIds);
+      const isMissingPending = hasHydrationTelemetry && !(state.pendingHydrationIds ?? []).includes(activeId) && !(state.hydratedIds ?? []).includes(activeId);
+      const descText = isMissingPending ? strings.historyMissingDesc : strings.historyReadyDesc;
       const { host, inColumn } = resolveMountHost(convView);
-      const sig = `${activeId}|${edge.parentId}|${parentTitle}|${inColumn ? 1 : 0}|${strings.historyOpenSource}`;
+      const sig = `${activeId}|${edge.parentId}|${parentTitle}|${inColumn ? 1 : 0}|${isMissingPending ? "m" : "r"}|${strings.historyOpenSource}`;
       const existingAll = Array.from(convView.querySelectorAll(`.${BANNER_CLASS}`));
       const current = findDirectChildByClass(host, BANNER_CLASS);
       for (const el of existingAll) {
@@ -902,13 +1001,13 @@
       titleEl.textContent = strings.historyBanner(parentTitle, 0);
       const descEl = ctx.doc.createElement("div");
       descEl.className = "atk-branch-banner-desc";
-      descEl.textContent = strings.historyReadyDesc;
+      descEl.textContent = descText;
       textWrap.append(titleEl, descEl);
       main.append(iconWrap, textWrap);
       const sourceBtn = markOwned(ctx.doc.createElement("button"));
       sourceBtn.type = "button";
       sourceBtn.className = "atk-branch-banner-btn";
-      sourceBtn.title = `${strings.breadcrumbParentPrefix}: ${parentTitle}`;
+      sourceBtn.title = `${strings.historyOpenSource}: ${parentTitle}`;
       sourceBtn.append(
         ctx.doc.createTextNode(strings.historyOpenSource),
         createIcon(ctx.doc, "externalLink", 12)
@@ -935,336 +1034,6 @@
     }
   };
 
-  // src/core/lineage-tree.ts
-  var MAX_VISUAL_DEPTH = 4;
-  function wouldCreateCycle(childId, candidateParentId, parentById) {
-    let cursor = candidateParentId;
-    const visited = /* @__PURE__ */ new Set([childId]);
-    while (cursor) {
-      if (visited.has(cursor)) return true;
-      visited.add(cursor);
-      cursor = parentById.get(cursor);
-    }
-    return false;
-  }
-  function buildConversationForest(conversations, lineage, collapsedIds, detachedIds = []) {
-    const collapsedSet = collapsedIds instanceof Set ? collapsedIds : new Set(collapsedIds);
-    const detachedSet = detachedIds instanceof Set ? detachedIds : new Set(detachedIds);
-    const convById = /* @__PURE__ */ new Map();
-    const inputOrder = /* @__PURE__ */ new Map();
-    for (let i = 0; i < conversations.length; i++) {
-      const conv = conversations[i];
-      if (!conv || !conv.id || convById.has(conv.id)) continue;
-      convById.set(conv.id, conv);
-      inputOrder.set(conv.id, i);
-    }
-    const parentById = /* @__PURE__ */ new Map();
-    const turnByChildId = /* @__PURE__ */ new Map();
-    for (const conv of convById.values()) {
-      if (detachedSet.has(conv.id)) continue;
-      const edge = Object.prototype.hasOwnProperty.call(lineage, conv.id) ? lineage[conv.id] : void 0;
-      const candidateParentId = edge?.parentId || conv.forkParentConversationId || "";
-      if (!candidateParentId || candidateParentId === conv.id || !convById.has(candidateParentId)) {
-        continue;
-      }
-      if (!wouldCreateCycle(conv.id, candidateParentId, parentById)) {
-        parentById.set(conv.id, candidateParentId);
-        if (typeof edge?.forkTurnIndex === "number" && edge.forkTurnIndex > 0) {
-          turnByChildId.set(conv.id, edge.forkTurnIndex);
-        }
-      }
-    }
-    const nodeMap = /* @__PURE__ */ new Map();
-    for (const conv of convById.values()) {
-      const parentId = parentById.get(conv.id) ?? null;
-      nodeMap.set(conv.id, {
-        conversation: conv,
-        parentId,
-        forkTurnIndex: turnByChildId.get(conv.id),
-        depth: 0,
-        visualDepth: 0,
-        collapsed: collapsedSet.has(conv.id),
-        children: [],
-        descendantCount: 0,
-        hasRunningDescendant: false
-      });
-    }
-    const rootNodes = [];
-    for (const node of nodeMap.values()) {
-      if (node.parentId && nodeMap.has(node.parentId)) {
-        nodeMap.get(node.parentId).children.push(node);
-      } else {
-        rootNodes.push(node);
-      }
-    }
-    rootNodes.sort(
-      (a, b) => (inputOrder.get(a.conversation.id) ?? 0) - (inputOrder.get(b.conversation.id) ?? 0)
-    );
-    const sortChildren = (node) => {
-      node.children.sort((a, b) => {
-        const ea = lineage[a.conversation.id]?.createdAt ?? a.conversation.updatedAt;
-        const eb = lineage[b.conversation.id]?.createdAt ?? b.conversation.updatedAt;
-        if (ea !== eb) return ea - eb;
-        return (inputOrder.get(a.conversation.id) ?? 0) - (inputOrder.get(b.conversation.id) ?? 0);
-      });
-      for (const child of node.children) sortChildren(child);
-    };
-    for (const root of rootNodes) sortChildren(root);
-    const attachedChildIds = /* @__PURE__ */ new Set();
-    const finalizeNode = (node, depth) => {
-      node.depth = depth;
-      node.visualDepth = Math.min(depth, MAX_VISUAL_DEPTH);
-      let totalDescendants = 0;
-      let anyChildRunning = false;
-      for (const child of node.children) {
-        attachedChildIds.add(child.conversation.id);
-        finalizeNode(child, depth + 1);
-        totalDescendants += 1 + child.descendantCount;
-        if (child.conversation.running || child.hasRunningDescendant) {
-          anyChildRunning = true;
-        }
-      }
-      node.descendantCount = totalDescendants;
-      node.hasRunningDescendant = anyChildRunning;
-    };
-    for (const root of rootNodes) finalizeNode(root, 0);
-    const byId = {};
-    const childrenOf = {};
-    for (const [id, node] of nodeMap.entries()) {
-      byId[id] = node;
-      childrenOf[id] = node.children;
-    }
-    return {
-      roots: rootNodes,
-      byId,
-      childrenOf,
-      attachedChildIds
-    };
-  }
-  function getAncestors(forest, conversationId) {
-    const result = [];
-    let cursor = forest.byId[conversationId]?.parentId ?? null;
-    const seen = /* @__PURE__ */ new Set([conversationId]);
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
-      const node = forest.byId[cursor];
-      if (!node) break;
-      result.unshift(node);
-      cursor = node.parentId;
-    }
-    return result;
-  }
-  function getBranchContext(forest, conversationId) {
-    const node = forest.byId[conversationId] ?? null;
-    if (!node) {
-      return {
-        node: null,
-        ancestors: [],
-        parent: null,
-        siblings: [],
-        children: [],
-        hasFamily: false
-      };
-    }
-    const ancestors = getAncestors(forest, conversationId);
-    const parent = node.parentId ? forest.byId[node.parentId] ?? null : null;
-    const siblings = parent ? [...parent.children] : [];
-    const children = [...node.children];
-    const hasFamily = Boolean(parent || children.length > 0);
-    return {
-      node,
-      ancestors,
-      parent,
-      siblings,
-      children,
-      hasFamily
-    };
-  }
-  function collectDescendantIds(forest, conversationId) {
-    const root = forest.byId[conversationId];
-    if (!root) return [];
-    const result = [];
-    const walk = (node) => {
-      for (const child of node.children) {
-        walk(child);
-        result.push(child.conversation.id);
-      }
-    };
-    walk(root);
-    return result;
-  }
-
-  // src/ui/components/slots.ts
-  var TURN_BAR_CLASS = "atk-turn-bar";
-  var TOP_STRIP_CLASS = "atk-top-strip";
-  function ensureTurnActionBar(doc, responseEl) {
-    const existing = findDirectChildByClass(responseEl, TURN_BAR_CLASS);
-    if (existing) return existing;
-    const bar = markOwned(doc.createElement("div"));
-    bar.className = TURN_BAR_CLASS;
-    responseEl.appendChild(bar);
-    return bar;
-  }
-  function pruneEmptyTurnActionBar(responseEl) {
-    const bar = findDirectChildByClass(responseEl, TURN_BAR_CLASS);
-    if (bar && bar.children.length === 0) {
-      bar.remove();
-    }
-  }
-  function ensureTopStrip(doc, convView) {
-    const existing = findDirectChildByClass(convView, TOP_STRIP_CLASS);
-    if (existing) return existing;
-    const strip = markOwned(doc.createElement("div"));
-    strip.className = TOP_STRIP_CLASS;
-    const left = markOwned(doc.createElement("div"));
-    left.className = "atk-top-strip-left";
-    const right = markOwned(doc.createElement("div"));
-    right.className = "atk-top-strip-right";
-    strip.append(left, right);
-    convView.prepend(strip);
-    return strip;
-  }
-  function pruneEmptyTopStrip(convView) {
-    const strip = findDirectChildByClass(convView, TOP_STRIP_CLASS);
-    if (!strip) return;
-    const left = findDirectChildByClass(strip, "atk-top-strip-left");
-    const right = findDirectChildByClass(strip, "atk-top-strip-right");
-    if ((left?.children.length ?? 0) === 0 && (right?.children.length ?? 0) === 0) {
-      strip.remove();
-    }
-  }
-
-  // src/ui/features/breadcrumb-bar.ts
-  var CRUMB_INNER_CLASS = "atk-breadcrumb-inner";
-  function buildBranchPill(ctx, node, isCurrent) {
-    const pill = markOwned(ctx.doc.createElement("button"));
-    pill.type = "button";
-    pill.className = isCurrent ? "atk-branch-pill is-current" : "atk-branch-pill";
-    pill.title = node.conversation.title;
-    if (node.conversation.running) {
-      const dot = ctx.doc.createElement("span");
-      dot.className = "atk-running-dot";
-      pill.appendChild(dot);
-    }
-    const txt = ctx.doc.createElement("span");
-    txt.className = "atk-branch-pill-text";
-    txt.textContent = node.conversation.title;
-    pill.appendChild(txt);
-    if (!isCurrent) {
-      pill.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        ctx.host.navigateToConversation(node.conversation.id);
-      });
-    }
-    return pill;
-  }
-  var breadcrumbBarFeature = {
-    id: "breadcrumbBar",
-    sync(ctx) {
-      const convView = findPrimaryConversationView(ctx.doc);
-      if (!convView) return;
-      const activeId = ctx.host.getActiveConversationId();
-      if (!activeId) {
-        convView.querySelector(`.${CRUMB_INNER_CLASS}`)?.remove();
-        pruneEmptyTopStrip(convView);
-        return;
-      }
-      const state = ctx.getState();
-      const strings = ctx.getStrings();
-      const conversations = ctx.host.readConversations(strings.untitled);
-      const forest = buildConversationForest(
-        conversations,
-        state.lineage,
-        state.collapsedIds,
-        state.detachedIds
-      );
-      const branchCtx = getBranchContext(forest, activeId);
-      if (!branchCtx.hasFamily || !branchCtx.node) {
-        convView.querySelector(`.${CRUMB_INNER_CLASS}`)?.remove();
-        pruneEmptyTopStrip(convView);
-        return;
-      }
-      const strip = ensureTopStrip(ctx.doc, convView);
-      const leftSlot = strip.querySelector(".atk-top-strip-left");
-      if (!leftSlot) return;
-      const sigParts = [
-        activeId,
-        strings.breadcrumbParentPrefix,
-        ...branchCtx.ancestors.map((a) => `${a.conversation.id}:${a.conversation.title}`),
-        ...branchCtx.siblings.map(
-          (s) => `${s.conversation.id}:${s.conversation.title}:${s.conversation.running ? 1 : 0}`
-        ),
-        ...branchCtx.children.map(
-          (c) => `${c.conversation.id}:${c.conversation.title}:${c.conversation.running ? 1 : 0}`
-        )
-      ];
-      const nextSig = sigParts.join("|");
-      const existingInner = leftSlot.querySelector(`.${CRUMB_INNER_CLASS}`);
-      if (existingInner && existingInner.getAttribute("data-atk-sig") === nextSig) {
-        return;
-      }
-      const inner = markOwned(ctx.doc.createElement("div"));
-      inner.className = `${CRUMB_INNER_CLASS} atk-crumb-pills`;
-      inner.setAttribute("data-atk-sig", nextSig);
-      if (branchCtx.ancestors.length > 0) {
-        for (let i = 0; i < branchCtx.ancestors.length; i++) {
-          const anc = branchCtx.ancestors[i];
-          const ancBtn = markOwned(ctx.doc.createElement("button"));
-          ancBtn.type = "button";
-          ancBtn.className = "atk-crumb-parent";
-          ancBtn.setAttribute("data-atk-crumb-id", anc.conversation.id);
-          ancBtn.title = `${strings.breadcrumbParentPrefix}: ${anc.conversation.title}`;
-          const pText = ctx.doc.createElement("span");
-          pText.className = "atk-crumb-parent-label";
-          pText.textContent = anc.conversation.title;
-          if (i === 0) {
-            ancBtn.append(createIcon(ctx.doc, "arrowUpLeft", 12), pText);
-          } else {
-            ancBtn.append(pText);
-          }
-          ancBtn.addEventListener("click", (evt) => {
-            evt.stopPropagation();
-            ctx.host.navigateToConversation(anc.conversation.id);
-          });
-          inner.appendChild(ancBtn);
-          const sep = ctx.doc.createElement("span");
-          sep.className = "atk-crumb-sep";
-          sep.textContent = "/";
-          inner.appendChild(sep);
-        }
-        for (const sib of branchCtx.siblings) {
-          inner.appendChild(buildBranchPill(ctx, sib, sib.conversation.id === activeId));
-        }
-        if (branchCtx.children.length > 0) {
-          const childSep = ctx.doc.createElement("span");
-          childSep.className = "atk-crumb-sep";
-          childSep.textContent = "\u2192";
-          inner.appendChild(childSep);
-          for (const child of branchCtx.children) {
-            inner.appendChild(buildBranchPill(ctx, child, false));
-          }
-        }
-      } else {
-        inner.appendChild(buildBranchPill(ctx, branchCtx.node, true));
-        const sep = ctx.doc.createElement("span");
-        sep.className = "atk-crumb-sep";
-        sep.textContent = "\u2192";
-        inner.appendChild(sep);
-        for (const child of branchCtx.children) {
-          inner.appendChild(buildBranchPill(ctx, child, false));
-        }
-      }
-      leftSlot.replaceChildren(inner);
-    },
-    unmount(ctx) {
-      for (const inner of ctx.doc.querySelectorAll(`.${CRUMB_INNER_CLASS}`)) {
-        const convView = inner.closest(".atk-top-strip")?.parentElement;
-        inner.remove();
-        if (convView) pruneEmptyTopStrip(convView);
-      }
-    }
-  };
-
   // src/ui/features/sidebar-tree.ts
   var HIDE_STYLE_ID = "atk-hide-attached-children-css";
   var CHEVRON_CLASS = "atk-tree-chevron";
@@ -1273,11 +1042,8 @@
   var PARENT_ROW_CLASS = "atk-tree-parent-row";
   var PARENT_HOVER_CLASS = "atk-tree-parent-hover-actions";
   var CHILDREN_CLASS = "atk-tree-children";
-  var TOOLBAR_CLASS = "atk-tree-toolbar";
-  var HEADER_HOST_ATTR = "data-atk-header-host";
   var ROOT_CHILDREN_ATTR = "data-atk-root-children";
   var HIDDEN_CHILD_ATTR = "data-atk-hidden-child";
-  var HEADER_HOST_SELECTOR = '.sec-title, [data-testid="pinned-section-header"], [data-testid="section-header"], [data-testid="coordinator-section-header"]';
   var NON_ROW_WRAPPER_SELECTOR = '[data-testid="conversation-list-sidebar"], [data-sidebar-section-drop-id], [data-sidebar-section-id], [role="list"]';
   var SECTION_HEADER_INSIDE_SELECTOR = '[data-testid="section-header"], [data-testid="project-header"], [data-testid="pinned-section-header"], [data-testid="coordinator-section-header"]';
   function cssEscape(value) {
@@ -1321,29 +1087,6 @@
       anchor = parent;
     }
     return anchor;
-  }
-  function isProjectsHeader(el) {
-    const title = (el.getAttribute("data-title") || el.textContent || "").trim().toLowerCase();
-    if (!title) return false;
-    return /^(?:projects?|项目|项目列表|workspaces?|工作区)$/.test(title);
-  }
-  function isConversationsHeader(el) {
-    if (el.classList.contains("sec-title")) return true;
-    const tid = el.getAttribute("data-testid") || "";
-    if (tid === "pinned-section-header" || tid === "coordinator-section-header") return true;
-    const title = (el.getAttribute("data-title") || el.textContent || "").trim().toLowerCase();
-    return /(?:conversation|thread|chat|recent|会话|对话|最近)/i.test(title);
-  }
-  function findConversationHeaderHost(firstList) {
-    const prevEl = firstList.previousElementSibling;
-    if (prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) && !isProjectsHeader(prevEl)) {
-      return prevEl;
-    }
-    const innerHeaders = Array.from(firstList.querySelectorAll(HEADER_HOST_SELECTOR)).filter(
-      (el) => isHtmlElement(el) && !isOwnedElement(el) && !isProjectsHeader(el)
-    );
-    const preferred = innerHeaders.find((el) => isConversationsHeader(el));
-    return preferred ?? innerHeaders[0] ?? null;
   }
   function syncHideStyle(doc, hiddenIds) {
     const head = doc.head || doc.documentElement;
@@ -1647,6 +1390,7 @@
         if (!targetId) return;
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: targetId });
         if (res.state) ctx.applyState(res.state);
+        else if (!res.ok && res.error) ctx.toast.show(res.error, "error");
       });
       lead.appendChild(chev2);
       nativeRow.prepend(lead);
@@ -1728,40 +1472,6 @@
     findDirectChildByClass(row, CHEVRON_CLASS)?.remove();
     findDirectChildByClass(row, META_CLASS)?.remove();
   }
-  function createBulkToolbar(ctx) {
-    const strings = ctx.getStrings();
-    const bar = markOwned(ctx.doc.createElement("div"));
-    bar.className = TOOLBAR_CLASS;
-    const makeToolBtn = (iconName, tip, collapsed) => {
-      const btn = markOwned(ctx.doc.createElement("button"));
-      btn.type = "button";
-      btn.className = "atk-tree-tool-btn";
-      btn.title = tip;
-      btn.setAttribute("aria-label", tip);
-      btn.appendChild(createIcon(ctx.doc, iconName, 12));
-      btn.addEventListener("pointerdown", (evt) => evt.stopPropagation());
-      btn.addEventListener("click", async (evt) => {
-        evt.preventDefault();
-        evt.stopPropagation();
-        const curConversations = ctx.host.readConversations(ctx.getStrings().untitled);
-        const curForest = buildConversationForest(
-          curConversations,
-          ctx.getState().lineage,
-          ctx.getState().collapsedIds,
-          ctx.getState().detachedIds
-        );
-        const allParents = Object.values(curForest.byId).filter((n) => n.children.length > 0).map((n) => n.conversation.id);
-        const res = await ctx.rpc.call("setCollapseAll", { parentIds: allParents, collapsed });
-        if (res.state) ctx.applyState(res.state);
-      });
-      return btn;
-    };
-    bar.append(
-      makeToolBtn("expandAll", strings.expandAll, false),
-      makeToolBtn("collapseAll", strings.collapseAll, true)
-    );
-    return bar;
-  }
   var sidebarTreeFeature = {
     id: "sidebarTree",
     sync(ctx) {
@@ -1769,14 +1479,7 @@
       const strings = ctx.getStrings();
       const bulkEnabled = state.settings.features.treeBulkActions;
       const activeId = ctx.host.getActiveConversationId();
-      const conversations = ctx.host.readConversations(strings.untitled);
-      const forest = buildConversationForest(
-        conversations,
-        state.lineage,
-        state.collapsedIds,
-        state.detachedIds
-      );
-      const parentIds = Object.values(forest.byId).filter((n) => n.children.length > 0).map((n) => n.conversation.id);
+      const { forest } = ctx.getConversationsAndForest();
       const hiddenDescendantIds = /* @__PURE__ */ new Set();
       const lists = queryAll(ctx.doc, HOST_SELECTORS.sidebarList);
       for (const listEl of lists) {
@@ -1850,47 +1553,6 @@
           stale.removeAttribute(HIDDEN_CHILD_ATTR);
         }
       }
-      const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`);
-      if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
-        existingToolbar?.remove();
-        for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-          h.removeAttribute(HEADER_HOST_ATTR);
-        }
-        return;
-      }
-      const firstList = lists[0];
-      const headerHost = findConversationHeaderHost(firstList);
-      if (existingToolbar) {
-        if (headerHost && existingToolbar.parentElement !== headerHost) {
-          for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-            if (h !== headerHost) h.removeAttribute(HEADER_HOST_ATTR);
-          }
-          headerHost.setAttribute(HEADER_HOST_ATTR, "1");
-          headerHost.appendChild(existingToolbar);
-        } else if (!headerHost && existingToolbar.parentElement?.hasAttribute(HEADER_HOST_ATTR)) {
-          existingToolbar.parentElement.removeAttribute(HEADER_HOST_ATTR);
-          if (firstList.parentElement) firstList.before(existingToolbar);
-        }
-        const buttons = existingToolbar.querySelectorAll(".atk-tree-tool-btn");
-        if (buttons[0]) {
-          ;
-          buttons[0].title = strings.expandAll;
-          buttons[0].setAttribute("aria-label", strings.expandAll);
-        }
-        if (buttons[1]) {
-          ;
-          buttons[1].title = strings.collapseAll;
-          buttons[1].setAttribute("aria-label", strings.collapseAll);
-        }
-        return;
-      }
-      const bar = createBulkToolbar(ctx);
-      if (headerHost) {
-        headerHost.setAttribute(HEADER_HOST_ATTR, "1");
-        headerHost.appendChild(bar);
-      } else if (firstList.parentElement) {
-        firstList.before(bar);
-      }
     },
     unmount(ctx) {
       ctx.doc.getElementById(HIDE_STYLE_ID)?.remove();
@@ -1900,16 +1562,53 @@
       for (const row of ctx.doc.querySelectorAll(`.${PARENT_ROW_CLASS}`)) {
         row.classList.remove(PARENT_ROW_CLASS);
       }
-      for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-        h.removeAttribute(HEADER_HOST_ATTR);
-      }
       for (const el of ctx.doc.querySelectorAll(
-        `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`
+        `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}`
       )) {
         el.remove();
       }
     }
   };
+
+  // src/ui/components/slots.ts
+  var TURN_BAR_CLASS = "atk-turn-bar";
+  var TOP_STRIP_CLASS = "atk-top-strip";
+  function ensureTurnActionBar(doc, responseEl) {
+    const existing = findDirectChildByClass(responseEl, TURN_BAR_CLASS);
+    if (existing) return existing;
+    const bar = markOwned(doc.createElement("div"));
+    bar.className = TURN_BAR_CLASS;
+    responseEl.appendChild(bar);
+    return bar;
+  }
+  function pruneEmptyTurnActionBar(responseEl) {
+    const bar = findDirectChildByClass(responseEl, TURN_BAR_CLASS);
+    if (bar && bar.children.length === 0) {
+      bar.remove();
+    }
+  }
+  function ensureTopStrip(doc, convView) {
+    const existing = findDirectChildByClass(convView, TOP_STRIP_CLASS);
+    if (existing) return existing;
+    const strip = markOwned(doc.createElement("div"));
+    strip.className = TOP_STRIP_CLASS;
+    const left = markOwned(doc.createElement("div"));
+    left.className = "atk-top-strip-left";
+    const right = markOwned(doc.createElement("div"));
+    right.className = "atk-top-strip-right";
+    strip.append(left, right);
+    convView.prepend(strip);
+    return strip;
+  }
+  function pruneEmptyTopStrip(convView) {
+    const strip = findDirectChildByClass(convView, TOP_STRIP_CLASS);
+    if (!strip) return;
+    const left = findDirectChildByClass(strip, "atk-top-strip-left");
+    const right = findDirectChildByClass(strip, "atk-top-strip-right");
+    if ((left?.children.length ?? 0) === 0 && (right?.children.length ?? 0) === 0) {
+      strip.remove();
+    }
+  }
 
   // src/core/transcript.ts
   function normalizeMatchKey(raw) {
@@ -1918,6 +1617,15 @@
     return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
   }
   function extractHeadTailKey(raw, sliceLen = 72) {
+    if (!raw || typeof raw !== "string") {
+      return { fullKey: "", head: "", tail: "" };
+    }
+    const windowLen = Math.max(512, sliceLen * 8);
+    if (raw.length > windowLen * 2 + 64) {
+      const head = normalizeMatchKey(raw.slice(0, windowLen)).slice(0, sliceLen);
+      const tail = normalizeMatchKey(raw.slice(-windowLen)).slice(-sliceLen);
+      return { fullKey: `${head}${tail}`, head, tail };
+    }
     const fullKey = normalizeMatchKey(raw);
     return {
       fullKey,
@@ -2056,7 +1764,24 @@
   var inFlightConvIds = /* @__PURE__ */ new Set();
   var lastFetchAt = /* @__PURE__ */ new Map();
   var failedUntil = /* @__PURE__ */ new Map();
+  var deferredSyncTimers = /* @__PURE__ */ new Map();
   var syncMemo = null;
+  function scheduleDeferredSync(activeId, delayMs, syncAll) {
+    if (deferredSyncTimers.has(activeId)) return;
+    const timer = setTimeout(() => {
+      deferredSyncTimers.delete(activeId);
+      syncMemo = null;
+      syncAll();
+    }, Math.max(80, delayMs));
+    deferredSyncTimers.set(activeId, timer);
+  }
+  function clearDeferredSync(activeId) {
+    const existing = deferredSyncTimers.get(activeId);
+    if (existing !== void 0) {
+      clearTimeout(existing);
+      deferredSyncTimers.delete(activeId);
+    }
+  }
   function setBounded(map, key, val, max) {
     if (map.has(key)) map.delete(key);
     else if (map.size >= max) {
@@ -2145,6 +1870,12 @@
     if (syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.firstEl === responses[0] && syncMemo.lastEl === responses[m - 1] && now - syncMemo.at <= SYNC_MEMO_TTL_MS) {
       return syncMemo.result;
     }
+    const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc);
+    const cachedMetaEntry = activeId ? metaCache.get(activeId) : void 0;
+    const currentMetaSig = cachedMetaEntry?.metaSig ?? "";
+    if (lastStreaming && syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.metaSig === currentMetaSig && syncMemo.stablePrefixEls.length === m - 1 && syncMemo.stablePrefixEls.every((el, idx) => el === responses[idx])) {
+      return syncMemo.result;
+    }
     const respTexts = responses.map((el) => extractCleanResponseText(el));
     const userTexts = mapPrecedingUserTexts(convView, responses);
     const probes = respTexts.map((txt, idx) => {
@@ -2156,46 +1887,52 @@
         userKey: uht.head
       };
     });
-    const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc);
     let meta = null;
     if (activeId) {
       const stableEndIdx = lastStreaming ? m - 2 : m - 1;
       const firstKey = probes[0]?.tailKey.slice(-16) || "";
       const stableLastKey = stableEndIdx >= 0 ? probes[stableEndIdx]?.tailKey.slice(-16) || "" : "";
       const domSig = `${stableEndIdx + 1}:${firstKey}:${stableLastKey}`;
-      const cached = metaCache.get(activeId);
+      const cached = cachedMetaEntry;
       if (cached) {
         meta = cached.meta;
       }
       const needsFetch = !cached || !lastStreaming && cached.sig !== domSig;
-      const throttled = now - (lastFetchAt.get(activeId) ?? 0) < MIN_FETCH_INTERVAL_MS;
+      const elapsedSinceLast = now - (lastFetchAt.get(activeId) ?? 0);
+      const throttled = elapsedSinceLast < MIN_FETCH_INTERVAL_MS;
       const inCooldown = now < (failedUntil.get(activeId) ?? 0);
-      if (needsFetch && !inFlightConvIds.has(activeId) && !throttled && !inCooldown) {
-        inFlightConvIds.add(activeId);
-        setBounded(lastFetchAt, activeId, now, META_CACHE_MAX);
-        void ctx.rpc.call("getConversationTurnsMeta", { conversationId: activeId }).then((res) => {
-          inFlightConvIds.delete(activeId);
-          if (res.ok && res.data && Array.isArray(res.data.turns)) {
-            failedUntil.delete(activeId);
-            const nextMetaSig = buildMetaSig(res.data);
-            const prevMetaSig = metaCache.get(activeId)?.metaSig;
-            setBounded(
-              metaCache,
-              activeId,
-              { sig: domSig, metaSig: nextMetaSig, meta: res.data },
-              META_CACHE_MAX
-            );
-            if (res.data.totalTurns > 0 && nextMetaSig !== prevMetaSig) {
-              syncMemo = null;
-              ctx.syncAll();
+      if (needsFetch && !inCooldown) {
+        if (!inFlightConvIds.has(activeId) && !throttled) {
+          clearDeferredSync(activeId);
+          inFlightConvIds.add(activeId);
+          setBounded(lastFetchAt, activeId, now, META_CACHE_MAX);
+          void ctx.rpc.call("getConversationTurnsMeta", { conversationId: activeId }).then((res) => {
+            inFlightConvIds.delete(activeId);
+            if (res.ok && res.data && Array.isArray(res.data.turns)) {
+              failedUntil.delete(activeId);
+              const nextMetaSig = buildMetaSig(res.data);
+              const prevMetaSig = metaCache.get(activeId)?.metaSig;
+              setBounded(
+                metaCache,
+                activeId,
+                { sig: domSig, metaSig: nextMetaSig, meta: res.data },
+                META_CACHE_MAX
+              );
+              if (res.data.totalTurns > 0 && nextMetaSig !== prevMetaSig) {
+                syncMemo = null;
+                ctx.syncAll();
+              }
+            } else {
+              setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX);
             }
-          } else {
+          }).catch(() => {
+            inFlightConvIds.delete(activeId);
             setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX);
-          }
-        }).catch(() => {
-          inFlightConvIds.delete(activeId);
-          setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX);
-        });
+          });
+        } else {
+          const waitMs = throttled ? MIN_FETCH_INTERVAL_MS - elapsedSinceLast + 60 : 250;
+          scheduleDeferredSync(activeId, waitMs, ctx.syncAll);
+        }
       }
     }
     const matchedTurns = meta && meta.turns.length > 0 ? matchMountedResponsesToTurns(probes, meta) : responses.map((_, idx) => idx + 1);
@@ -2216,6 +1953,8 @@
       count: m,
       firstEl: responses[0],
       lastEl: responses[m - 1],
+      stablePrefixEls: lastStreaming ? responses.slice(0, m - 1) : responses.slice(),
+      metaSig: currentMetaSig,
       at: now,
       result
     };
@@ -2226,6 +1965,10 @@
     inFlightConvIds.clear();
     lastFetchAt.clear();
     failedUntil.clear();
+    for (const timer of deferredSyncTimers.values()) {
+      clearTimeout(timer);
+    }
+    deferredSyncTimers.clear();
     syncMemo = null;
   }
 
@@ -2236,10 +1979,17 @@
     const textRoot = queryOne(responseEl, HOST_SELECTORS.agentResponseText) ?? responseEl;
     return (textRoot.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
   }
-  function tryNativeNavigatorJump(convView, turnIndex) {
-    const navDots = Array.from(
-      convView.querySelectorAll('[data-testid="conversation-navigator-turn"]')
-    );
+  function tryNativeNavigatorJump(doc, convView, turnIndex) {
+    const scopes = [convView, convView.parentElement, doc];
+    let navDots = [];
+    for (const scope of scopes) {
+      if (!scope) continue;
+      const found = Array.from(scope.querySelectorAll('[data-testid="conversation-navigator-turn"]'));
+      if (found.length > 0) {
+        navDots = found;
+        break;
+      }
+    }
     if (navDots.length === 0) return false;
     for (const dot of navDots) {
       const rawIdx = dot.getAttribute("data-turn-index") ?? dot.getAttribute("data-index");
@@ -2273,7 +2023,7 @@
       setTimeout(() => target.classList.remove("atk-turn-flash"), 1400);
       return;
     }
-    if (tryNativeNavigatorJump(convView, turnIndex)) {
+    if (tryNativeNavigatorJump(ctx.doc, convView, turnIndex)) {
       return;
     }
     ctx.toast.show(ctx.getStrings().bookmarkUnloadedHint, "info");
@@ -2698,8 +2448,6 @@
     bookmarkRemoveBtn: "\u79FB\u9664",
     bookmarkEmpty: "\u6682\u65E0\u4E66\u7B7E",
     bookmarkUnloadedHint: "\u8BE5\u8F6E\u6B21\u4F4D\u4E8E\u66F4\u65E9\u5386\u53F2\u4E2D\uFF0C\u8BF7\u5411\u4E0A\u6EDA\u52A8\u52A0\u8F7D\u540E\u518D\u5B9A\u4F4D",
-    breadcrumbRoot: "\u4E3B\u7EBF",
-    breadcrumbParentPrefix: "\u7236\u5BF9\u8BDD",
     branchCountTitle: (count) => `\u5305\u542B ${count} \u4E2A\u5206\u652F`,
     runningDescendantTitle: "\u6298\u53E0\u7684\u5B50\u5206\u652F\u6B63\u5728\u8FD0\u884C",
     rename: "\u91CD\u547D\u540D",
@@ -2720,10 +2468,9 @@
     deleteConfirmBody: (title, childCount) => childCount > 0 ? `\u5C06\u6C38\u4E45\u5220\u9664\u5206\u652F\u300C${title}\u300D\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\u3002\u5176\u4E0B ${childCount} \u4E2A\u5B50\u5206\u652F\u5C06\u81EA\u52A8\u4FDD\u7559\u5E76\u4E0A\u79FB\uFF0C\u7236\u5BF9\u8BDD\u4E0D\u53D7\u5F71\u54CD\u3002` : `\u5C06\u6C38\u4E45\u5220\u9664\u5206\u652F\u300C${title}\u300D\uFF08\u4E0D\u53EF\u6062\u590D\uFF09\uFF0C\u7236\u5BF9\u8BDD\u4FDD\u6301\u4E0D\u53D8\u3002`,
     deletedToast: (title) => `\u5DF2\u5220\u9664\u5206\u652F\u300C${title}\u300D`,
     deleteFailed: (err) => `\u5220\u9664\u5206\u652F\u5931\u8D25\uFF1A${err}`,
-    expandAll: "\u5C55\u5F00\u5168\u90E8\u5206\u652F",
-    collapseAll: "\u6536\u8D77\u5168\u90E8\u5206\u652F",
     historyBanner: (parentTitle) => `\u5206\u53C9\u81EA\u300C${parentTitle}\u300D`,
     historyReadyDesc: "\u5DF2\u51C6\u5907\u597D\u6B64\u524D\u4E0A\u4E0B\u6587\uFF0C\u53D1\u9001\u9996\u6761\u6D88\u606F\u65F6\u81EA\u52A8\u6CE8\u5165\u7ED9\u6A21\u578B\uFF1B\u5B8C\u6574\u5386\u53F2\u8BF7\u70B9\u53F3\u4FA7\u67E5\u770B\u539F\u5BF9\u8BDD\u3002",
+    historyMissingDesc: "\u672A\u5728\u78C1\u76D8\u68C0\u6D4B\u5230\u5F85\u6CE8\u5165\u4E0A\u4E0B\u6587\u6587\u4EF6\uFF08\u53EF\u80FD\u5DF2\u88AB\u6E05\u7406\u6216\u4ECE\u7A7A\u767D\u4F1A\u8BDD\u521B\u5EFA\uFF09\uFF1B\u70B9\u51FB\u53F3\u4FA7\u67E5\u770B\u539F\u5BF9\u8BDD\u3002",
     historyOpenSource: "\u67E5\u770B\u539F\u5BF9\u8BDD",
     untitled: "\u672A\u547D\u540D\u4F1A\u8BDD"
   };
@@ -2751,8 +2498,6 @@
     bookmarkRemoveBtn: "Remove",
     bookmarkEmpty: "No bookmarks yet",
     bookmarkUnloadedHint: "This turn is in earlier lazy-loaded history; scroll up to load it first.",
-    breadcrumbRoot: "Root",
-    breadcrumbParentPrefix: "Parent",
     branchCountTitle: (count) => `${count} nested branch(es)`,
     runningDescendantTitle: "A collapsed child branch is running",
     rename: "Rename",
@@ -2773,10 +2518,9 @@
     deleteConfirmBody: (title, childCount) => childCount > 0 ? `Permanently delete branch "${title}"? This cannot be undone. Its ${childCount} child branch(es) will be preserved and re-parented; the parent thread stays untouched.` : `Permanently delete branch "${title}"? This cannot be undone. Parent thread stays untouched.`,
     deletedToast: (title) => `Deleted branch "${title}"`,
     deleteFailed: (err) => `Failed to delete branch: ${err}`,
-    expandAll: "Expand all branches",
-    collapseAll: "Collapse all branches",
     historyBanner: (parentTitle) => `Forked from "${parentTitle}"`,
     historyReadyDesc: "Prior context is ready and will inject automatically on your first message. Open the source thread to view native history.",
+    historyMissingDesc: "Pending context file was not found on disk (it may have been cleared). Open the source thread to review prior history.",
     historyOpenSource: "Open source",
     untitled: "Untitled"
   };
@@ -2804,6 +2548,7 @@
       clearTimeout(entry.timer);
       entry.resolve(response);
     };
+    w.__agyThreadKitHasPendingRpc = (id) => typeof id === "string" && pending.has(id);
     async function call(action, params = {}) {
       if (customTransport) {
         return await customTransport(action, params);
@@ -2813,11 +2558,12 @@
         return { ok: false, error: "Thread Kit daemon bridge is not connected" };
       }
       const id = `atk-${Date.now().toString(36)}-${seq++}`;
+      const timeoutMs = action === "forkAtTurn" ? 25e3 : 15e3;
       return new Promise((resolve) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           resolve({ ok: false, error: `RPC timeout (${action})` });
-        }, 15e3);
+        }, timeoutMs);
         pending.set(id, {
           resolve,
           timer
@@ -2845,6 +2591,7 @@
       }
       pending.clear();
       delete w.__agyThreadKitResolveRpc;
+      delete w.__agyThreadKitHasPendingRpc;
     }
     return { call, setTransport, destroy };
   }
@@ -3053,89 +2800,6 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
   flex-shrink: 0;
 }
 
-.atk-crumb-parent {
-  appearance: none;
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
-  background: var(--ag-cs-pill-bg, transparent);
-  color: var(--secondary-foreground, #cbd5e1);
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--ag-cs-r-sm, 6px);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 180px;
-  font-size: 11.5px;
-  font-family: inherit;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.atk-crumb-parent:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--foreground, #fff) 7%, transparent));
-  border-color: var(--ag-cs-border-2, var(--border, rgba(148, 163, 184, 0.32)));
-  color: var(--foreground, #fff);
-}
-
-.atk-crumb-parent-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.atk-crumb-sep {
-  color: var(--muted-foreground, #64748b);
-  opacity: 0.6;
-  flex-shrink: 0;
-  user-select: none;
-}
-
-.atk-crumb-pills {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-}
-
-.atk-branch-pill {
-  appearance: none;
-  border: 1px solid transparent;
-  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent));
-  color: var(--muted-foreground, #94a3b8);
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 170px;
-  font-size: 11.5px;
-  font-family: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
-}
-
-.atk-branch-pill:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--foreground, #e5e7eb) 10%, transparent));
-  color: var(--foreground, #f8fafc);
-}
-
-.atk-branch-pill.is-current {
-  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 14%, transparent);
-  border-color: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 36%, transparent);
-  color: var(--foreground, #f8fafc);
-  font-weight: 600;
-}
-
-.atk-branch-pill-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .atk-bookmark-summary-btn {
   appearance: none;
   border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
@@ -3160,22 +2824,6 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
 }
 
 /* \u2500\u2500 3. \u5DE6\u4FA7\u591A\u7EA7\u53EF\u6298\u53E0\u5206\u652F\u76EE\u5F55\u6811\uFF08\u5916\u7F6E\u5706\u89D2\u8FDE\u63A5\u7EBF + \u5BF9\u9F50\u524D\u5BFC\u69FD\u4F4D + \u60AC\u505C\u4EA4\u53C9\u64CD\u4F5C\uFF09 \u2500\u2500 */
-[data-atk-header-host="1"] {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 6px;
-}
-
-.atk-tree-toolbar {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-  flex-shrink: 0;
-  margin-left: auto;
-}
-
 .atk-tree-parent-row {
   display: flex;
   align-items: center;
@@ -3186,27 +2834,6 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
 .atk-tree-parent-row > button:not(.atk-tree-chevron):not(.atk-tree-icon-btn),
 .atk-tree-parent-row > span:not(.atk-tree-lead):not(.atk-tree-parent-meta) {
   min-width: 0;
-}
-
-.atk-tree-tool-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--muted-foreground, #94a3b8);
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border-radius: 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.atk-tree-tool-btn:hover {
-  background: color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent);
-  color: var(--foreground, #f8fafc);
 }
 
 .atk-tree-lead {
@@ -3429,17 +3056,6 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
   transition: opacity 110ms ease;
 }
 
-.atk-tree-turn-tag {
-  padding: 1px 5px;
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent);
-  font-size: 10.5px;
-  color: var(--muted-foreground, #94a3b8);
-  opacity: 0.85;
-  flex-shrink: 0;
-  font-variant-numeric: tabular-nums;
-}
-
 /* \u60AC\u505C\u64CD\u4F5C\u6309\u94AE\u53E0\u653E\u5728\u53F3\u4FA7\u540C\u4F4D\u7F6E\u5E76\u4E0E\u5143\u4FE1\u606F\u4EA4\u53C9\u6DE1\u5165\uFF0C\u6807\u9898\u5BBD\u5EA6\u4FDD\u6301\u96F6\u6296\u52A8 */
 .atk-tree-row-actions {
   position: absolute;
@@ -3599,7 +3215,7 @@ html[data-ag-cs-style][data-ag-cs-sidebar="on"][data-ag-cs-sidebar-compact="on"]
   top: 7px;
 }
 
-html[data-ag-cs-style][data-ag-cs-sidebar="on"][data-ag-cs-sidebar-collapsed="1"] :is(.atk-tree-children, .atk-tree-toolbar, .atk-tree-lead, .atk-tree-parent-meta) {
+html[data-ag-cs-style][data-ag-cs-sidebar="on"][data-ag-cs-sidebar-collapsed="1"] :is(.atk-tree-children, .atk-tree-lead, .atk-tree-parent-meta) {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
@@ -3963,7 +3579,6 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
   var FEATURES = [
     turnForkFeature,
     sidebarTreeFeature,
-    breadcrumbBarFeature,
     branchHistoryFeature,
     turnBookmarksFeature
   ];
@@ -4005,6 +3620,20 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
     const rpc = createRpcClient(win);
     const toast = createToastController(doc);
     const popovers = createPopoverManager(doc, win);
+    let syncForestCache = null;
+    function getConversationsAndForest() {
+      if (syncForestCache) return syncForestCache;
+      const strings = getStrings(resolveUiLocale(state.settings.language, doc));
+      const conversations = host.readConversations(strings.untitled);
+      const forest = buildConversationForest(
+        conversations,
+        state.lineage,
+        state.collapsedIds,
+        state.detachedIds
+      );
+      syncForestCache = { conversations, forest };
+      return syncForestCache;
+    }
     const ctx = {
       doc,
       win,
@@ -4019,15 +3648,23 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
         sync();
       },
       getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
+      getConversationsAndForest,
       syncAll: () => scheduleSync()
     };
     const Observer = win.MutationObserver ?? globalThis.MutationObserver;
     const observer = Observer ? new Observer((records) => {
       for (const rec of records) {
-        if (!isOwnedElement(rec.target)) {
-          scheduleSync();
-          break;
+        if (isOwnedElement(rec.target)) continue;
+        if (rec.type === "childList") {
+          const added = Array.from(rec.addedNodes);
+          const removed = Array.from(rec.removedNodes);
+          const touchedCount = added.length + removed.length;
+          if (touchedCount > 0 && added.every((n) => isOwnedElement(n)) && removed.every((n) => isOwnedElement(n))) {
+            continue;
+          }
         }
+        scheduleSync();
+        break;
       }
     }) : null;
     function ensureBodyObserver() {
@@ -4043,22 +3680,27 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
     }
     function sync() {
       if (destroyed) return;
+      syncForestCache = null;
       ensureStylesInjected();
       ensureBodyObserver();
       host.probe();
-      const flags = state.settings.features;
-      for (const mod of FEATURES) {
-        const enabled = flags[mod.id] !== false;
-        if (enabled) {
-          if (!mountedFeatures.has(mod.id)) {
-            mod.mount?.(ctx);
-            mountedFeatures.add(mod.id);
+      try {
+        const flags = state.settings.features;
+        for (const mod of FEATURES) {
+          const enabled = flags[mod.id] !== false;
+          if (enabled) {
+            if (!mountedFeatures.has(mod.id)) {
+              mod.mount?.(ctx);
+              mountedFeatures.add(mod.id);
+            }
+            mod.sync(ctx);
+          } else if (mountedFeatures.has(mod.id)) {
+            mod.unmount(ctx);
+            mountedFeatures.delete(mod.id);
           }
-          mod.sync(ctx);
-        } else if (mountedFeatures.has(mod.id)) {
-          mod.unmount(ctx);
-          mountedFeatures.delete(mod.id);
         }
+      } finally {
+        syncForestCache = null;
       }
     }
     function scheduleSync() {
@@ -4153,10 +3795,18 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
     return runtime;
   }
   if (typeof window !== "undefined" && typeof document !== "undefined") {
-    const w = window;
-    w.__agyThreadKitMount = () => mountThreadKitRuntime(document, window);
-    if (w.__agyThreadKitAutoMount !== false) {
-      mountThreadKitRuntime(document, window).sync();
+    let isTopFrame = true;
+    try {
+      isTopFrame = window.top === window;
+    } catch {
+      isTopFrame = false;
+    }
+    if (isTopFrame) {
+      const w = window;
+      w.__agyThreadKitMount = () => mountThreadKitRuntime(document, window);
+      if (w.__agyThreadKitAutoMount !== false) {
+        mountThreadKitRuntime(document, window).sync();
+      }
     }
   }
 })();

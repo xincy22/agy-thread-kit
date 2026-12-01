@@ -9,17 +9,20 @@ import {
 import {
   enqueueNewDocumentScriptRefresh,
   isMainContextAllowed,
+  verifyMainContext,
 } from '../src/daemon/main.ts'
 
 describe('daemon/cdp-client & daemon/main security and lifecycle', () => {
-  it('filters CDP targets strictly, rejecting preview.html, docs, devtools, and untitled localhost servers', () => {
+  it('filters CDP targets strictly, rejecting preview.html, auxiliary windows, docs, devtools, and untitled localhost servers', () => {
     const base = { id: 't1', type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/page/t1' }
 
     expect(isEligibleTarget({ ...base, url: 'app://antigravity/index.html', title: 'Antigravity' })).toBe(true)
     expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/workbench.html', title: 'Antigravity' })).toBe(true)
     expect(isEligibleTarget({ ...base, url: 'http://localhost:3000/c/123', title: 'Antigravity' })).toBe(true)
 
-    // Must reject preview.html, devtools, untitled localhost servers, and random localhost pages
+    // Must reject preview.html, VS Code auxiliary pages, devtools, untitled localhost servers, and random localhost pages
+    expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/processExplorer.html', title: 'Process Explorer' })).toBe(false)
+    expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/issueReporter.html', title: 'Issue Reporter' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'file:///C:/repo/thread-kit/preview.html', title: 'Thread Kit — Antigravity' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'https://127.0.0.1:8443/', title: '' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'http://localhost:5173/docs/antigravity', title: 'My Antigravity Notes' })).toBe(false)
@@ -27,13 +30,66 @@ describe('daemon/cdp-client & daemon/main security and lifecycle', () => {
     expect(isEligibleTarget({ ...base, url: 'plugin://thread-kit/index.html', title: 'Antigravity' })).toBe(false)
   })
 
-  it('enforces Fail-Closed main-frame isolation on Runtime.bindingCalled', () => {
-    // Missing mainFrameId or empty mainContextIds MUST be rejected (Fail-Closed)
-    expect(isMainContextAllowed({ mainFrameId: null, mainContextIds: new Set([1]) }, 1)).toBe(false)
-    expect(isMainContextAllowed({ mainFrameId: 'frame-main', mainContextIds: new Set() }, 1)).toBe(false)
-    expect(isMainContextAllowed({ mainFrameId: 'frame-main', mainContextIds: new Set([1]) }, 2)).toBe(false)
-    expect(isMainContextAllowed({ mainFrameId: 'frame-main', mainContextIds: new Set([1]) }, undefined)).toBe(false)
-    expect(isMainContextAllowed({ mainFrameId: 'frame-main', mainContextIds: new Set([1]) }, 1)).toBe(true)
+  it('enforces order-independent Fail-Closed main-frame isolation and self-heals on out-of-order navigation without allowing sub-iframes', async () => {
+    // Missing mainFrameId or unmapped context MUST be rejected synchronously
+    expect(
+      isMainContextAllowed(
+        { mainFrameId: null, defaultContextFrameById: new Map([[1, 'frame-main']]), verifiedMainContextIds: new Set() },
+        1,
+      ),
+    ).toBe(false)
+    expect(
+      isMainContextAllowed(
+        { mainFrameId: 'frame-main', defaultContextFrameById: new Map([[2, 'frame-sub']]), verifiedMainContextIds: new Set() },
+        2,
+      ),
+    ).toBe(false)
+    expect(
+      isMainContextAllowed(
+        { mainFrameId: 'frame-main', defaultContextFrameById: new Map([[1, 'frame-main']]), verifiedMainContextIds: new Set() },
+        1,
+      ),
+    ).toBe(true)
+
+    // M-5: Out-of-order navigation (executionContextCreated recorded frame-new before mainFrameId updated) self-heals via Page.getFrameTree
+    let evalCalls = 0
+    const fakeConn = {
+      isClosed: () => false,
+      send: async (method: string) => {
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'frame-new' } } }
+        }
+        return {}
+      },
+      evaluate: async (expr: string) => {
+        evalCalls += 1
+        return expr.includes('req-top-ok')
+      },
+    } as unknown as CdpConnection
+
+    const entry = {
+      conn: fakeConn,
+      mainFrameId: 'frame-old' as string | null,
+      defaultContextFrameById: new Map<number, string>([[7, 'frame-new']]),
+      allContextFrameById: new Map<number, string>([
+        [7, 'frame-new'],
+        [9, 'frame-iframe'],
+      ]),
+      verifiedMainContextIds: new Set<number>(),
+    }
+
+    await expect(verifyMainContext(entry, 7, 'req-1')).resolves.toBe(true)
+    expect(entry.mainFrameId).toBe('frame-new')
+
+    // Confirmed sub-iframe context (9 -> frame-iframe) MUST be rejected immediately without even running evaluate
+    await expect(verifyMainContext(entry, 9, 'req-top-ok')).resolves.toBe(false)
+    expect(evalCalls).toBe(0)
+
+    // Missed CDP event context (11 unknown): verified via top-level Runtime.evaluate(__agyThreadKitHasPendingRpc)
+    await expect(verifyMainContext(entry, 11, 'req-fake-sub')).resolves.toBe(false)
+    await expect(verifyMainContext(entry, 11, 'req-top-ok')).resolves.toBe(true)
+    expect(entry.verifiedMainContextIds.has(11)).toBe(true)
+    expect(isMainContextAllowed(entry, 11)).toBe(true)
   })
 
   it('serializes concurrent Page.addScriptToEvaluateOnNewDocument refreshes without leaking script handles', async () => {
@@ -93,6 +149,19 @@ describe('daemon/cdp-client & daemon/main security and lifecycle', () => {
     } as unknown as WebSocket
 
     const conn = CdpConnection.fromWebSocket(fakeWs)
+    // Listener error isolation (L-3): one throwing listener must NOT abort subsequent listeners
+    let secondCalled = false
+    conn.on('Page.frameNavigated', () => {
+      throw new Error('boom')
+    })
+    conn.on('Page.frameNavigated', () => {
+      secondCalled = true
+    })
+    for (const cb of listeners.get('message') ?? []) {
+      cb({ data: JSON.stringify({ method: 'Page.frameNavigated', params: {} }) })
+    }
+    expect(secondCalled).toBe(true)
+
     const pendingCall = conn.send('Runtime.evaluate', { expression: '1+1' }, 30_000)
     conn.close()
 

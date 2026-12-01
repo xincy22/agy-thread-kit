@@ -23,8 +23,9 @@ export interface ParsedTranscriptData {
 
 export const FORK_CONTEXT_MARKER = 'This conversation was forked from '
 
-const DEFAULT_MAX_HYDRATION_CHARS = 32_000
+const DEFAULT_MAX_HYDRATION_CHARS = 48_000
 const MAX_SINGLE_TEXT_CHARS = 4_000
+const ANCHOR_SINGLE_TEXT_CHARS = 12_000
 
 /**
  * 清理用户输入中的 Antigravity 系统附加标签，提取真正可读的用户文本。
@@ -62,6 +63,16 @@ export function extractHeadTailKey(
   raw: string,
   sliceLen = 72,
 ): { readonly fullKey: string; readonly head: string; readonly tail: string } {
+  if (!raw || typeof raw !== 'string') {
+    return { fullKey: '', head: '', tail: '' }
+  }
+  // 仅对首尾窗口做归一化正则，避免流式输出期反复对几十 KB 全文跑全局 Unicode 正则
+  const windowLen = Math.max(512, sliceLen * 8)
+  if (raw.length > windowLen * 2 + 64) {
+    const head = normalizeMatchKey(raw.slice(0, windowLen)).slice(0, sliceLen)
+    const tail = normalizeMatchKey(raw.slice(-windowLen)).slice(-sliceLen)
+    return { fullKey: `${head}${tail}`, head, tail }
+  }
   const fullKey = normalizeMatchKey(raw)
   return {
     fullKey,
@@ -72,7 +83,7 @@ export function extractHeadTailKey(
 
 /**
  * 从子分支的 `transcript.jsonl` / `transcript_full.jsonl` 中提取此前由 Thread Kit 注入的祖先分叉上下文（用于多级分叉透传）。
- * 兼容 Antigravity 运行时包裹的 `<SYSTEM_MESSAGE>` 标签与 `The following system message was injected by a ... hook:` 前缀。
+ * 严格限定仅匹配 `SYSTEM_MESSAGE` 步骤（绝不误匹配 `GENERIC` 工具输出），并兼容宿主 `<SYSTEM_MESSAGE>` 与 hook 包装前缀。
  */
 export function extractInheritedForkContext(jsonlText: string): string | undefined {
   if (!jsonlText || typeof jsonlText !== 'string') return undefined
@@ -88,10 +99,7 @@ export function extractInheritedForkContext(jsonlText: string): string | undefin
     const stepType = typeof step.type === 'string' ? step.type : ''
     const content = typeof step.content === 'string' ? step.content.trim() : ''
     if (!content) continue
-    if (
-      (stepType === 'SYSTEM_MESSAGE' || stepType === 'GENERIC' || stepType === '') &&
-      content.includes(FORK_CONTEXT_MARKER)
-    ) {
+    if (stepType === 'SYSTEM_MESSAGE' && content.includes(FORK_CONTEXT_MARKER)) {
       const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content)
       let clean = (innerMatch ? innerMatch[1] : content).trim()
       clean = clean
@@ -325,7 +333,11 @@ export function buildForkHydrationPayload(
       ? ''
       : '(No earlier transcript turns were available on disk; treat this as a clean branch.)'
   } else {
-    const blocks = sliced.map((t) => formatSingleTurnBlock(t, MAX_SINGLE_TEXT_CHARS))
+    // 近期锚点轮（最近 2 轮，尤其是分叉切点最后一轮）分配更宽裕的单条预算，避免刚讨论完的关键结论被腰斩
+    const limitForTurnIndex = (idx: number): number =>
+      idx >= sliced.length - 2 ? ANCHOR_SINGLE_TEXT_CHARS : MAX_SINGLE_TEXT_CHARS
+
+    const blocks = sliced.map((t, idx) => formatSingleTurnBlock(t, limitForTurnIndex(idx)))
     const joined = blocks.join('\n\n---\n\n')
     if (joined.length + header.length + 128 <= remainingMaxChars) {
       body = joined
@@ -343,7 +355,7 @@ export function buildForkHydrationPayload(
       let used = headBlock.length + middleReserve
 
       for (let idx = sliced.length - 1; idx >= 1; idx--) {
-        const candidate = formatSingleTurnBlock(sliced[idx], MAX_SINGLE_TEXT_CHARS)
+        const candidate = formatSingleTurnBlock(sliced[idx], limitForTurnIndex(idx))
         const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0)
         if (tailBlocks.length === 0) {
           if (used + addLen <= bodyBudget) {
@@ -368,10 +380,21 @@ export function buildForkHydrationPayload(
         }
       }
 
-      const omitted = sliced.length - 1 - tailTurns.length
+      const formatMiddleSummary = (omittedCount: number): string =>
+        `\n\n---\n\n_[${omittedCount} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
+
+      let omitted = sliced.length - 1 - tailTurns.length
       if (omitted > 0) {
-        const middleSummary = `\n\n---\n\n_[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
+        let middleSummary = formatMiddleSummary(omitted)
         body = `${headBlock}${middleSummary}${tailBlocks.join('\n\n---\n\n')}`
+        // 若叠加 middleSummary 后略超预算，逐轮弹出最老的一轮而非一次性丢光中间近期轮次
+        while (body.length > bodyBudget && tailBlocks.length > 1) {
+          tailBlocks.shift()
+          tailTurns.shift()
+          omitted = sliced.length - 1 - tailTurns.length
+          middleSummary = formatMiddleSummary(omitted)
+          body = `${headBlock}${middleSummary}${tailBlocks.join('\n\n---\n\n')}`
+        }
         if (body.length > bodyBudget) {
           const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4))
           body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`

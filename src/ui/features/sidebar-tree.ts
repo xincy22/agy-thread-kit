@@ -18,13 +18,8 @@ const META_CLASS = 'atk-tree-parent-meta'
 const PARENT_ROW_CLASS = 'atk-tree-parent-row'
 const PARENT_HOVER_CLASS = 'atk-tree-parent-hover-actions'
 const CHILDREN_CLASS = 'atk-tree-children'
-const TOOLBAR_CLASS = 'atk-tree-toolbar'
-const HEADER_HOST_ATTR = 'data-atk-header-host'
 const ROOT_CHILDREN_ATTR = 'data-atk-root-children'
 const HIDDEN_CHILD_ATTR = 'data-atk-hidden-child'
-
-const HEADER_HOST_SELECTOR =
-  '.sec-title, [data-testid="pinned-section-header"], [data-testid="section-header"], [data-testid="coordinator-section-header"]'
 
 const NON_ROW_WRAPPER_SELECTOR =
   '[data-testid="conversation-list-sidebar"], [data-sidebar-section-drop-id], [data-sidebar-section-id], [role="list"]'
@@ -80,32 +75,6 @@ function resolveRowMountAnchor(row: HTMLElement, listEl: HTMLElement): HTMLEleme
     anchor = parent
   }
   return anchor
-}
-
-function isProjectsHeader(el: Element): boolean {
-  const title = (el.getAttribute('data-title') || el.textContent || '').trim().toLowerCase()
-  if (!title) return false
-  return /^(?:projects?|项目|项目列表|workspaces?|工作区)$/.test(title)
-}
-
-function isConversationsHeader(el: Element): boolean {
-  if (el.classList.contains('sec-title')) return true
-  const tid = el.getAttribute('data-testid') || ''
-  if (tid === 'pinned-section-header' || tid === 'coordinator-section-header') return true
-  const title = (el.getAttribute('data-title') || el.textContent || '').trim().toLowerCase()
-  return /(?:conversation|thread|chat|recent|会话|对话|最近)/i.test(title)
-}
-
-function findConversationHeaderHost(firstList: Element): HTMLElement | null {
-  const prevEl = firstList.previousElementSibling
-  if (prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) && !isProjectsHeader(prevEl)) {
-    return prevEl
-  }
-  const innerHeaders = Array.from(firstList.querySelectorAll(HEADER_HOST_SELECTOR)).filter(
-    (el): el is HTMLElement => isHtmlElement(el) && !isOwnedElement(el) && !isProjectsHeader(el),
-  )
-  const preferred = innerHeaders.find((el) => isConversationsHeader(el))
-  return preferred ?? innerHeaders[0] ?? null
 }
 
 function syncHideStyle(doc: Document, hiddenIds: ReadonlySet<string>): void {
@@ -468,6 +437,7 @@ function attachChevronAndMetaToNativeRow(
       if (!targetId) return
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: targetId })
       if (res.state) ctx.applyState(res.state)
+      else if (!res.ok && res.error) ctx.toast.show(res.error, 'error')
     })
     lead.appendChild(chev)
     nativeRow.prepend(lead)
@@ -556,49 +526,6 @@ function detachNativeParentDecorations(row: HTMLElement): void {
   findDirectChildByClass(row, META_CLASS)?.remove()
 }
 
-function createBulkToolbar(ctx: UiContext): HTMLElement {
-  const strings = ctx.getStrings()
-  const bar = markOwned(ctx.doc.createElement('div'))
-  bar.className = TOOLBAR_CLASS
-
-  const makeToolBtn = (
-    iconName: 'expandAll' | 'collapseAll',
-    tip: string,
-    collapsed: boolean,
-  ): HTMLButtonElement => {
-    const btn = markOwned(ctx.doc.createElement('button'))
-    btn.type = 'button'
-    btn.className = 'atk-tree-tool-btn'
-    btn.title = tip
-    btn.setAttribute('aria-label', tip)
-    btn.appendChild(createIcon(ctx.doc, iconName, 12))
-    btn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
-    btn.addEventListener('click', async (evt) => {
-      evt.preventDefault()
-      evt.stopPropagation()
-      const curConversations = ctx.host.readConversations(ctx.getStrings().untitled)
-      const curForest = buildConversationForest(
-        curConversations,
-        ctx.getState().lineage,
-        ctx.getState().collapsedIds,
-        ctx.getState().detachedIds,
-      )
-      const allParents = Object.values(curForest.byId)
-        .filter((n) => n.children.length > 0)
-        .map((n) => n.conversation.id)
-      const res = await ctx.rpc.call('setCollapseAll', { parentIds: allParents, collapsed })
-      if (res.state) ctx.applyState(res.state)
-    })
-    return btn
-  }
-
-  bar.append(
-    makeToolBtn('expandAll', strings.expandAll, false),
-    makeToolBtn('collapseAll', strings.collapseAll, true),
-  )
-  return bar
-}
-
 export const sidebarTreeFeature: FeatureModule = {
   id: 'sidebarTree',
 
@@ -607,17 +534,7 @@ export const sidebarTreeFeature: FeatureModule = {
     const strings = ctx.getStrings()
     const bulkEnabled = state.settings.features.treeBulkActions
     const activeId = ctx.host.getActiveConversationId()
-    const conversations = ctx.host.readConversations(strings.untitled)
-    const forest = buildConversationForest(
-      conversations,
-      state.lineage,
-      state.collapsedIds,
-      state.detachedIds,
-    )
-
-    const parentIds = Object.values(forest.byId)
-      .filter((n) => n.children.length > 0)
-      .map((n) => n.conversation.id)
+    const { forest } = ctx.getConversationsAndForest()
 
     const hiddenDescendantIds = new Set<string>()
     const lists = queryAll(ctx.doc, HOST_SELECTORS.sidebarList)
@@ -712,50 +629,6 @@ export const sidebarTreeFeature: FeatureModule = {
         stale.removeAttribute(HIDDEN_CHILD_ATTR)
       }
     }
-
-    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在会话分区标题右侧，绝不误挂到 Projects 标题栏）
-    const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`)
-    if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
-      existingToolbar?.remove()
-      for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-        h.removeAttribute(HEADER_HOST_ATTR)
-      }
-      return
-    }
-
-    const firstList = lists[0]
-    const headerHost = findConversationHeaderHost(firstList)
-
-    if (existingToolbar) {
-      if (headerHost && existingToolbar.parentElement !== headerHost) {
-        for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-          if (h !== headerHost) h.removeAttribute(HEADER_HOST_ATTR)
-        }
-        headerHost.setAttribute(HEADER_HOST_ATTR, '1')
-        headerHost.appendChild(existingToolbar)
-      } else if (!headerHost && existingToolbar.parentElement?.hasAttribute(HEADER_HOST_ATTR)) {
-        existingToolbar.parentElement.removeAttribute(HEADER_HOST_ATTR)
-        if (firstList.parentElement) firstList.before(existingToolbar)
-      }
-      const buttons = existingToolbar.querySelectorAll('.atk-tree-tool-btn')
-      if (buttons[0]) {
-        ;(buttons[0] as HTMLElement).title = strings.expandAll
-        buttons[0].setAttribute('aria-label', strings.expandAll)
-      }
-      if (buttons[1]) {
-        ;(buttons[1] as HTMLElement).title = strings.collapseAll
-        buttons[1].setAttribute('aria-label', strings.collapseAll)
-      }
-      return
-    }
-
-    const bar = createBulkToolbar(ctx)
-    if (headerHost) {
-      headerHost.setAttribute(HEADER_HOST_ATTR, '1')
-      headerHost.appendChild(bar)
-    } else if (firstList.parentElement) {
-      firstList.before(bar)
-    }
   },
 
   unmount(ctx: UiContext): void {
@@ -766,11 +639,8 @@ export const sidebarTreeFeature: FeatureModule = {
     for (const row of ctx.doc.querySelectorAll(`.${PARENT_ROW_CLASS}`)) {
       row.classList.remove(PARENT_ROW_CLASS)
     }
-    for (const h of ctx.doc.querySelectorAll(`[${HEADER_HOST_ATTR}]`)) {
-      h.removeAttribute(HEADER_HOST_ATTR)
-    }
     for (const el of ctx.doc.querySelectorAll(
-      `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}, .${TOOLBAR_CLASS}`,
+      `.${LEAD_CLASS}, .${CHEVRON_CLASS}, .${META_CLASS}, .${CHILDREN_CLASS}`,
     )) {
       el.remove()
     }

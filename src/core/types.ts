@@ -17,7 +17,6 @@ export function isSafeConversationId(id: unknown): id is string {
 export type FeatureId =
   | 'turnFork'
   | 'sidebarTree'
-  | 'breadcrumbBar'
   | 'turnBookmarks'
   | 'treeBulkActions'
   | 'branchHistory'
@@ -123,7 +122,6 @@ export interface PendingHydration {
   readonly sourceTitle: string
   readonly forkTurnIndex: number
   readonly systemMessage: string
-  readonly userMarkdown?: string
   readonly createdAt: number
 }
 
@@ -152,6 +150,8 @@ export interface ClientStateSnapshot {
   readonly detachedIds: readonly string[]
   readonly collapsedIds: readonly string[]
   readonly bookmarks: Readonly<Record<string, readonly TurnBookmark[]>>
+  readonly hydratedIds?: readonly string[]
+  readonly pendingHydrationIds?: readonly string[]
   readonly settings: ThreadKitSettings
 }
 

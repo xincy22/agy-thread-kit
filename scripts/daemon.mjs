@@ -17,6 +17,9 @@ function isEligibleTarget(target) {
     return false;
   }
   if (lowUrl.startsWith("vscode-file://") || lowUrl.startsWith("app://")) {
+    if (/(?:processExplorer|issueReporter|sharedProcess|webview|sandbox)/i.test(lowUrl)) {
+      return false;
+    }
     return true;
   }
   if (lowUrl.startsWith("file://")) {
@@ -70,7 +73,16 @@ var CdpConnection = class _CdpConnection {
       if (msg.method) {
         const set = this.listeners.get(msg.method);
         if (set) {
-          for (const cb of set) cb(msg.params ?? {});
+          for (const cb of set) {
+            try {
+              cb(msg.params ?? {});
+            } catch (err) {
+              console.error(
+                `[thread-kit] CDP listener error (${msg.method}):`,
+                err instanceof Error ? err.message : String(err)
+              );
+            }
+          }
         }
         return;
       }
@@ -306,8 +318,9 @@ import path from "node:path";
 
 // src/core/transcript.ts
 var FORK_CONTEXT_MARKER = "This conversation was forked from ";
-var DEFAULT_MAX_HYDRATION_CHARS = 32e3;
+var DEFAULT_MAX_HYDRATION_CHARS = 48e3;
 var MAX_SINGLE_TEXT_CHARS = 4e3;
+var ANCHOR_SINGLE_TEXT_CHARS = 12e3;
 function cleanUserContent(raw) {
   if (!raw) return "";
   let text = raw;
@@ -330,6 +343,15 @@ function normalizeMatchKey(raw) {
   return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
 }
 function extractHeadTailKey(raw, sliceLen = 72) {
+  if (!raw || typeof raw !== "string") {
+    return { fullKey: "", head: "", tail: "" };
+  }
+  const windowLen = Math.max(512, sliceLen * 8);
+  if (raw.length > windowLen * 2 + 64) {
+    const head = normalizeMatchKey(raw.slice(0, windowLen)).slice(0, sliceLen);
+    const tail = normalizeMatchKey(raw.slice(-windowLen)).slice(-sliceLen);
+    return { fullKey: `${head}${tail}`, head, tail };
+  }
   const fullKey = normalizeMatchKey(raw);
   return {
     fullKey,
@@ -351,7 +373,7 @@ function extractInheritedForkContext(jsonlText) {
     const stepType = typeof step.type === "string" ? step.type : "";
     const content = typeof step.content === "string" ? step.content.trim() : "";
     if (!content) continue;
-    if ((stepType === "SYSTEM_MESSAGE" || stepType === "GENERIC" || stepType === "") && content.includes(FORK_CONTEXT_MARKER)) {
+    if (stepType === "SYSTEM_MESSAGE" && content.includes(FORK_CONTEXT_MARKER)) {
       const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content);
       let clean = (innerMatch ? innerMatch[1] : content).trim();
       clean = clean.replace(/^The following system message was injected by a [A-Za-z0-9_-]+ hook:\s*/i, "").trim();
@@ -510,7 +532,8 @@ ${truncateText(rawInherited, ancestorBudget)}`;
   if (sliced.length === 0) {
     body = ancestorSection ? "" : "(No earlier transcript turns were available on disk; treat this as a clean branch.)";
   } else {
-    const blocks = sliced.map((t) => formatSingleTurnBlock(t, MAX_SINGLE_TEXT_CHARS));
+    const limitForTurnIndex = (idx) => idx >= sliced.length - 2 ? ANCHOR_SINGLE_TEXT_CHARS : MAX_SINGLE_TEXT_CHARS;
+    const blocks = sliced.map((t, idx) => formatSingleTurnBlock(t, limitForTurnIndex(idx)));
     const joined = blocks.join("\n\n---\n\n");
     if (joined.length + header.length + 128 <= remainingMaxChars) {
       body = joined;
@@ -525,7 +548,7 @@ ${truncateText(rawInherited, ancestorBudget)}`;
       const middleReserve = 120;
       let used = headBlock.length + middleReserve;
       for (let idx = sliced.length - 1; idx >= 1; idx--) {
-        const candidate = formatSingleTurnBlock(sliced[idx], MAX_SINGLE_TEXT_CHARS);
+        const candidate = formatSingleTurnBlock(sliced[idx], limitForTurnIndex(idx));
         const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0);
         if (tailBlocks.length === 0) {
           if (used + addLen <= bodyBudget) {
@@ -549,18 +572,26 @@ ${truncateText(rawInherited, ancestorBudget)}`;
           break;
         }
       }
-      const omitted = sliced.length - 1 - tailTurns.length;
-      if (omitted > 0) {
-        const middleSummary = `
+      const formatMiddleSummary = (omittedCount) => `
 
 ---
 
-_[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_
+_[${omittedCount} earlier middle turn(s) abbreviated to fit fork context budget]_
 
 ---
 
 `;
+      let omitted = sliced.length - 1 - tailTurns.length;
+      if (omitted > 0) {
+        let middleSummary = formatMiddleSummary(omitted);
         body = `${headBlock}${middleSummary}${tailBlocks.join("\n\n---\n\n")}`;
+        while (body.length > bodyBudget && tailBlocks.length > 1) {
+          tailBlocks.shift();
+          tailTurns.shift();
+          omitted = sliced.length - 1 - tailTurns.length;
+          middleSummary = formatMiddleSummary(omitted);
+          body = `${headBlock}${middleSummary}${tailBlocks.join("\n\n---\n\n")}`;
+        }
         if (body.length > bodyBudget) {
           const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4));
           body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`;
@@ -667,6 +698,7 @@ function isSafeConversationId(id) {
 // src/daemon/fork-service.ts
 var TRANSCRIPT_CACHE_MAX = 16;
 var TITLE_CACHE_MAX = 200;
+var CONFIRMED_DELETED_MAX = 500;
 var PRUNE_CONCURRENCY = 4;
 function resolveTranscriptFile(appDataDirs, conversationId) {
   if (!isSafeConversationId(conversationId)) return null;
@@ -734,11 +766,23 @@ var ForkService = class {
   appDataDirs;
   titleCache = /* @__PURE__ */ new Map();
   transcriptCache = /* @__PURE__ */ new Map();
+  confirmedDeletedIds = /* @__PURE__ */ new Set();
   constructor(options) {
     this.store = options.store;
     this.api = options.api;
     const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir];
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))];
+  }
+  markConfirmedDeleted(conversationId) {
+    if (!isSafeConversationId(conversationId)) return;
+    const clean = conversationId.trim();
+    if (this.confirmedDeletedIds.has(clean)) {
+      this.confirmedDeletedIds.delete(clean);
+    } else if (this.confirmedDeletedIds.size >= CONFIRMED_DELETED_MAX) {
+      const oldest = this.confirmedDeletedIds.values().next().value;
+      if (oldest) this.confirmedDeletedIds.delete(oldest);
+    }
+    this.confirmedDeletedIds.add(clean);
   }
   setCachedTitle(conversationId, title) {
     const clean = title.trim();
@@ -874,13 +918,32 @@ var ForkService = class {
     const forkStepIndex = sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : void 0;
     const ordinal = this.store.getNextBranchOrdinal(sourceId);
     const title = params.customTitle?.trim() ? params.customTitle.trim().slice(0, 120) : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language);
-    const created = await this.api.createConversation({
+    const baseCreateInput = {
       projectId,
       environmentId,
       title,
-      ...sourceBundle.lastModel ? { model: sourceBundle.lastModel } : {},
       tags: ["thread-kit:fork", `fork-parent:${sourceId}`, `fork-turn:${effectiveTurn}`]
-    });
+    };
+    let created;
+    if (sourceBundle.lastModel) {
+      try {
+        created = await this.api.createConversation({
+          ...baseCreateInput,
+          model: sourceBundle.lastModel
+        });
+      } catch (err) {
+        if (err instanceof ConversationServiceError && (err.status === 400 || err.status === 404 || err.status === 422 || /model/i.test(err.message))) {
+          console.warn(
+            `[thread-kit] CreateConversation rejected model "${sourceBundle.lastModel}" (${err.message}); retrying with default model`
+          );
+          created = await this.api.createConversation(baseCreateInput);
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      created = await this.api.createConversation(baseCreateInput);
+    }
     const hydration = buildForkHydrationPayload(created.id, {
       sourceConversationId: sourceId,
       sourceTitle,
@@ -962,6 +1025,7 @@ var ForkService = class {
     if (mode === "delete" && processedIds.length > 0) {
       this.store.removeConversations(processedIds);
       for (const id of processedIds) {
+        this.markConfirmedDeleted(id);
         this.titleCache.delete(id);
         this.transcriptCache.delete(id);
       }
@@ -974,10 +1038,11 @@ var ForkService = class {
   }
   /**
    * 复用官方 `ConversationService.ListConversations(tags: ['thread-kit:fork'])` 自动回读并补全缺失的父子血缘边，
-   * 使宿主自身元数据成为血缘权威源（即便清理本地 `state.json` 也能自动自愈分支树）。
+   * 跳过已知 404 父节点，同时返回本轮确认存活的会话 ID 集合供 `pruneDeletedConversations` 免重复探测。
    */
-  async syncLineageFromHost() {
-    if (!this.api.isConfigured()) return 0;
+  async syncLineageWithLiveIds() {
+    const liveIds = /* @__PURE__ */ new Set();
+    if (!this.api.isConfigured()) return { added: 0, liveIds };
     const discovered = [];
     let pageToken;
     for (let page = 0; page < 5; page++) {
@@ -988,22 +1053,34 @@ var ForkService = class {
         pageToken
       });
       for (const rec of res.conversations) {
+        if (isSafeConversationId(rec.id)) {
+          liveIds.add(rec.id.trim());
+          this.confirmedDeletedIds.delete(rec.id.trim());
+        }
         const edge = parseForkTagsFromRecord(rec);
-        if (edge) discovered.push(edge);
+        if (edge && !this.confirmedDeletedIds.has(edge.parentId)) {
+          discovered.push(edge);
+        }
         const title = rec.annotations?.title?.trim() || rec.state?.summary?.trim();
         if (title) this.setCachedTitle(rec.id, title);
       }
       if (!res.nextPageToken) break;
       pageToken = res.nextPageToken;
     }
-    return this.store.reconcileHostLineage(discovered);
+    const added = this.store.reconcileHostLineage(discovered);
+    return { added, liveIds };
+  }
+  async syncLineageFromHost() {
+    const { added } = await this.syncLineageWithLiveIds();
+    return added;
   }
   /**
-   * 通过官方 GetConversation 核验本地跟踪的会话 ID（受控并发，不阻塞主循环），仅对明确返回 HTTP 404 的已删会话清理幽灵状态。
+   * 通过官方 GetConversation 核验本地跟踪的会话 ID（跳过本轮已知存活 ID，受控并发，不阻塞主循环），
+   * 仅对明确返回 HTTP 404 的已删会话清理幽灵状态并记录 `confirmedDeletedIds` 防止孤儿分支震荡复活。
    */
-  async pruneDeletedConversations() {
+  async pruneDeletedConversations(knownLiveIds) {
     if (!this.api.isConfigured()) return [];
-    const tracked = this.store.getTrackedConversationIds().filter((id) => isSafeConversationId(id));
+    const tracked = this.store.getTrackedConversationIds().filter((id) => isSafeConversationId(id) && !knownLiveIds?.has(id));
     if (tracked.length === 0) return [];
     const missingIds = [];
     let cursor = 0;
@@ -1012,9 +1089,11 @@ var ForkService = class {
         const id = tracked[cursor++];
         try {
           await this.api.getConversation(id);
+          this.confirmedDeletedIds.delete(id);
         } catch (err) {
           if (err instanceof ConversationServiceError && err.status === 404) {
             missingIds.push(id);
+            this.markConfirmedDeleted(id);
           }
         }
       }
@@ -1247,9 +1326,10 @@ function createRpcRouter(deps) {
         }
         case "renameConversation": {
           const cid = requireSafeId(params.conversationId, "conversationId");
-          const title = asString(params.title);
-          await forkService.renameConversation(cid, title);
-          data = { conversationId: cid, title };
+          const rawTitle = asString(params.title);
+          const finalTitle = rawTitle.slice(0, 120);
+          await forkService.renameConversation(cid, finalTitle);
+          data = { conversationId: cid, title: finalTitle };
           mutatesState = true;
           break;
         }
@@ -1327,7 +1407,6 @@ import path3 from "node:path";
 var FEATURE_IDS = Object.freeze([
   "turnFork",
   "sidebarTree",
-  "breadcrumbBar",
   "turnBookmarks",
   "treeBulkActions",
   "branchHistory"
@@ -1335,7 +1414,6 @@ var FEATURE_IDS = Object.freeze([
 var DEFAULT_FEATURE_FLAGS = Object.freeze({
   turnFork: true,
   sidebarTree: true,
-  breadcrumbBar: true,
   turnBookmarks: true,
   treeBulkActions: true,
   branchHistory: true
@@ -1506,13 +1584,35 @@ var ThreadKitStore = class {
     return this.state;
   }
   getClientState() {
+    const hydratedIds = [];
+    const pendingHydrationIds = [];
+    for (const childId of Object.keys(this.state.lineage)) {
+      if (!isSafeFileId(childId)) continue;
+      if (this.isHydrated(childId)) {
+        hydratedIds.push(childId);
+      } else if (fs3.existsSync(path3.join(this.dataDir, "pending-hydration", `${childId}.json`))) {
+        pendingHydrationIds.push(childId);
+      }
+    }
     return {
       lineage: this.state.lineage,
       detachedIds: this.state.detachedIds,
       collapsedIds: this.state.collapsedIds,
       bookmarks: this.state.bookmarks,
+      hydratedIds,
+      pendingHydrationIds,
       settings: this.state.settings
     };
+  }
+  /** 启动时清理旧版废弃的 `history-snapshots/` 残留目录，释放磁盘空间。 */
+  cleanupLegacySnapshots() {
+    const legacyDir = path3.join(this.dataDir, "history-snapshots");
+    try {
+      if (fs3.existsSync(legacyDir)) {
+        fs3.rmSync(legacyDir, { recursive: true, force: true });
+      }
+    } catch {
+    }
   }
   getSettings() {
     return this.state.settings;
@@ -1596,6 +1696,7 @@ var ThreadKitStore = class {
       return null;
     };
     const nextLineage = {};
+    const orphanedChildIds = [];
     for (const [cid, edge] of Object.entries(this.state.lineage)) {
       if (removed.has(cid)) continue;
       if (removed.has(edge.parentId)) {
@@ -1605,6 +1706,8 @@ var ThreadKitStore = class {
             ...edge,
             parentId: survivingParent
           };
+        } else {
+          orphanedChildIds.push(cid);
         }
         continue;
       }
@@ -1614,10 +1717,14 @@ var ThreadKitStore = class {
     for (const [cid, list] of Object.entries(this.state.bookmarks)) {
       if (!removed.has(cid)) nextBookmarks[cid] = list;
     }
+    const nextDetachedSet = new Set(this.state.detachedIds.filter((id) => !removed.has(id)));
+    for (const oid of orphanedChildIds) {
+      nextDetachedSet.add(oid);
+    }
     this.state = {
       ...this.state,
       lineage: nextLineage,
-      detachedIds: this.state.detachedIds.filter((id) => !removed.has(id)),
+      detachedIds: [...nextDetachedSet],
       collapsedIds: this.state.collapsedIds.filter((id) => !removed.has(id)),
       bookmarks: nextBookmarks
     };
@@ -1753,7 +1860,6 @@ var ThreadKitStore = class {
         sourceTitle: String(parsed.sourceTitle || "Untitled"),
         forkTurnIndex: typeof parsed.forkTurnIndex === "number" ? parsed.forkTurnIndex : 1,
         systemMessage: parsed.systemMessage,
-        userMarkdown: typeof parsed.userMarkdown === "string" ? parsed.userMarkdown : "",
         createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : 0
       };
     } catch {
@@ -1773,10 +1879,38 @@ var ThreadKitStore = class {
 // src/daemon/main.ts
 var BINDING_NAME = "__agyThreadKitCall";
 var POLL_INTERVAL_MS = 2500;
-var PRUNE_INTERVAL_MS = 3e4;
+var PRUNE_INTERVAL_MS = 12e4;
+var SELF_UPGRADE_GRACE_MS = 1e4;
 function isMainContextAllowed(entry, executionContextId) {
-  if (!entry.mainFrameId || typeof executionContextId !== "number") return false;
-  return entry.mainContextIds.has(executionContextId);
+  if (typeof executionContextId !== "number") return false;
+  if (entry.verifiedMainContextIds.has(executionContextId)) return true;
+  if (!entry.mainFrameId) return false;
+  return entry.defaultContextFrameById.get(executionContextId) === entry.mainFrameId;
+}
+async function verifyMainContext(entry, executionContextId, reqId) {
+  if (isMainContextAllowed(entry, executionContextId)) return true;
+  if (typeof executionContextId !== "number" || entry.conn.isClosed()) return false;
+  const tree = await entry.conn.send("Page.getFrameTree", {}, 3e3).catch(() => null);
+  if (tree?.frameTree?.frame?.id) {
+    entry.mainFrameId = tree.frameTree.frame.id;
+    if (isMainContextAllowed(entry, executionContextId)) {
+      return true;
+    }
+  }
+  const knownFrameId = entry.allContextFrameById.get(executionContextId);
+  if (knownFrameId && entry.mainFrameId && knownFrameId !== entry.mainFrameId) {
+    return false;
+  }
+  if (!reqId) return false;
+  const confirmed = await entry.conn.evaluate(
+    `Boolean(window.__agyThreadKitHasPendingRpc?.(${serializeForEval(reqId)}))`,
+    3e3
+  ).catch(() => false);
+  if (confirmed === true) {
+    entry.verifiedMainContextIds.add(executionContextId);
+    return true;
+  }
+  return false;
 }
 function resolveUiBundlePath() {
   const pluginRoot = process.env.PLUGIN_ROOT?.trim();
@@ -1798,11 +1932,18 @@ function readUiBundleWithSig() {
   const sig = `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
   return { code: fs4.readFileSync(bundlePath, "utf8"), sig };
 }
+function getFileSigSafe(filePath) {
+  try {
+    if (!filePath) return "";
+    const stat = fs4.statSync(filePath);
+    return `${filePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+  } catch {
+    return "";
+  }
+}
 function getUiBundleSigSafe() {
   try {
-    const bundlePath = resolveUiBundlePath();
-    const stat = fs4.statSync(bundlePath);
-    return `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+    return getFileSigSafe(resolveUiBundlePath());
   } catch {
     return "";
   }
@@ -1843,6 +1984,9 @@ var ThreadKitDaemon = class {
   pluginDirName;
   attached = /* @__PURE__ */ new Map();
   api;
+  selfScriptPath;
+  selfScriptSig;
+  startedAt = Date.now();
   uiBundleCode = "";
   uiBundleSig = "";
   pollTimer = null;
@@ -1857,7 +2001,10 @@ var ThreadKitDaemon = class {
     const appDataDirs = resolveCandidateAppDataDirs();
     this.configPath = resolveGlobalConfigPath();
     this.pluginDirName = resolvePluginDirName();
+    this.selfScriptPath = fileURLToPath(import.meta.url);
+    this.selfScriptSig = getFileSigSafe(this.selfScriptPath);
     this.store = new ThreadKitStore(dataDir);
+    this.store.cleanupLegacySnapshots();
     this.api = new ConversationServiceClient();
     this.forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs });
     this.router = createRpcRouter({
@@ -1887,7 +2034,9 @@ var ThreadKitDaemon = class {
       targetId,
       conn,
       mainFrameId: null,
-      mainContextIds: /* @__PURE__ */ new Set(),
+      defaultContextFrameById: /* @__PURE__ */ new Map(),
+      allContextFrameById: /* @__PURE__ */ new Map(),
+      verifiedMainContextIds: /* @__PURE__ */ new Set(),
       newDocScriptId: null,
       refreshChain: Promise.resolve()
     };
@@ -1903,28 +2052,55 @@ var ThreadKitDaemon = class {
     });
     conn.on("Runtime.executionContextCreated", (params) => {
       const ctx = params.context;
-      if (typeof ctx?.id === "number" && ctx.auxData?.isDefault && entry.mainFrameId && ctx.auxData.frameId === entry.mainFrameId) {
-        entry.mainContextIds.add(ctx.id);
+      if (typeof ctx?.id === "number" && typeof ctx.auxData?.frameId === "string" && ctx.auxData.frameId) {
+        entry.allContextFrameById.set(ctx.id, ctx.auxData.frameId);
+        if (ctx.auxData.isDefault === true || ctx.auxData.type === "default") {
+          entry.defaultContextFrameById.set(ctx.id, ctx.auxData.frameId);
+        }
       }
     });
     conn.on("Runtime.executionContextDestroyed", (params) => {
       if (typeof params.executionContextId === "number") {
-        entry.mainContextIds.delete(params.executionContextId);
+        entry.defaultContextFrameById.delete(params.executionContextId);
+        entry.allContextFrameById.delete(params.executionContextId);
+        entry.verifiedMainContextIds.delete(params.executionContextId);
       }
     });
     conn.on("Runtime.executionContextsCleared", () => {
-      entry.mainContextIds.clear();
+      entry.defaultContextFrameById.clear();
+      entry.allContextFrameById.clear();
+      entry.verifiedMainContextIds.clear();
     });
     conn.on("Runtime.bindingCalled", (params) => {
       if (params.name !== BINDING_NAME) return;
-      if (!isMainContextAllowed(entry, params.executionContextId)) {
-        return;
-      }
       const payload = typeof params.payload === "string" ? params.payload : "";
-      void this.router.handleRawPayload(payload).then(({ id, response }) => {
+      let reqId = "";
+      try {
+        const parsed = JSON.parse(payload);
+        if (typeof parsed?.id === "string") reqId = parsed.id;
+      } catch {
+      }
+      void (async () => {
+        const allowed = await verifyMainContext(entry, params.executionContextId, reqId);
+        if (!allowed) {
+          console.warn(
+            `[thread-kit] rejected RPC from non-main contextId=${String(params.executionContextId)} (mainFrameId=${String(entry.mainFrameId)})`
+          );
+          return;
+        }
+        const { id, response } = await this.router.handleRawPayload(payload);
         const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`;
-        return conn.evaluate(expr).catch(() => {
+        await conn.evaluate(expr).catch((err) => {
+          console.error(
+            "[thread-kit] failed to deliver RPC response:",
+            err instanceof Error ? err.message : String(err)
+          );
         });
+      })().catch((err) => {
+        console.error(
+          "[thread-kit] unhandled RPC error:",
+          err instanceof Error ? err.message : String(err)
+        );
       });
     });
     try {
@@ -1970,9 +2146,9 @@ var ThreadKitDaemon = class {
     this.syncingHost = true;
     void (async () => {
       try {
-        const restored = await this.forkService.syncLineageFromHost().catch(() => 0);
-        const pruned = await this.forkService.pruneDeletedConversations().catch(() => []);
-        if ((restored > 0 || pruned.length > 0) && !this.stopped) {
+        const { added, liveIds } = await this.forkService.syncLineageWithLiveIds().catch(() => ({ added: 0, liveIds: /* @__PURE__ */ new Set() }));
+        const pruned = await this.forkService.pruneDeletedConversations(liveIds).catch(() => []);
+        if ((added > 0 || pruned.length > 0) && !this.stopped) {
           await this.broadcastState(this.store.getClientState());
         }
       } finally {
@@ -1984,6 +2160,16 @@ var ThreadKitDaemon = class {
     if (this.ticking || this.stopped) return;
     this.ticking = true;
     try {
+      if (this.selfScriptSig && Date.now() - this.startedAt >= SELF_UPGRADE_GRACE_MS && isDaemonMainEntry(process.argv[1])) {
+        const latestDaemonSig = getFileSigSafe(this.selfScriptPath);
+        if (latestDaemonSig && latestDaemonSig !== this.selfScriptSig) {
+          console.log(
+            "[thread-kit] daemon.mjs updated on disk; detaching UI and exiting (code 1) for sidecar restart"
+          );
+          await this.stop();
+          process.exit(1);
+        }
+      }
       if (!isPluginEnabledInConfig(this.configPath, this.pluginDirName)) {
         this.logOnce("disabled", "plugin disabled in config.json; detaching injected UI");
         await this.teardownAll();
@@ -2080,5 +2266,6 @@ export {
   enqueueNewDocumentScriptRefresh,
   isDaemonMainEntry,
   isMainContextAllowed,
-  serializeForEval
+  serializeForEval,
+  verifyMainContext
 };

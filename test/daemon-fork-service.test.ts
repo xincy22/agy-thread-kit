@@ -351,11 +351,25 @@ describe('daemon/fork-service & rpc-router', () => {
     expect(store.getClientState().bookmarks[b1.conversationId]).toBeUndefined()
   })
 
-  it('reconciles missing lineage edges from official ListConversations(tags) while respecting detachedIds', async () => {
+  it('reconciles missing lineage edges from official metadata.tags, avoids orphan resurrection loop (H-1), skips known live IDs during prune (M-4), and falls back when CreateConversation rejects model (H-4)', async () => {
     const dataDir = makeTempDir()
     const appDataDir = makeTempDir()
     const listCalls: Array<Record<string, unknown>> = []
+    const getCalls: string[] = []
+    const createModels: Array<unknown> = []
 
+    const logDir = path.join(appDataDir, 'brain', 'root-host', '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nCheck model\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'legacy-retired-model', content: 'OK' }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    let parentDeleted = false
     const fakeFetch = (async (url: string, init?: RequestInit) => {
       const method = url.split('/').pop() ?? ''
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -366,21 +380,40 @@ describe('daemon/fork-service & rpc-router', () => {
             conversations: [
               {
                 id: 'child-recovered',
-                annotations: {
-                  title: '恢复的分支',
+                annotations: { title: '恢复的分支' },
+                metadata: {
+                  createTime: '2026-12-01T01:00:00Z',
                   tags: ['thread-kit:fork', 'fork-parent:root-host', 'fork-turn:4'],
                 },
-                metadata: { createdAt: '2026-12-01T01:00:00Z' },
               },
               {
                 id: 'child-detached',
-                annotations: {
-                  title: '已解绑分支',
+                annotations: { title: '已解绑分支' },
+                metadata: {
+                  createTime: '2026-12-01T01:05:00Z',
                   tags: ['thread-kit:fork', 'fork-parent:root-host', 'fork-turn:2'],
                 },
               },
             ],
           }),
+          { status: 200 },
+        )
+      }
+      if (method === 'GetConversation') {
+        const cid = String(body.conversationId || '')
+        getCalls.push(cid)
+        if (cid === 'root-host' && parentDeleted) {
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 })
+        }
+        return new Response(JSON.stringify({ id: cid, annotations: { title: '根会话' } }), { status: 200 })
+      }
+      if (method === 'CreateConversation') {
+        createModels.push(body.model ?? null)
+        if (body.model === 'legacy-retired-model') {
+          return new Response(JSON.stringify({ message: 'Unknown model: legacy-retired-model' }), { status: 400 })
+        }
+        return new Response(
+          JSON.stringify({ conversation: { id: 'child-fallback-model', annotations: { title: body.title } } }),
           { status: 200 },
         )
       }
@@ -392,8 +425,9 @@ describe('daemon/fork-service & rpc-router', () => {
     const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
     const forkService = new ForkService({ store, api, appDataDir })
 
-    const added = await forkService.syncLineageFromHost()
-    expect(added).toBe(1)
+    // 1. Recover missing lineage from real metadata.tags & skip known live IDs on prune (M-4)
+    const firstSync = await forkService.syncLineageWithLiveIds()
+    expect(firstSync.added).toBe(1)
     expect(listCalls[0]?.tags).toEqual(['thread-kit:fork'])
     expect(store.getClientState().lineage['child-recovered']).toMatchObject({
       childId: 'child-recovered',
@@ -401,6 +435,26 @@ describe('daemon/fork-service & rpc-router', () => {
       forkTurnIndex: 4,
     })
     expect(store.getClientState().lineage['child-detached']).toBeUndefined()
+
+    await forkService.pruneDeletedConversations(firstSync.liveIds)
+    expect(getCalls).toEqual(['root-host']) // child-recovered & child-detached were already in liveIds!
+
+    // 2. H-1: Parent gets deleted -> pruned once -> orphan child-recovered marked detached -> next sync does NOT resurrect it
+    parentDeleted = true
+    const pruned = await forkService.pruneDeletedConversations(firstSync.liveIds)
+    expect(pruned).toEqual(['root-host'])
+    expect(store.getClientState().lineage['child-recovered']).toBeUndefined()
+    expect(store.getClientState().detachedIds).toContain('child-recovered')
+
+    const secondSync = await forkService.syncLineageWithLiveIds()
+    expect(secondSync.added).toBe(0)
+    expect(store.getClientState().lineage['child-recovered']).toBeUndefined()
+
+    // 3. H-4: CreateConversation rejects retired model with 400 -> automatic fallback retry without model succeeds
+    parentDeleted = false
+    const forked = await forkService.forkAtTurn({ sourceConversationId: 'root-host', turnIndex: 1 })
+    expect(forked.conversationId).toBe('child-fallback-model')
+    expect(createModels).toEqual(['legacy-retired-model', null])
   })
 
   it('resolves exact real turn index from response hints when lazy-loaded UI submits a stale DOM index', async () => {

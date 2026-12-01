@@ -104,9 +104,21 @@ function pruneStaleMarkers(dataDir: string, now: number): void {
   }
 }
 
+function sleepSyncMs(ms: number): void {
+  try {
+    const arr = new Int32Array(new SharedArrayBuffer(4))
+    Atomics.wait(arr, 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // brief bounded fallback wait
+    }
+  }
+}
+
 function acquireFileLock(lockPath: string, now: number): boolean {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true })
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600)
       try {
@@ -125,6 +137,10 @@ function acquireFileLock(lockPath: string, now: number): boolean {
           continue
         }
       } catch {
+        continue
+      }
+      if (attempt < 4) {
+        sleepSyncMs(15 * (attempt + 1))
         continue
       }
       return false
@@ -166,8 +182,13 @@ function cleanupPendingAcrossDirs(conversationId: string, candidateDirs: readonl
   }
 }
 
+/**
+ * 按 JSONL 逐行核验轨迹文件是否已真实写入分叉注入的 `SYSTEM_MESSAGE` 步骤。
+ * 严格排除 `USER_INPUT` 与 `GENERIC` 工具输出，避免用户首条消息提及标记短语时误判吞掉上下文。
+ */
 function transcriptAlreadyContainsForkContext(
   conversationId: string,
+  expectedSourceId: string,
   explicitTranscriptPath?: string,
   allowDefaultAppScan = true,
 ): boolean {
@@ -187,11 +208,25 @@ function transcriptAlreadyContainsForkContext(
     }
   }
 
+  const cleanSourceId = expectedSourceId.trim()
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue
       const text = fs.readFileSync(filePath, 'utf8')
-      if (text.includes(FORK_CONTEXT_MARKER)) {
+      if (!text.includes(FORK_CONTEXT_MARKER)) continue
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim()
+        if (!line) continue
+        let step: { type?: unknown; content?: unknown }
+        try {
+          step = JSON.parse(line) as { type?: unknown; content?: unknown }
+        } catch {
+          continue
+        }
+        if (step.type !== 'SYSTEM_MESSAGE') continue
+        const content = typeof step.content === 'string' ? step.content : ''
+        if (!content.includes(FORK_CONTEXT_MARKER)) continue
+        if (cleanSourceId && !content.includes(cleanSourceId)) continue
         return true
       }
     } catch {
@@ -246,15 +281,23 @@ function tryConsumePendingHydration(
 
     if (!fs.existsSync(pendingPath)) return null
 
-    // 核验轨迹文件：若先前 SessionStart 注入已实际落盘，则直接写 .done 并清理，绝不重复注入
-    if (transcriptAlreadyContainsForkContext(conversationId, explicitTranscriptPath, allowDefaultAppScan)) {
-      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}\n`)
+    const raw = JSON.parse(fs.readFileSync(pendingPath, 'utf8')) as Partial<PendingHydration>
+    if (typeof raw?.systemMessage !== 'string' || !raw.systemMessage.trim()) {
       cleanupPendingAcrossDirs(conversationId, candidateDirs)
       return null
     }
+    const sourceConversationId = String(raw.sourceConversationId || '')
 
-    const raw = JSON.parse(fs.readFileSync(pendingPath, 'utf8')) as Partial<PendingHydration>
-    if (typeof raw?.systemMessage !== 'string' || !raw.systemMessage.trim()) {
+    // 核验轨迹文件：若先前 SessionStart 注入的 SYSTEM_MESSAGE 已实际落盘，则直接写 .done 并清理，绝不重复注入
+    if (
+      transcriptAlreadyContainsForkContext(
+        conversationId,
+        sourceConversationId,
+        explicitTranscriptPath,
+        allowDefaultAppScan,
+      )
+    ) {
+      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}\n`)
       cleanupPendingAcrossDirs(conversationId, candidateDirs)
       return null
     }
@@ -276,7 +319,7 @@ function tryConsumePendingHydration(
 
     return {
       conversationId,
-      sourceConversationId: String(raw.sourceConversationId || ''),
+      sourceConversationId,
       sourceTitle: String(raw.sourceTitle || 'Untitled'),
       forkTurnIndex: typeof raw.forkTurnIndex === 'number' ? raw.forkTurnIndex : 1,
       systemMessage: raw.systemMessage,

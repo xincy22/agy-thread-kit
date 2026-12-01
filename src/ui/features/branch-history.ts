@@ -77,12 +77,17 @@ export const branchHistoryFeature: FeatureModule = {
     }
 
     const strings = ctx.getStrings()
-    const parentConv = ctx.host
-      .readConversations(strings.untitled)
-      .find((c) => c.id === edge.parentId)
+    const { conversations } = ctx.getConversationsAndForest()
+    const parentConv = conversations.find((c) => c.id === edge.parentId)
     const parentTitle = parentConv?.title || strings.untitled
+    const hasHydrationTelemetry = Array.isArray(state.pendingHydrationIds) || Array.isArray(state.hydratedIds)
+    const isMissingPending =
+      hasHydrationTelemetry &&
+      !(state.pendingHydrationIds ?? []).includes(activeId) &&
+      !(state.hydratedIds ?? []).includes(activeId)
+    const descText = isMissingPending ? strings.historyMissingDesc : strings.historyReadyDesc
     const { host, inColumn } = resolveMountHost(convView)
-    const sig = `${activeId}|${edge.parentId}|${parentTitle}|${inColumn ? 1 : 0}|${strings.historyOpenSource}`
+    const sig = `${activeId}|${edge.parentId}|${parentTitle}|${inColumn ? 1 : 0}|${isMissingPending ? 'm' : 'r'}|${strings.historyOpenSource}`
 
     const existingAll = Array.from(convView.querySelectorAll(`.${BANNER_CLASS}`))
     const current = findDirectChildByClass(host, BANNER_CLASS)
@@ -116,7 +121,7 @@ export const branchHistoryFeature: FeatureModule = {
 
     const descEl = ctx.doc.createElement('div')
     descEl.className = 'atk-branch-banner-desc'
-    descEl.textContent = strings.historyReadyDesc
+    descEl.textContent = descText
 
     textWrap.append(titleEl, descEl)
     main.append(iconWrap, textWrap)
@@ -124,7 +129,7 @@ export const branchHistoryFeature: FeatureModule = {
     const sourceBtn = markOwned(ctx.doc.createElement('button'))
     sourceBtn.type = 'button'
     sourceBtn.className = 'atk-branch-banner-btn'
-    sourceBtn.title = `${strings.breadcrumbParentPrefix}: ${parentTitle}`
+    sourceBtn.title = `${strings.historyOpenSource}: ${parentTitle}`
     sourceBtn.append(
       ctx.doc.createTextNode(strings.historyOpenSource),
       createIcon(ctx.doc, 'externalLink', 12),

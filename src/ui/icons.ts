@@ -6,12 +6,7 @@ export type IconName =
   | 'chevronRight'
   | 'bookmark'
   | 'bookmarkFilled'
-  | 'edit'
-  | 'unlink'
   | 'archive'
-  | 'expandAll'
-  | 'collapseAll'
-  | 'arrowUpLeft'
   | 'externalLink'
   | 'more'
 
@@ -45,34 +40,10 @@ const ICON_PATHS: Record<IconName, readonly PathSpec[]> = {
       },
     },
   ],
-  edit: [
-    { tag: 'path', attrs: { d: 'M12 20h9' } },
-    { tag: 'path', attrs: { d: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z' } },
-  ],
-  unlink: [
-    { tag: 'path', attrs: { d: 'm18.84 12.25 1.72-1.71h-.02a5.004 5.004 0 0 0-.12-7.07 5.006 5.006 0 0 0-6.95 0l-1.72 1.71' } },
-    { tag: 'path', attrs: { d: 'm5.17 11.75-1.71 1.71a5.004 5.004 0 0 0 .12 7.07 5.006 5.006 0 0 0 6.95 0l1.71-1.71' } },
-    { tag: 'line', attrs: { x1: '8', y1: '2', x2: '8', y2: '5' } },
-    { tag: 'line', attrs: { x1: '2', y1: '8', x2: '5', y2: '8' } },
-    { tag: 'line', attrs: { x1: '16', y1: '19', x2: '16', y2: '22' } },
-    { tag: 'line', attrs: { x1: '19', y1: '16', x2: '22', y2: '16' } },
-  ],
   archive: [
     { tag: 'rect', attrs: { width: '20', height: '5', x: '2', y: '3', rx: '1' } },
     { tag: 'path', attrs: { d: 'M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8' } },
     { tag: 'path', attrs: { d: 'M10 12h4' } },
-  ],
-  expandAll: [
-    { tag: 'path', attrs: { d: 'm7 15 5 5 5-5' } },
-    { tag: 'path', attrs: { d: 'm7 9 5-5 5 5' } },
-  ],
-  collapseAll: [
-    { tag: 'path', attrs: { d: 'm7 20 5-5 5 5' } },
-    { tag: 'path', attrs: { d: 'm7 4 5 5 5-5' } },
-  ],
-  arrowUpLeft: [
-    { tag: 'path', attrs: { d: 'M9 14 4 9l5-5' } },
-    { tag: 'path', attrs: { d: 'M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11' } },
   ],
   externalLink: [
     { tag: 'path', attrs: { d: 'M15 3h6v6' } },

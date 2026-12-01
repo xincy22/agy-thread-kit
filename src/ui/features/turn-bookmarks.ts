@@ -26,10 +26,17 @@ function extractTurnExcerpt(responseEl: Element): string {
   return (textRoot.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120)
 }
 
-function tryNativeNavigatorJump(convView: HTMLElement, turnIndex: number): boolean {
-  const navDots = Array.from(
-    convView.querySelectorAll('[data-testid="conversation-navigator-turn"]'),
-  )
+function tryNativeNavigatorJump(doc: Document, convView: HTMLElement, turnIndex: number): boolean {
+  const scopes: Array<ParentNode | null> = [convView, convView.parentElement, doc]
+  let navDots: Element[] = []
+  for (const scope of scopes) {
+    if (!scope) continue
+    const found = Array.from(scope.querySelectorAll('[data-testid="conversation-navigator-turn"]'))
+    if (found.length > 0) {
+      navDots = found
+      break
+    }
+  }
   if (navDots.length === 0) return false
   for (const dot of navDots) {
     const rawIdx = dot.getAttribute('data-turn-index') ?? dot.getAttribute('data-index')
@@ -70,7 +77,7 @@ function scrollToTurn(ctx: UiContext, convView: HTMLElement, turnIndex: number):
   }
 
   // 目标轮次尚未懒加载挂载到 DOM 时，优先复用宿主原生 conversation-navigator 导航点跳转
-  if (tryNativeNavigatorJump(convView, turnIndex)) {
+  if (tryNativeNavigatorJump(ctx.doc, convView, turnIndex)) {
     return
   }
   ctx.toast.show(ctx.getStrings().bookmarkUnloadedHint, 'info')

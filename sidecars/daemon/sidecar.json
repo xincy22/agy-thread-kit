@@ -3,6 +3,6 @@
   "args": ["main.mjs"],
   "restart_policy": "on-failure",
   "display_name": "Thread Kit Daemon",
-  "description": "Cross-platform sidecar daemon for Antigravity Thread Kit: injects per-turn fork buttons, collapsible sidebar trees, breadcrumbs, and bookmarks.",
+  "description": "Cross-platform sidecar daemon for Antigravity Thread Kit: injects per-turn fork buttons, collapsible sidebar trees, empty-branch banners, and turn bookmarks.",
   "has_web_ui": false
 }

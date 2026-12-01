@@ -112,6 +112,7 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     cleanupFns = []
     activeEl?.remove()
     activeEl = null
+    lastAnchorRect = null
     // 保证外部调用 close()/destroy() 时挂起的 openPrompt/openConfirm Promise 也能安全 settle
     dismiss?.()
   }

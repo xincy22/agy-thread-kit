@@ -53,6 +53,7 @@ interface CachedTranscriptBundle extends ParsedTranscriptData {
 
 const TRANSCRIPT_CACHE_MAX = 16
 const TITLE_CACHE_MAX = 200
+const CONFIRMED_DELETED_MAX = 500
 const PRUNE_CONCURRENCY = 4
 
 function resolveTranscriptFile(
@@ -137,6 +138,7 @@ export class ForkService {
   private readonly appDataDirs: readonly string[]
   private readonly titleCache = new Map<string, string>()
   private readonly transcriptCache = new Map<string, CachedTranscriptBundle>()
+  private readonly confirmedDeletedIds = new Set<string>()
 
   constructor(options: {
     store: ThreadKitStore
@@ -149,6 +151,18 @@ export class ForkService {
     const rawDirs =
       options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir]
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))]
+  }
+
+  private markConfirmedDeleted(conversationId: string): void {
+    if (!isSafeConversationId(conversationId)) return
+    const clean = conversationId.trim()
+    if (this.confirmedDeletedIds.has(clean)) {
+      this.confirmedDeletedIds.delete(clean)
+    } else if (this.confirmedDeletedIds.size >= CONFIRMED_DELETED_MAX) {
+      const oldest = this.confirmedDeletedIds.values().next().value
+      if (oldest) this.confirmedDeletedIds.delete(oldest)
+    }
+    this.confirmedDeletedIds.add(clean)
   }
 
   private setCachedTitle(conversationId: string, title: string): void {
@@ -323,14 +337,36 @@ export class ForkService {
       ? params.customTitle.trim().slice(0, 120)
       : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language)
 
-    // 透传父会话最近使用的 model，避免新分支默认回落 flash 引发模型缓存池错配与 USER_SETTINGS_CHANGE 污染
-    const created = await this.api.createConversation({
+    // 透传父会话最近使用的 model，避免新分支默认回落 flash 引发模型缓存池错配；若旧/退役模型被服务端拒绝则自动降级重试
+    const baseCreateInput = {
       projectId,
       environmentId,
       title,
-      ...(sourceBundle.lastModel ? { model: sourceBundle.lastModel } : {}),
       tags: ['thread-kit:fork', `fork-parent:${sourceId}`, `fork-turn:${effectiveTurn}`],
-    })
+    }
+    let created: ConversationRecord
+    if (sourceBundle.lastModel) {
+      try {
+        created = await this.api.createConversation({
+          ...baseCreateInput,
+          model: sourceBundle.lastModel,
+        })
+      } catch (err: unknown) {
+        if (
+          err instanceof ConversationServiceError &&
+          (err.status === 400 || err.status === 404 || err.status === 422 || /model/i.test(err.message))
+        ) {
+          console.warn(
+            `[thread-kit] CreateConversation rejected model "${sourceBundle.lastModel}" (${err.message}); retrying with default model`,
+          )
+          created = await this.api.createConversation(baseCreateInput)
+        } else {
+          throw err
+        }
+      }
+    } else {
+      created = await this.api.createConversation(baseCreateInput)
+    }
 
     // CreateConversation 返回后零 await 间隔立刻同步落盘 pending-hydration 与血缘，避免 SessionStart 扑空
     const hydration = buildForkHydrationPayload(created.id, {
@@ -424,6 +460,7 @@ export class ForkService {
     if (mode === 'delete' && processedIds.length > 0) {
       this.store.removeConversations(processedIds)
       for (const id of processedIds) {
+        this.markConfirmedDeleted(id)
         this.titleCache.delete(id)
         this.transcriptCache.delete(id)
       }
@@ -437,10 +474,11 @@ export class ForkService {
 
   /**
    * 复用官方 `ConversationService.ListConversations(tags: ['thread-kit:fork'])` 自动回读并补全缺失的父子血缘边，
-   * 使宿主自身元数据成为血缘权威源（即便清理本地 `state.json` 也能自动自愈分支树）。
+   * 跳过已知 404 父节点，同时返回本轮确认存活的会话 ID 集合供 `pruneDeletedConversations` 免重复探测。
    */
-  public async syncLineageFromHost(): Promise<number> {
-    if (!this.api.isConfigured()) return 0
+  public async syncLineageWithLiveIds(): Promise<{ added: number; liveIds: Set<string> }> {
+    const liveIds = new Set<string>()
+    if (!this.api.isConfigured()) return { added: 0, liveIds }
     const discovered: LineageEdge[] = []
     let pageToken: string | undefined
     for (let page = 0; page < 5; page++) {
@@ -451,23 +489,38 @@ export class ForkService {
         pageToken,
       })
       for (const rec of res.conversations) {
+        if (isSafeConversationId(rec.id)) {
+          liveIds.add(rec.id.trim())
+          this.confirmedDeletedIds.delete(rec.id.trim())
+        }
         const edge = parseForkTagsFromRecord(rec)
-        if (edge) discovered.push(edge)
+        if (edge && !this.confirmedDeletedIds.has(edge.parentId)) {
+          discovered.push(edge)
+        }
         const title = rec.annotations?.title?.trim() || rec.state?.summary?.trim()
         if (title) this.setCachedTitle(rec.id, title)
       }
       if (!res.nextPageToken) break
       pageToken = res.nextPageToken
     }
-    return this.store.reconcileHostLineage(discovered)
+    const added = this.store.reconcileHostLineage(discovered)
+    return { added, liveIds }
+  }
+
+  public async syncLineageFromHost(): Promise<number> {
+    const { added } = await this.syncLineageWithLiveIds()
+    return added
   }
 
   /**
-   * 通过官方 GetConversation 核验本地跟踪的会话 ID（受控并发，不阻塞主循环），仅对明确返回 HTTP 404 的已删会话清理幽灵状态。
+   * 通过官方 GetConversation 核验本地跟踪的会话 ID（跳过本轮已知存活 ID，受控并发，不阻塞主循环），
+   * 仅对明确返回 HTTP 404 的已删会话清理幽灵状态并记录 `confirmedDeletedIds` 防止孤儿分支震荡复活。
    */
-  public async pruneDeletedConversations(): Promise<string[]> {
+  public async pruneDeletedConversations(knownLiveIds?: ReadonlySet<string>): Promise<string[]> {
     if (!this.api.isConfigured()) return []
-    const tracked = this.store.getTrackedConversationIds().filter((id) => isSafeConversationId(id))
+    const tracked = this.store
+      .getTrackedConversationIds()
+      .filter((id) => isSafeConversationId(id) && !knownLiveIds?.has(id))
     if (tracked.length === 0) return []
     const missingIds: string[] = []
     let cursor = 0
@@ -477,9 +530,11 @@ export class ForkService {
         const id = tracked[cursor++]
         try {
           await this.api.getConversation(id)
+          this.confirmedDeletedIds.delete(id)
         } catch (err: unknown) {
           if (err instanceof ConversationServiceError && err.status === 404) {
             missingIds.push(id)
+            this.markConfirmedDeleted(id)
           }
         }
       }

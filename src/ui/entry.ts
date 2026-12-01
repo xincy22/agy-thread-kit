@@ -1,9 +1,9 @@
+import { buildConversationForest } from '../core/lineage-tree.ts'
 import { DEFAULT_SETTINGS } from '../core/settings.ts'
-import type { ClientStateSnapshot } from '../core/types.ts'
+import type { ClientStateSnapshot, ConversationSummary, ForestResult } from '../core/types.ts'
 import { createPopoverManager } from './components/popover.ts'
 import { createToastController } from './components/toast.ts'
 import { branchHistoryFeature } from './features/branch-history.ts'
-import { breadcrumbBarFeature } from './features/breadcrumb-bar.ts'
 import { sidebarTreeFeature } from './features/sidebar-tree.ts'
 import { turnBookmarksFeature } from './features/turn-bookmarks.ts'
 import { turnForkFeature } from './features/turn-fork.ts'
@@ -19,7 +19,6 @@ const STYLE_ID = 'agy-thread-kit-styles'
 const FEATURES: readonly FeatureModule[] = [
   turnForkFeature,
   sidebarTreeFeature,
-  breadcrumbBarFeature,
   branchHistoryFeature,
   turnBookmarksFeature,
 ]
@@ -80,6 +79,27 @@ export function mountThreadKitRuntime(
   const rpc = createRpcClient(win)
   const toast = createToastController(doc)
   const popovers = createPopoverManager(doc, win)
+  let syncForestCache: {
+    readonly conversations: readonly ConversationSummary[]
+    readonly forest: ForestResult
+  } | null = null
+
+  function getConversationsAndForest(): {
+    readonly conversations: readonly ConversationSummary[]
+    readonly forest: ForestResult
+  } {
+    if (syncForestCache) return syncForestCache
+    const strings = getStrings(resolveUiLocale(state.settings.language, doc))
+    const conversations = host.readConversations(strings.untitled)
+    const forest = buildConversationForest(
+      conversations,
+      state.lineage,
+      state.collapsedIds,
+      state.detachedIds,
+    )
+    syncForestCache = { conversations, forest }
+    return syncForestCache
+  }
 
   const ctx: UiContext = {
     doc,
@@ -95,20 +115,32 @@ export function mountThreadKitRuntime(
       sync()
     },
     getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
+    getConversationsAndForest,
     syncAll: () => scheduleSync(),
   }
 
-  // 监听 DOM 变化但严格忽略插件自身节点，防止触发自观测死循环
+  // 监听 DOM 变化但严格忽略插件自身节点（含插入/移除自有子节点的 childList 记录），防止触发冗余空转 sync
   const Observer =
     (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
     globalThis.MutationObserver
   const observer = Observer
     ? new Observer((records: MutationRecord[]) => {
         for (const rec of records) {
-          if (!isOwnedElement(rec.target)) {
-            scheduleSync()
-            break
+          if (isOwnedElement(rec.target)) continue
+          if (rec.type === 'childList') {
+            const added = Array.from(rec.addedNodes)
+            const removed = Array.from(rec.removedNodes)
+            const touchedCount = added.length + removed.length
+            if (
+              touchedCount > 0 &&
+              added.every((n) => isOwnedElement(n)) &&
+              removed.every((n) => isOwnedElement(n))
+            ) {
+              continue
+            }
           }
+          scheduleSync()
+          break
         }
       })
     : null
@@ -127,22 +159,27 @@ export function mountThreadKitRuntime(
 
   function sync(): void {
     if (destroyed) return
+    syncForestCache = null
     ensureStylesInjected()
     ensureBodyObserver()
     host.probe()
-    const flags = state.settings.features
-    for (const mod of FEATURES) {
-      const enabled = flags[mod.id] !== false
-      if (enabled) {
-        if (!mountedFeatures.has(mod.id)) {
-          mod.mount?.(ctx)
-          mountedFeatures.add(mod.id)
+    try {
+      const flags = state.settings.features
+      for (const mod of FEATURES) {
+        const enabled = flags[mod.id] !== false
+        if (enabled) {
+          if (!mountedFeatures.has(mod.id)) {
+            mod.mount?.(ctx)
+            mountedFeatures.add(mod.id)
+          }
+          mod.sync(ctx)
+        } else if (mountedFeatures.has(mod.id)) {
+          mod.unmount(ctx)
+          mountedFeatures.delete(mod.id)
         }
-        mod.sync(ctx)
-      } else if (mountedFeatures.has(mod.id)) {
-        mod.unmount(ctx)
-        mountedFeatures.delete(mod.id)
       }
+    } finally {
+      syncForestCache = null
     }
   }
 
@@ -248,12 +285,20 @@ export function mountThreadKitRuntime(
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  const w = window as unknown as {
-    __agyThreadKitAutoMount?: boolean
-    __agyThreadKitMount?: () => ThreadKitRuntime
+  let isTopFrame = true
+  try {
+    isTopFrame = window.top === window
+  } catch {
+    isTopFrame = false
   }
-  w.__agyThreadKitMount = () => mountThreadKitRuntime(document, window)
-  if (w.__agyThreadKitAutoMount !== false) {
-    mountThreadKitRuntime(document, window).sync()
+  if (isTopFrame) {
+    const w = window as unknown as {
+      __agyThreadKitAutoMount?: boolean
+      __agyThreadKitMount?: () => ThreadKitRuntime
+    }
+    w.__agyThreadKitMount = () => mountThreadKitRuntime(document, window)
+    if (w.__agyThreadKitAutoMount !== false) {
+      mountThreadKitRuntime(document, window).sync()
+    }
   }
 }

@@ -3,7 +3,6 @@ import type { FeatureFlags, FeatureId, LanguageSetting, ThreadKitSettings } from
 export const FEATURE_IDS: readonly FeatureId[] = Object.freeze([
   'turnFork',
   'sidebarTree',
-  'breadcrumbBar',
   'turnBookmarks',
   'treeBulkActions',
   'branchHistory',
@@ -12,7 +11,6 @@ export const FEATURE_IDS: readonly FeatureId[] = Object.freeze([
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = Object.freeze({
   turnFork: true,
   sidebarTree: true,
-  breadcrumbBar: true,
   turnBookmarks: true,
   treeBulkActions: true,
   branchHistory: true,

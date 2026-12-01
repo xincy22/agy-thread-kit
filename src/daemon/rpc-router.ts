@@ -109,9 +109,10 @@ export function createRpcRouter(deps: RpcRouterDeps) {
         }
         case 'renameConversation': {
           const cid = requireSafeId(params.conversationId, 'conversationId')
-          const title = asString(params.title)
-          await forkService.renameConversation(cid, title)
-          data = { conversationId: cid, title }
+          const rawTitle = asString(params.title)
+          const finalTitle = rawTitle.slice(0, 120)
+          await forkService.renameConversation(cid, finalTitle)
+          data = { conversationId: cid, title: finalTitle }
           mutatesState = true
           break
         }

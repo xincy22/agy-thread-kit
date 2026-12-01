@@ -140,9 +140,19 @@ function pruneStaleMarkers(dataDir, now) {
   } catch {
   }
 }
+function sleepSyncMs(ms) {
+  try {
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(arr, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+    }
+  }
+}
 function acquireFileLock(lockPath, now) {
   fs2.mkdirSync(path2.dirname(lockPath), { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     try {
       const fd = fs2.openSync(lockPath, "wx", 384);
       try {
@@ -162,6 +172,10 @@ function acquireFileLock(lockPath, now) {
           continue;
         }
       } catch {
+        continue;
+      }
+      if (attempt < 4) {
+        sleepSyncMs(15 * (attempt + 1));
         continue;
       }
       return false;
@@ -197,7 +211,7 @@ function cleanupPendingAcrossDirs(conversationId, candidateDirs) {
     }
   }
 }
-function transcriptAlreadyContainsForkContext(conversationId, explicitTranscriptPath, allowDefaultAppScan = true) {
+function transcriptAlreadyContainsForkContext(conversationId, expectedSourceId, explicitTranscriptPath, allowDefaultAppScan = true) {
   const candidates = [];
   if (explicitTranscriptPath && explicitTranscriptPath.trim()) {
     const resolved = path2.resolve(explicitTranscriptPath.trim());
@@ -213,11 +227,25 @@ function transcriptAlreadyContainsForkContext(conversationId, explicitTranscript
       candidates.push(path2.join(logsDir, "transcript_full.jsonl"));
     }
   }
+  const cleanSourceId = expectedSourceId.trim();
   for (const filePath of candidates) {
     try {
       if (!fs2.existsSync(filePath)) continue;
       const text = fs2.readFileSync(filePath, "utf8");
-      if (text.includes(FORK_CONTEXT_MARKER)) {
+      if (!text.includes(FORK_CONTEXT_MARKER)) continue;
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        let step;
+        try {
+          step = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (step.type !== "SYSTEM_MESSAGE") continue;
+        const content = typeof step.content === "string" ? step.content : "";
+        if (!content.includes(FORK_CONTEXT_MARKER)) continue;
+        if (cleanSourceId && !content.includes(cleanSourceId)) continue;
         return true;
       }
     } catch {
@@ -252,14 +280,20 @@ function tryConsumePendingHydration(event, conversationId, candidateDirs, now, e
       }
     }
     if (!fs2.existsSync(pendingPath)) return null;
-    if (transcriptAlreadyContainsForkContext(conversationId, explicitTranscriptPath, allowDefaultAppScan)) {
-      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
-`);
+    const raw = JSON.parse(fs2.readFileSync(pendingPath, "utf8"));
+    if (typeof raw?.systemMessage !== "string" || !raw.systemMessage.trim()) {
       cleanupPendingAcrossDirs(conversationId, candidateDirs);
       return null;
     }
-    const raw = JSON.parse(fs2.readFileSync(pendingPath, "utf8"));
-    if (typeof raw?.systemMessage !== "string" || !raw.systemMessage.trim()) {
+    const sourceConversationId = String(raw.sourceConversationId || "");
+    if (transcriptAlreadyContainsForkContext(
+      conversationId,
+      sourceConversationId,
+      explicitTranscriptPath,
+      allowDefaultAppScan
+    )) {
+      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
+`);
       cleanupPendingAcrossDirs(conversationId, candidateDirs);
       return null;
     }
@@ -279,7 +313,7 @@ function tryConsumePendingHydration(event, conversationId, candidateDirs, now, e
     }
     return {
       conversationId,
-      sourceConversationId: String(raw.sourceConversationId || ""),
+      sourceConversationId,
       sourceTitle: String(raw.sourceTitle || "Untitled"),
       forkTurnIndex: typeof raw.forkTurnIndex === "number" ? raw.forkTurnIndex : 1,
       systemMessage: raw.systemMessage,

@@ -5,6 +5,7 @@ import type { ClientStateSnapshot, LineageEdge } from '../src/core/types.ts'
 import { createPopoverManager } from '../src/ui/components/popover.ts'
 import { mountThreadKitRuntime } from '../src/ui/entry.ts'
 import { resolveUiLocale } from '../src/ui/i18n.ts'
+import { createRpcClient } from '../src/ui/rpc-client.ts'
 
 const activeWindows: Window[] = []
 
@@ -239,14 +240,9 @@ describe('ui/features end-to-end', () => {
     expect(rootNativeRow.querySelector('.atk-tree-parent-hover-actions .atk-tree-icon-btn')).toBeTruthy()
     expect(doc.getElementById('atk-hide-attached-children-css')?.textContent).toContain('conv-b1a')
 
-    // Bulk Expand/Collapse buttons mount inline inside host [data-testid="section-header"] with native title
-    const headerHost = doc.querySelector('[data-testid="section-header"]')!
-    expect(headerHost.getAttribute('data-atk-header-host')).toBe('1')
-    const toolBtns = headerHost.querySelectorAll('.atk-tree-tool-btn')
-    expect(toolBtns).toHaveLength(2)
-    expect(toolBtns[0].textContent).toBe('')
-    expect(toolBtns[0].getAttribute('title')).toBeTruthy()
-    expect(toolBtns[0].getAttribute('data-atk-tip')).toBeNull()
+    // Sidebar has zero global expand-all/collapse-all toolbar buttons and zero top breadcrumb strip
+    expect(doc.querySelector('.atk-tree-toolbar')).toBeNull()
+    expect(doc.querySelector('.atk-breadcrumb-inner')).toBeNull()
 
     // Detaching all children cleans up nested root .atk-tree-children containers inside wrapped host sections
     runtime.applyState({
@@ -264,32 +260,28 @@ describe('ui/features end-to-end', () => {
     expect(doc.querySelectorAll('.atk-tree-row .atk-tree-lead')).toHaveLength(3)
     expect(doc.querySelectorAll('.atk-tree-row .atk-tree-leaf-icon')).toHaveLength(2)
 
-    // Top breadcrumb strip shows root + child pills and navigates on click
-    const branchPills = doc.querySelectorAll('.atk-breadcrumb-inner .atk-branch-pill')
-    expect(branchPills.length).toBeGreaterThanOrEqual(3)
-    ;(branchPills[1] as HTMLButtonElement).click()
+    // Clicking nested child row navigates directly to that branch
+    ;(treeRows[0] as HTMLElement).click()
     expect(navigated).toEqual(['conv-b1'])
 
-    // Click chevron on native root row expands the tree
+    // Click chevron on native root row expands the tree individually
     const chevron = rootNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement
     chevron.click()
     await new Promise((r) => setTimeout(r, 10))
     expect(state.collapsedIds).toEqual([])
     expect(doc.querySelector('.atk-tree-children')?.getAttribute('data-collapsed')).toBe('false')
 
-    // Feature flag toggle: disabling breadcrumbBar & turnBookmarks removes only their UI cleanly
+    // Feature flag toggle: disabling turnBookmarks removes only its UI cleanly
     runtime.applyState({
       ...state,
       settings: {
         ...state.settings,
         features: {
           ...state.settings.features,
-          breadcrumbBar: false,
           turnBookmarks: false,
         },
       },
     })
-    expect(doc.querySelector('.atk-breadcrumb-inner')).toBeNull()
     expect(doc.querySelector('.atk-bookmark-btn')).toBeNull()
     expect(doc.querySelectorAll('.atk-turn-fork-btn').length).toBe(3)
   })
@@ -379,11 +371,11 @@ describe('ui/features end-to-end', () => {
     // 1) Global unrelated "Stop" button must NOT hide Fork button on idle conversation
     expect(doc.querySelectorAll('.atk-turn-fork-btn')).toHaveLength(1)
 
-    // 2) Bulk toolbar must attach to Conversations header, NEVER Projects header
+    // 2) Sidebar never injects global expand/collapse toolbar into Projects or Conversations headers
     const projHeader = doc.querySelector('[data-title="Projects"]')!
     const convHeader = doc.querySelector('[data-title="Conversations"]')!
     expect(projHeader.querySelector('.atk-tree-toolbar')).toBeNull()
-    expect(convHeader.querySelector('.atk-tree-toolbar')).toBeTruthy()
+    expect(convHeader.querySelector('.atk-tree-toolbar')).toBeNull()
 
     // 3) Child tree box must be mounted OUTSIDE parent's single-row context-menu wrapper
     const childBox = doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-root"]')!
@@ -519,7 +511,7 @@ describe('ui/features end-to-end', () => {
     expect(convs.find((c) => c.id === 'v-root')?.title).toBe('真实根标题')
   })
 
-  it('ignores obsidian-prism data-ag-cs-lang="auto", renders 3-level breadcrumbs with ancestors and children, and supports bookmark removal/error toast', async () => {
+  it('ignores obsidian-prism data-ag-cs-lang="auto", keeps top area breadcrumb-free, and supports bookmark removal/error toast', async () => {
     const happyWin = new Window({ url: 'http://localhost:3000/c/conv-b1' })
     activeWindows.push(happyWin)
     const win = happyWin as unknown as globalThis.Window
@@ -577,24 +569,9 @@ describe('ui/features end-to-end', () => {
     // Hidden child wrapper collapses cleanly via data-atk-hidden-child="1"
     const childWrapper = doc.querySelector('[data-cascade-id="conv-b1"]')?.parentElement
     expect(childWrapper?.getAttribute('data-atk-hidden-child')).toBe('1')
+    expect(doc.querySelector('.atk-breadcrumb-inner')).toBeNull()
 
-    // Intermediate node conv-b1 shows BOTH ancestor (conv-root) AND child (conv-b1a) in breadcrumb bar
-    const crumbBar = doc.querySelector('.atk-breadcrumb-inner')!
-    expect(crumbBar.textContent).toContain('主线')
-    expect(crumbBar.textContent).toContain('分支 1')
-    expect(crumbBar.textContent).toContain('孙分支 1a')
-
-    // Grandchild conv-b1a shows full ancestor chain (主线 / 分支 1 / 孙分支 1a)
-    happyWin.history.replaceState({}, '', '/c/conv-b1a')
-    runtime.sync()
-    const grandchildCrumbs = doc.querySelectorAll('.atk-breadcrumb-inner .atk-crumb-parent')
-    expect(grandchildCrumbs).toHaveLength(2)
-    expect(grandchildCrumbs[0].getAttribute('data-atk-crumb-id')).toBe('conv-root')
-    expect(grandchildCrumbs[1].getAttribute('data-atk-crumb-id')).toBe('conv-b1')
-
-    // Switch back to conv-b1 and test bookmark dropdown fork error toast & direct remove button
-    happyWin.history.replaceState({}, '', '/c/conv-b1')
-    runtime.sync()
+    // Test bookmark dropdown fork error toast & direct remove button
     ;(doc.querySelector('.atk-bookmark-summary-btn') as HTMLButtonElement).click()
     const forkFromBm = doc.querySelector('.atk-bm-actions .atk-btn-primary') as HTMLButtonElement
     forkFromBm.click()
@@ -814,8 +791,8 @@ describe('ui/features end-to-end', () => {
           </div>
         </aside>
         <main>
+          <button data-testid="conversation-navigator-turn" data-turn-index="0" type="button">1</button>
           <div data-testid="conversation-view" data-cascade-id="conv-stream-bm">
-            <button data-testid="conversation-navigator-turn" data-turn-index="0" type="button">1</button>
             <div data-testid="autoscroll-viewport">
               <div class="mx-auto w-full">
                 <div data-testid="agent-response" id="resp-19">
@@ -937,5 +914,26 @@ describe('ui/features end-to-end', () => {
     })
     popovers.destroy()
     await expect(confirmPromise).resolves.toBe(false)
+
+    // P0 RPC top-level verification hook: __agyThreadKitHasPendingRpc is true while in-flight and false once resolved
+    const rpcWin = new Window({ url: 'http://localhost:3000/' })
+    activeWindows.push(rpcWin)
+    const rawW = rpcWin as unknown as Record<string, unknown>
+    let observedInFlight = false
+    let capturedId = ''
+    rawW.__agyThreadKitCall = (payload: string) => {
+      const req = JSON.parse(payload) as { id: string }
+      capturedId = req.id
+      const check = rawW.__agyThreadKitHasPendingRpc as (id: string) => boolean
+      observedInFlight = check(req.id)
+      const resolveRpc = rawW.__agyThreadKitResolveRpc as (id: string, res: unknown) => void
+      resolveRpc(req.id, { ok: true })
+    }
+    const rpcClient = createRpcClient(rpcWin as unknown as globalThis.Window)
+    const rpcRes = await rpcClient.call('getState')
+    expect(rpcRes.ok).toBe(true)
+    expect(observedInFlight).toBe(true)
+    expect((rawW.__agyThreadKitHasPendingRpc as (id: string) => boolean)(capturedId)).toBe(false)
+    rpcClient.destroy()
   })
 })

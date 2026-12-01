@@ -157,12 +157,36 @@ export class ThreadKitStore {
   }
 
   public getClientState(): ClientStateSnapshot {
+    const hydratedIds: string[] = []
+    const pendingHydrationIds: string[] = []
+    for (const childId of Object.keys(this.state.lineage)) {
+      if (!isSafeFileId(childId)) continue
+      if (this.isHydrated(childId)) {
+        hydratedIds.push(childId)
+      } else if (fs.existsSync(path.join(this.dataDir, 'pending-hydration', `${childId}.json`))) {
+        pendingHydrationIds.push(childId)
+      }
+    }
     return {
       lineage: this.state.lineage,
       detachedIds: this.state.detachedIds,
       collapsedIds: this.state.collapsedIds,
       bookmarks: this.state.bookmarks,
+      hydratedIds,
+      pendingHydrationIds,
       settings: this.state.settings,
+    }
+  }
+
+  /** 启动时清理旧版废弃的 `history-snapshots/` 残留目录，释放磁盘空间。 */
+  public cleanupLegacySnapshots(): void {
+    const legacyDir = path.join(this.dataDir, 'history-snapshots')
+    try {
+      if (fs.existsSync(legacyDir)) {
+        fs.rmSync(legacyDir, { recursive: true, force: true })
+      }
+    } catch {
+      // ignore cleanup failures
     }
   }
 
@@ -258,16 +282,19 @@ export class ThreadKitStore {
     }
 
     const nextLineage: Record<string, LineageEdge> = {}
+    const orphanedChildIds: string[] = []
     for (const [cid, edge] of Object.entries(this.state.lineage)) {
       if (removed.has(cid)) continue
       if (removed.has(edge.parentId)) {
-        // 中间节点被删除/归档时，将其幸存子分支安全重挂到最近幸存祖先，绝不丢弃后代血缘
+        // 中间节点被删除时，将其幸存子分支安全重挂到最近幸存祖先；若无幸存祖先则记入 detachedIds 防止宿主 tags 周期复活死循环
         const survivingParent = resolveSurvivingParent(edge.parentId)
         if (survivingParent && survivingParent !== cid) {
           nextLineage[cid] = {
             ...edge,
             parentId: survivingParent,
           }
+        } else {
+          orphanedChildIds.push(cid)
         }
         continue
       }
@@ -277,10 +304,14 @@ export class ThreadKitStore {
     for (const [cid, list] of Object.entries(this.state.bookmarks)) {
       if (!removed.has(cid)) nextBookmarks[cid] = list
     }
+    const nextDetachedSet = new Set(this.state.detachedIds.filter((id) => !removed.has(id)))
+    for (const oid of orphanedChildIds) {
+      nextDetachedSet.add(oid)
+    }
     this.state = {
       ...this.state,
       lineage: nextLineage,
-      detachedIds: this.state.detachedIds.filter((id) => !removed.has(id)),
+      detachedIds: [...nextDetachedSet],
       collapsedIds: this.state.collapsedIds.filter((id) => !removed.has(id)),
       bookmarks: nextBookmarks,
     }
@@ -444,7 +475,6 @@ export class ThreadKitStore {
         sourceTitle: String(parsed.sourceTitle || 'Untitled'),
         forkTurnIndex: typeof parsed.forkTurnIndex === 'number' ? parsed.forkTurnIndex : 1,
         systemMessage: parsed.systemMessage,
-        userMarkdown: typeof parsed.userMarkdown === 'string' ? parsed.userMarkdown : '',
         createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : 0,
       }
     } catch {

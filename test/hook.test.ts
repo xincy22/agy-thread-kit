@@ -136,6 +136,28 @@ describe('hook/main', () => {
     expect(fs.existsSync(oldDone)).toBe(false)
   })
 
+  it('does not falsely treat a USER_INPUT quoting the fork marker phrase as already injected (H-3)', () => {
+    const dir = makeTempDir()
+    const convId = 'child-conv-user-quote'
+    const msg = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #2.`
+    writePending(dir, convId, msg)
+    const transcriptPath = path.join(dir, 'transcript.jsonl')
+    // User pasted logs containing the exact marker phrase in their very first message before hook ran
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: `<USER_REQUEST>\nWhy did logs say "${FORK_CONTEXT_MARKER}conversation parent-1"?\n</USER_REQUEST>`,
+      })}\n`,
+      'utf8',
+    )
+
+    const out = handleHookEvent('SessionStart', { conversationId: convId, transcriptPath }, { dataDir: dir, now: 1000 })
+    expect(out.injectSteps).toHaveLength(1)
+    expect(out.injectSteps?.[0].systemMessage.systemMessage).toBe(msg)
+  })
+
   it('fails open on invalid conversation IDs or missing pending files', () => {
     const dir = makeTempDir()
     expect(handleHookEvent('PreInvocation', { conversationId: '../bad' }, { dataDir: dir })).toEqual({})

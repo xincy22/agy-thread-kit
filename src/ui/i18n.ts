@@ -24,8 +24,6 @@ export interface UiStrings {
   readonly bookmarkRemoveBtn: string
   readonly bookmarkEmpty: string
   readonly bookmarkUnloadedHint: string
-  readonly breadcrumbRoot: string
-  readonly breadcrumbParentPrefix: string
   readonly branchCountTitle: (count: number) => string
   readonly runningDescendantTitle: string
   readonly rename: string
@@ -46,10 +44,9 @@ export interface UiStrings {
   readonly deleteConfirmBody: (title: string, childCount: number) => string
   readonly deletedToast: (title: string) => string
   readonly deleteFailed: (err: string) => string
-  readonly expandAll: string
-  readonly collapseAll: string
   readonly historyBanner: (parentTitle: string, count?: number) => string
   readonly historyReadyDesc: string
+  readonly historyMissingDesc: string
   readonly historyOpenSource: string
   readonly untitled: string
 }
@@ -78,8 +75,6 @@ const ZH_STRINGS: UiStrings = {
   bookmarkRemoveBtn: '移除',
   bookmarkEmpty: '暂无书签',
   bookmarkUnloadedHint: '该轮次位于更早历史中，请向上滚动加载后再定位',
-  breadcrumbRoot: '主线',
-  breadcrumbParentPrefix: '父对话',
   branchCountTitle: (count) => `包含 ${count} 个分支`,
   runningDescendantTitle: '折叠的子分支正在运行',
   rename: '重命名',
@@ -103,10 +98,9 @@ const ZH_STRINGS: UiStrings = {
       : `将永久删除分支「${title}」（不可恢复），父对话保持不变。`,
   deletedToast: (title) => `已删除分支「${title}」`,
   deleteFailed: (err) => `删除分支失败：${err}`,
-  expandAll: '展开全部分支',
-  collapseAll: '收起全部分支',
   historyBanner: (parentTitle) => `分叉自「${parentTitle}」`,
   historyReadyDesc: '已准备好此前上下文，发送首条消息时自动注入给模型；完整历史请点右侧查看原对话。',
+  historyMissingDesc: '未在磁盘检测到待注入上下文文件（可能已被清理或从空白会话创建）；点击右侧查看原对话。',
   historyOpenSource: '查看原对话',
   untitled: '未命名会话',
 }
@@ -135,8 +129,6 @@ const EN_STRINGS: UiStrings = {
   bookmarkRemoveBtn: 'Remove',
   bookmarkEmpty: 'No bookmarks yet',
   bookmarkUnloadedHint: 'This turn is in earlier lazy-loaded history; scroll up to load it first.',
-  breadcrumbRoot: 'Root',
-  breadcrumbParentPrefix: 'Parent',
   branchCountTitle: (count) => `${count} nested branch(es)`,
   runningDescendantTitle: 'A collapsed child branch is running',
   rename: 'Rename',
@@ -160,10 +152,9 @@ const EN_STRINGS: UiStrings = {
       : `Permanently delete branch "${title}"? This cannot be undone. Parent thread stays untouched.`,
   deletedToast: (title) => `Deleted branch "${title}"`,
   deleteFailed: (err) => `Failed to delete branch: ${err}`,
-  expandAll: 'Expand all branches',
-  collapseAll: 'Collapse all branches',
   historyBanner: (parentTitle) => `Forked from "${parentTitle}"`,
   historyReadyDesc: 'Prior context is ready and will inject automatically on your first message. Open the source thread to view native history.',
+  historyMissingDesc: 'Pending context file was not found on disk (it may have been cleared). Open the source thread to review prior history.',
   historyOpenSource: 'Open source',
   untitled: 'Untitled',
 }

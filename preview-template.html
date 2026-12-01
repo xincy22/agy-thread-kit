@@ -189,10 +189,9 @@
     <div class="sim-bar-controls">
       <label class="sim-pill"><input type="checkbox" data-flag="turnFork" checked /> 每轮 Fork</label>
       <label class="sim-pill"><input type="checkbox" data-flag="sidebarTree" checked /> 左侧分支树</label>
-      <label class="sim-pill"><input type="checkbox" data-flag="breadcrumbBar" checked /> 顶栏快切条</label>
       <label class="sim-pill"><input type="checkbox" data-flag="branchHistory" checked /> 空分支引导卡</label>
       <label class="sim-pill"><input type="checkbox" data-flag="turnBookmarks" checked /> 轮次书签</label>
-      <label class="sim-pill"><input type="checkbox" data-flag="treeBulkActions" checked /> 批量操作</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="treeBulkActions" checked /> 批量归档</label>
       <button type="button" id="sim-theme-btn" class="sim-pill">切换浅色/深色</button>
     </div>
   </div>
@@ -270,7 +269,7 @@
           'c-root': [{ id: 'bm1', conversationId: 'c-root', turnIndex: 2, label: '关键结论', excerpt: '会在每一轮已完成的 AI 回复底部渲染 Fork 按钮', createdAt: 50 }],
         },
         settings: {
-          features: { turnFork: true, sidebarTree: true, breadcrumbBar: true, branchHistory: true, turnBookmarks: true, treeBulkActions: true },
+          features: { turnFork: true, sidebarTree: true, branchHistory: true, turnBookmarks: true, treeBulkActions: true },
           navigateAfterFork: true,
           showHoverCutLine: true,
           language: 'zh-CN',
@@ -370,21 +369,23 @@
           if (action === 'archiveBranches') {
             const ids = Array.isArray(params.conversationIds) ? params.conversationIds : []
             const removed = new Set(ids)
-            const nextLineage = {}
-            for (const [cid, edge] of Object.entries(state.lineage)) {
-              if (removed.has(cid)) continue
-              let parentId = edge.parentId
-              while (parentId && removed.has(parentId)) {
-                parentId = state.lineage[parentId]?.parentId || null
-              }
-              if (parentId && parentId !== cid) {
-                nextLineage[cid] = { ...edge, parentId }
-              }
-            }
             for (const id of removed) {
               delete convs[id]
             }
-            state = { ...state, lineage: nextLineage }
+            if (params.mode === 'delete') {
+              const nextLineage = {}
+              for (const [cid, edge] of Object.entries(state.lineage)) {
+                if (removed.has(cid)) continue
+                let parentId = edge.parentId
+                while (parentId && removed.has(parentId)) {
+                  parentId = state.lineage[parentId]?.parentId || null
+                }
+                if (parentId && parentId !== cid) {
+                  nextLineage[cid] = { ...edge, parentId }
+                }
+              }
+              state = { ...state, lineage: nextLineage }
+            }
             if (!convs[activeId]) activeId = 'c-root'
             setTimeout(() => renderHost(), 0)
             return { ok: true, data: { processedIds: [...removed], failedIds: [] }, state }

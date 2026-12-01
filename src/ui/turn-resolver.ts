@@ -27,6 +27,8 @@ interface SyncMemoEntry {
   readonly count: number
   readonly firstEl: Element | null
   readonly lastEl: Element | null
+  readonly stablePrefixEls: readonly Element[]
+  readonly metaSig: string
   readonly at: number
   readonly result: ResolvedTurnInfo[]
 }
@@ -41,7 +43,26 @@ const metaCache = new Map<string, MetaCacheEntry>()
 const inFlightConvIds = new Set<string>()
 const lastFetchAt = new Map<string, number>()
 const failedUntil = new Map<string, number>()
+const deferredSyncTimers = new Map<string, ReturnType<typeof setTimeout>>()
 let syncMemo: SyncMemoEntry | null = null
+
+function scheduleDeferredSync(activeId: string, delayMs: number, syncAll: () => void): void {
+  if (deferredSyncTimers.has(activeId)) return
+  const timer = setTimeout(() => {
+    deferredSyncTimers.delete(activeId)
+    syncMemo = null
+    syncAll()
+  }, Math.max(80, delayMs))
+  deferredSyncTimers.set(activeId, timer)
+}
+
+function clearDeferredSync(activeId: string): void {
+  const existing = deferredSyncTimers.get(activeId)
+  if (existing !== undefined) {
+    clearTimeout(existing)
+    deferredSyncTimers.delete(activeId)
+  }
+}
 
 function setBounded<K, V>(map: Map<K, V>, key: K, val: V, max: number): void {
   if (map.has(key)) map.delete(key)
@@ -169,6 +190,24 @@ export function resolveMountedResponseTurns(
     return syncMemo.result
   }
 
+  const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc)
+  const cachedMetaEntry = activeId ? metaCache.get(activeId) : undefined
+  const currentMetaSig = cachedMetaEntry?.metaSig ?? ''
+
+  // M-2：流式输出期间，若已完成前缀回复节点与元数据未变，直接复用已对齐结果，避免每 60ms 全量 DOM 文本提取与 DP
+  if (
+    lastStreaming &&
+    syncMemo &&
+    syncMemo.convView === convView &&
+    syncMemo.activeId === activeId &&
+    syncMemo.count === m &&
+    syncMemo.metaSig === currentMetaSig &&
+    syncMemo.stablePrefixEls.length === m - 1 &&
+    syncMemo.stablePrefixEls.every((el, idx) => el === responses[idx])
+  ) {
+    return syncMemo.result
+  }
+
   const respTexts = responses.map((el) => extractCleanResponseText(el))
   const userTexts = mapPrecedingUserTexts(convView, responses)
   const probes: MountedResponseProbe[] = respTexts.map((txt, idx) => {
@@ -181,7 +220,6 @@ export function resolveMountedResponseTurns(
     }
   })
 
-  const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc)
   let meta: ConversationTurnsMeta | null = null
 
   if (activeId) {
@@ -191,45 +229,53 @@ export function resolveMountedResponseTurns(
     const stableLastKey = stableEndIdx >= 0 ? probes[stableEndIdx]?.tailKey.slice(-16) || '' : ''
     const domSig = `${stableEndIdx + 1}:${firstKey}:${stableLastKey}`
 
-    const cached = metaCache.get(activeId)
+    const cached = cachedMetaEntry
     if (cached) {
       meta = cached.meta
     }
 
     const needsFetch = !cached || (!lastStreaming && cached.sig !== domSig)
-    const throttled = now - (lastFetchAt.get(activeId) ?? 0) < MIN_FETCH_INTERVAL_MS
+    const elapsedSinceLast = now - (lastFetchAt.get(activeId) ?? 0)
+    const throttled = elapsedSinceLast < MIN_FETCH_INTERVAL_MS
     const inCooldown = now < (failedUntil.get(activeId) ?? 0)
 
-    if (needsFetch && !inFlightConvIds.has(activeId) && !throttled && !inCooldown) {
-      inFlightConvIds.add(activeId)
-      setBounded(lastFetchAt, activeId, now, META_CACHE_MAX)
-      void ctx.rpc
-        .call<ConversationTurnsMeta>('getConversationTurnsMeta', { conversationId: activeId })
-        .then((res) => {
-          inFlightConvIds.delete(activeId)
-          if (res.ok && res.data && Array.isArray(res.data.turns)) {
-            failedUntil.delete(activeId)
-            const nextMetaSig = buildMetaSig(res.data)
-            const prevMetaSig = metaCache.get(activeId)?.metaSig
-            setBounded(
-              metaCache,
-              activeId,
-              { sig: domSig, metaSig: nextMetaSig, meta: res.data },
-              META_CACHE_MAX,
-            )
-            // 仅当元数据确有实质变化时才触发重绘，避免无意义 sync 链
-            if (res.data.totalTurns > 0 && nextMetaSig !== prevMetaSig) {
-              syncMemo = null
-              ctx.syncAll()
+    if (needsFetch && !inCooldown) {
+      if (!inFlightConvIds.has(activeId) && !throttled) {
+        clearDeferredSync(activeId)
+        inFlightConvIds.add(activeId)
+        setBounded(lastFetchAt, activeId, now, META_CACHE_MAX)
+        void ctx.rpc
+          .call<ConversationTurnsMeta>('getConversationTurnsMeta', { conversationId: activeId })
+          .then((res) => {
+            inFlightConvIds.delete(activeId)
+            if (res.ok && res.data && Array.isArray(res.data.turns)) {
+              failedUntil.delete(activeId)
+              const nextMetaSig = buildMetaSig(res.data)
+              const prevMetaSig = metaCache.get(activeId)?.metaSig
+              setBounded(
+                metaCache,
+                activeId,
+                { sig: domSig, metaSig: nextMetaSig, meta: res.data },
+                META_CACHE_MAX,
+              )
+              // 仅当元数据确有实质变化时才触发重绘，避免无意义 sync 链
+              if (res.data.totalTurns > 0 && nextMetaSig !== prevMetaSig) {
+                syncMemo = null
+                ctx.syncAll()
+              }
+            } else {
+              setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX)
             }
-          } else {
+          })
+          .catch(() => {
+            inFlightConvIds.delete(activeId)
             setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX)
-          }
-        })
-        .catch(() => {
-          inFlightConvIds.delete(activeId)
-          setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX)
-        })
+          })
+      } else {
+        // M-1：节流或并发拦截时挂单次尾随补拉定时器，避免流式刚结束或刚向上懒加载后永久停在旧快照
+        const waitMs = throttled ? MIN_FETCH_INTERVAL_MS - elapsedSinceLast + 60 : 250
+        scheduleDeferredSync(activeId, waitMs, ctx.syncAll)
+      }
     }
   }
 
@@ -256,6 +302,8 @@ export function resolveMountedResponseTurns(
     count: m,
     firstEl: responses[0],
     lastEl: responses[m - 1],
+    stablePrefixEls: lastStreaming ? responses.slice(0, m - 1) : responses.slice(),
+    metaSig: currentMetaSig,
     at: now,
     result,
   }
@@ -267,5 +315,9 @@ export function resetTurnResolverCache(): void {
   inFlightConvIds.clear()
   lastFetchAt.clear()
   failedUntil.clear()
+  for (const timer of deferredSyncTimers.values()) {
+    clearTimeout(timer)
+  }
+  deferredSyncTimers.clear()
   syncMemo = null
 }

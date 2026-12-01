@@ -34,6 +34,9 @@ export function isEligibleTarget(target: Partial<CdpTargetInfo> | null | undefin
     return false
   }
   if (lowUrl.startsWith('vscode-file://') || lowUrl.startsWith('app://')) {
+    if (/(?:processExplorer|issueReporter|sharedProcess|webview|sandbox)/i.test(lowUrl)) {
+      return false
+    }
     return true
   }
   if (lowUrl.startsWith('file://')) {
@@ -104,7 +107,16 @@ export class CdpConnection {
       if (msg.method) {
         const set = this.listeners.get(msg.method)
         if (set) {
-          for (const cb of set) cb(msg.params ?? {})
+          for (const cb of set) {
+            try {
+              cb(msg.params ?? {})
+            } catch (err: unknown) {
+              console.error(
+                `[thread-kit] CDP listener error (${msg.method}):`,
+                err instanceof Error ? err.message : String(err),
+              )
+            }
+          }
         }
         return
       }

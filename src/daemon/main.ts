@@ -29,27 +29,83 @@ import { ThreadKitStore } from './store.ts'
 
 const BINDING_NAME = '__agyThreadKitCall'
 const POLL_INTERVAL_MS = 2500
-const PRUNE_INTERVAL_MS = 30_000
+const PRUNE_INTERVAL_MS = 120_000
+const SELF_UPGRADE_GRACE_MS = 10_000
 
 export interface AttachedPage {
   readonly targetId: string
   readonly conn: CdpConnection
   mainFrameId: string | null
-  mainContextIds: Set<number>
+  defaultContextFrameById: Map<number, string>
+  allContextFrameById: Map<number, string>
+  verifiedMainContextIds: Set<number>
   newDocScriptId: string | null
   refreshChain: Promise<void>
 }
 
 /**
- * 顶层主 frame 严格 Fail-Closed 隔离校验：
- * 仅当已明确识别主 frameId 且调用来源 executionContextId 确属于该主 frame 默认上下文时才放行 RPC。
+ * 顶层主 frame 严格 Fail-Closed 隔离校验（顺序无关）：
+ * 仅当 `executionContextId` 已通过顶层校验缓存，或确属于当前 `mainFrameId` 的默认上下文时快速放行。
  */
 export function isMainContextAllowed(
-  entry: Pick<AttachedPage, 'mainFrameId' | 'mainContextIds'>,
+  entry: Pick<AttachedPage, 'mainFrameId' | 'defaultContextFrameById' | 'verifiedMainContextIds'>,
   executionContextId: unknown,
 ): boolean {
-  if (!entry.mainFrameId || typeof executionContextId !== 'number') return false
-  return entry.mainContextIds.has(executionContextId)
+  if (typeof executionContextId !== 'number') return false
+  if (entry.verifiedMainContextIds.has(executionContextId)) return true
+  if (!entry.mainFrameId) return false
+  return entry.defaultContextFrameById.get(executionContextId) === entry.mainFrameId
+}
+
+/**
+ * 带自愈能力的 Fail-Closed 校验：
+ * 1. 先走 O(1) `isMainContextAllowed`；
+ * 2. 若未命中（如启动/跨进程导航事件乱序或 Electron `auxData` 缺省），先重同步 `Page.getFrameTree`；
+ * 3. 若已知属于非主 frame 的子 iframe，直接硬拒绝；
+ * 4. 否则通过仅在顶层主 frame 执行的 `Runtime.evaluate` 核验该 `reqId` 是否确由顶层 `RpcClient` 发起，
+ *    核验通过则缓存 `executionContextId`，核验不通过严格 Fail-Closed 拒绝。
+ */
+export async function verifyMainContext(
+  entry: Pick<
+    AttachedPage,
+    'conn' | 'mainFrameId' | 'defaultContextFrameById' | 'allContextFrameById' | 'verifiedMainContextIds'
+  >,
+  executionContextId: unknown,
+  reqId: string,
+): Promise<boolean> {
+  if (isMainContextAllowed(entry, executionContextId)) return true
+  if (typeof executionContextId !== 'number' || entry.conn.isClosed()) return false
+
+  // 1. 刷新一次主 frameId，处理跨进程导航中 frameNavigated 晚于 executionContextCreated 到达的乱序竞态
+  const tree = await entry.conn
+    .send<{ frameTree?: { frame?: { id?: string } } }>('Page.getFrameTree', {}, 3000)
+    .catch(() => null)
+  if (tree?.frameTree?.frame?.id) {
+    entry.mainFrameId = tree.frameTree.frame.id
+    if (isMainContextAllowed(entry, executionContextId)) {
+      return true
+    }
+  }
+
+  // 2. 若上下文明确登记在某个子 iframe 上，直接硬拒绝
+  const knownFrameId = entry.allContextFrameById.get(executionContextId)
+  if (knownFrameId && entry.mainFrameId && knownFrameId !== entry.mainFrameId) {
+    return false
+  }
+
+  // 3. 当 CDP 事件遗漏或 Electron 未标 isDefault 时，利用仅作用于顶层主 frame 的 Runtime.evaluate 核验请求归属
+  if (!reqId) return false
+  const confirmed = await entry.conn
+    .evaluate<boolean>(
+      `Boolean(window.__agyThreadKitHasPendingRpc?.(${serializeForEval(reqId)}))`,
+      3000,
+    )
+    .catch(() => false)
+  if (confirmed === true) {
+    entry.verifiedMainContextIds.add(executionContextId)
+    return true
+  }
+  return false
 }
 
 function resolveUiBundlePath(): string {
@@ -74,11 +130,19 @@ function readUiBundleWithSig(): { code: string; sig: string } {
   return { code: fs.readFileSync(bundlePath, 'utf8'), sig }
 }
 
+function getFileSigSafe(filePath: string): string {
+  try {
+    if (!filePath) return ''
+    const stat = fs.statSync(filePath)
+    return `${filePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+  } catch {
+    return ''
+  }
+}
+
 function getUiBundleSigSafe(): string {
   try {
-    const bundlePath = resolveUiBundlePath()
-    const stat = fs.statSync(bundlePath)
-    return `${bundlePath}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+    return getFileSigSafe(resolveUiBundlePath())
   } catch {
     return ''
   }
@@ -132,6 +196,9 @@ export class ThreadKitDaemon {
   private readonly pluginDirName: string
   private readonly attached = new Map<string, AttachedPage>()
   private readonly api: ConversationServiceClient
+  private readonly selfScriptPath: string
+  private readonly selfScriptSig: string
+  private readonly startedAt = Date.now()
   private uiBundleCode = ''
   private uiBundleSig = ''
   private pollTimer: ReturnType<typeof setInterval> | null = null
@@ -147,7 +214,10 @@ export class ThreadKitDaemon {
     const appDataDirs = resolveCandidateAppDataDirs()
     this.configPath = resolveGlobalConfigPath()
     this.pluginDirName = resolvePluginDirName()
+    this.selfScriptPath = fileURLToPath(import.meta.url)
+    this.selfScriptSig = getFileSigSafe(this.selfScriptPath)
     this.store = new ThreadKitStore(dataDir)
+    this.store.cleanupLegacySnapshots()
     this.api = new ConversationServiceClient()
     this.forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs })
     this.router = createRpcRouter({
@@ -180,7 +250,9 @@ export class ThreadKitDaemon {
       targetId,
       conn,
       mainFrameId: null,
-      mainContextIds: new Set<number>(),
+      defaultContextFrameById: new Map<number, string>(),
+      allContextFrameById: new Map<number, string>(),
+      verifiedMainContextIds: new Set<number>(),
       newDocScriptId: null,
       refreshChain: Promise.resolve(),
     }
@@ -199,38 +271,61 @@ export class ThreadKitDaemon {
 
     conn.on('Runtime.executionContextCreated', (params) => {
       const ctx = params.context as
-        | { id?: number; auxData?: { isDefault?: boolean; frameId?: string } }
+        | { id?: number; auxData?: { isDefault?: boolean; type?: string; frameId?: string } }
         | undefined
-      if (
-        typeof ctx?.id === 'number' &&
-        ctx.auxData?.isDefault &&
-        entry.mainFrameId &&
-        ctx.auxData.frameId === entry.mainFrameId
-      ) {
-        entry.mainContextIds.add(ctx.id)
+      if (typeof ctx?.id === 'number' && typeof ctx.auxData?.frameId === 'string' && ctx.auxData.frameId) {
+        entry.allContextFrameById.set(ctx.id, ctx.auxData.frameId)
+        if (ctx.auxData.isDefault === true || ctx.auxData.type === 'default') {
+          entry.defaultContextFrameById.set(ctx.id, ctx.auxData.frameId)
+        }
       }
     })
 
     conn.on('Runtime.executionContextDestroyed', (params) => {
       if (typeof params.executionContextId === 'number') {
-        entry.mainContextIds.delete(params.executionContextId)
+        entry.defaultContextFrameById.delete(params.executionContextId)
+        entry.allContextFrameById.delete(params.executionContextId)
+        entry.verifiedMainContextIds.delete(params.executionContextId)
       }
     })
 
     conn.on('Runtime.executionContextsCleared', () => {
-      entry.mainContextIds.clear()
+      entry.defaultContextFrameById.clear()
+      entry.allContextFrameById.clear()
+      entry.verifiedMainContextIds.clear()
     })
 
     conn.on('Runtime.bindingCalled', (params) => {
       if (params.name !== BINDING_NAME) return
-      // 主 frame 严格 Fail-Closed 隔离校验：未确认属于主 frame 默认上下文的调用一律拒绝
-      if (!isMainContextAllowed(entry, params.executionContextId)) {
-        return
-      }
       const payload = typeof params.payload === 'string' ? params.payload : ''
-      void this.router.handleRawPayload(payload).then(({ id, response }) => {
+      let reqId = ''
+      try {
+        const parsed = JSON.parse(payload) as { id?: unknown }
+        if (typeof parsed?.id === 'string') reqId = parsed.id
+      } catch {
+        // invalid JSON handled by router if context is allowed
+      }
+      void (async () => {
+        const allowed = await verifyMainContext(entry, params.executionContextId, reqId)
+        if (!allowed) {
+          console.warn(
+            `[thread-kit] rejected RPC from non-main contextId=${String(params.executionContextId)} (mainFrameId=${String(entry.mainFrameId)})`,
+          )
+          return
+        }
+        const { id, response } = await this.router.handleRawPayload(payload)
         const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`
-        return conn.evaluate(expr).catch(() => {})
+        await conn.evaluate(expr).catch((err: unknown) => {
+          console.error(
+            '[thread-kit] failed to deliver RPC response:',
+            err instanceof Error ? err.message : String(err),
+          )
+        })
+      })().catch((err: unknown) => {
+        console.error(
+          '[thread-kit] unhandled RPC error:',
+          err instanceof Error ? err.message : String(err),
+        )
       })
     })
 
@@ -279,9 +374,11 @@ export class ThreadKitDaemon {
     this.syncingHost = true
     void (async () => {
       try {
-        const restored = await this.forkService.syncLineageFromHost().catch(() => 0)
-        const pruned = await this.forkService.pruneDeletedConversations().catch(() => [])
-        if ((restored > 0 || pruned.length > 0) && !this.stopped) {
+        const { added, liveIds } = await this.forkService
+          .syncLineageWithLiveIds()
+          .catch(() => ({ added: 0, liveIds: new Set<string>() }))
+        const pruned = await this.forkService.pruneDeletedConversations(liveIds).catch(() => [])
+        if ((added > 0 || pruned.length > 0) && !this.stopped) {
           await this.broadcastState(this.store.getClientState())
         }
       } finally {
@@ -294,6 +391,22 @@ export class ThreadKitDaemon {
     if (this.ticking || this.stopped) return
     this.ticking = true
     try {
+      // H-5：检测 daemon.mjs 自身是否已在磁盘升级（10s 宽限期防重启抖动），若是则卸载旧 UI 并以退出码 1 触发 sidecar on-failure 重启
+      if (
+        this.selfScriptSig &&
+        Date.now() - this.startedAt >= SELF_UPGRADE_GRACE_MS &&
+        isDaemonMainEntry(process.argv[1])
+      ) {
+        const latestDaemonSig = getFileSigSafe(this.selfScriptPath)
+        if (latestDaemonSig && latestDaemonSig !== this.selfScriptSig) {
+          console.log(
+            '[thread-kit] daemon.mjs updated on disk; detaching UI and exiting (code 1) for sidecar restart',
+          )
+          await this.stop()
+          process.exit(1)
+        }
+      }
+
       if (!isPluginEnabledInConfig(this.configPath, this.pluginDirName)) {
         this.logOnce('disabled', 'plugin disabled in config.json; detaching injected UI')
         await this.teardownAll()

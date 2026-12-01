@@ -269,4 +269,45 @@ describe('core/transcript', () => {
     )
     expect(resolved).toBe(38)
   })
+
+  it('ignores GENERIC tool outputs containing fork markers (H-2), preserves full anchor turn up to 12K chars (M-6), and fast-slices long head/tail keys (M-2)', () => {
+    const genericWithMarker = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\nRead source file\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'GENERIC',
+        content: 'const marker = "This conversation was forked from conversation fake-99 right after Turn #1."',
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        content: 'Checked file.',
+      }),
+    ].join('\n')
+    expect(extractInheritedForkContext(genericWithMarker)).toBeUndefined()
+
+    // Anchor turn with 7500 chars must NOT be chopped at 4000 chars
+    const anchorEndMarker = 'FINAL_ANCHOR_CONCLUSION_98765'
+    const longAnchor = `${'A'.repeat(7200)} ${anchorEndMarker}`
+    const anchorPayload = buildForkHydrationPayload('child-anchor', {
+      sourceConversationId: 'root-anchor',
+      sourceTitle: 'Anchor Test',
+      turns: [
+        { turnIndex: 1, userStepIndex: 0, assistantStepIndex: 1, userText: 'Init', assistantText: 'Done', toolNames: [] },
+        { turnIndex: 2, userStepIndex: 2, assistantStepIndex: 3, userText: 'Audit', assistantText: longAnchor, toolNames: [] },
+      ],
+      forkTurnIndex: 2,
+    })
+    expect(anchorPayload.systemMessage).toContain(anchorEndMarker)
+
+    // Fast window extraction on 20KB string preserves exact head and tail keys
+    const huge = `HeadUniquePrefix123 ${'middle '.repeat(3000)} TailUniqueSuffix987`
+    const ht = extractHeadTailKey(huge)
+    expect(ht.head.startsWith('headuniqueprefix123')).toBe(true)
+    expect(ht.tail.endsWith('tailuniquesuffix987')).toBe(true)
+  })
 })

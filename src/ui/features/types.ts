@@ -1,4 +1,9 @@
-import type { ClientStateSnapshot, FeatureId } from '../../core/types.ts'
+import type {
+  ClientStateSnapshot,
+  ConversationSummary,
+  FeatureId,
+  ForestResult,
+} from '../../core/types.ts'
 import type { PopoverManager } from '../components/popover.ts'
 import type { ToastController } from '../components/toast.ts'
 import type { HostBridge } from '../host-bridge.ts'
@@ -15,6 +20,10 @@ export interface UiContext {
   readonly getState: () => ClientStateSnapshot
   readonly applyState: (next: ClientStateSnapshot) => void
   readonly getStrings: () => UiStrings
+  readonly getConversationsAndForest: () => {
+    readonly conversations: readonly ConversationSummary[]
+    readonly forest: ForestResult
+  }
   readonly syncAll: () => void
 }
 

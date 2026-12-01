@@ -95,14 +95,14 @@ describe('daemon/platform & store', () => {
     const b2 = store.toggleBookmark({ conversationId: 'parent-1', turnIndex: 2 })
     expect(b2.added).toBe(false)
 
-    store.updateSettings({ features: { breadcrumbBar: false } })
+    store.updateSettings({ features: { branchHistory: false } })
     const reloaded = new ThreadKitStore(dir)
     expect(reloaded.getClientState().lineage['child-1'].forkTurnIndex).toBe(3)
-    expect(reloaded.getClientState().settings.features.breadcrumbBar).toBe(false)
+    expect(reloaded.getClientState().settings.features.branchHistory).toBe(false)
     expect(reloaded.getClientState().bookmarks['parent-1']).toBeUndefined()
   })
 
-  it('re-parents surviving grandchildren and removes stale hydration files when a middle branch is removed', () => {
+  it('re-parents surviving grandchildren, marks top-level orphans detached (H-1), tracks hydration states (M-7), and cleans legacy snapshots (L-2)', () => {
     const dir = makeTempDir()
     const store = new ThreadKitStore(dir)
     store.recordLineage({ childId: 'mid', parentId: 'root', forkTurnIndex: 1, createdAt: 10 })
@@ -113,15 +113,29 @@ describe('daemon/platform & store', () => {
       sourceTitle: 'Root',
       forkTurnIndex: 1,
       systemMessage: 'ctx',
-      userMarkdown: '> forked',
       createdAt: 10,
     })
     expect(fs.existsSync(hydrationPath)).toBe(true)
+    expect(store.getClientState().pendingHydrationIds).toContain('mid')
 
+    // Legacy history-snapshots dir cleanup
+    const legacyDir = path.join(dir, 'history-snapshots')
+    fs.mkdirSync(legacyDir, { recursive: true })
+    fs.writeFileSync(path.join(legacyDir, 'old.json'), '{}', 'utf8')
+    store.cleanupLegacySnapshots()
+    expect(fs.existsSync(legacyDir)).toBe(false)
+
+    // Removing mid re-parents leaf -> root
     store.removeConversations(['mid'])
     const next = store.getClientState()
     expect(next.lineage['mid']).toBeUndefined()
     expect(next.lineage['leaf']?.parentId).toBe('root')
     expect(fs.existsSync(hydrationPath)).toBe(false)
+
+    // Removing root marks now-orphaned leaf in detachedIds so host tags never resurrect it in a loop
+    store.removeConversations(['root'])
+    const afterRootDel = store.getClientState()
+    expect(afterRootDel.lineage['leaf']).toBeUndefined()
+    expect(afterRootDel.detachedIds).toContain('leaf')
   })
 })

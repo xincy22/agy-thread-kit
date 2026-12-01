@@ -30,6 +30,8 @@ export function createRpcClient(win: Window): RpcClient {
     clearTimeout(entry.timer)
     entry.resolve(response)
   }
+  // 供守护进程在 CDP 事件乱序时通过顶层 Runtime.evaluate 自愈核验请求确由顶层主 frame 发起
+  w.__agyThreadKitHasPendingRpc = (id: string): boolean => typeof id === 'string' && pending.has(id)
 
   async function call<T = unknown>(
     action: RpcAction,
@@ -44,11 +46,12 @@ export function createRpcClient(win: Window): RpcClient {
     }
 
     const id = `atk-${Date.now().toString(36)}-${seq++}`
+    const timeoutMs = action === 'forkAtTurn' ? 25_000 : 15_000
     return new Promise<RpcResponse<T>>((resolve) => {
       const timer = setTimeout(() => {
         pending.delete(id)
         resolve({ ok: false, error: `RPC timeout (${action})` })
-      }, 15_000)
+      }, timeoutMs)
 
       pending.set(id, {
         resolve: resolve as (res: RpcResponse) => void,
@@ -79,6 +82,7 @@ export function createRpcClient(win: Window): RpcClient {
     }
     pending.clear()
     delete w.__agyThreadKitResolveRpc
+    delete w.__agyThreadKitHasPendingRpc
   }
 
   return { call, setTransport, destroy }
