@@ -2,6 +2,7 @@ import { DEFAULT_SETTINGS } from '../core/settings.ts'
 import type { ClientStateSnapshot } from '../core/types.ts'
 import { createPopoverManager } from './components/popover.ts'
 import { createToastController } from './components/toast.ts'
+import { createTooltipController } from './components/tooltip.ts'
 import { breadcrumbBarFeature } from './features/breadcrumb-bar.ts'
 import { sidebarTreeFeature } from './features/sidebar-tree.ts'
 import { turnBookmarksFeature } from './features/turn-bookmarks.ts'
@@ -70,6 +71,7 @@ export function mountThreadKitRuntime(
   const host = createHostBridge(doc, win)
   const rpc = createRpcClient(win)
   const toast = createToastController(doc)
+  const tooltips = createTooltipController(doc, win)
   const popovers = createPopoverManager(doc, win)
 
   const ctx: UiContext = {
@@ -90,6 +92,7 @@ export function mountThreadKitRuntime(
 
   function sync(): void {
     if (destroyed) return
+    tooltips.prune()
     const flags = state.settings.features
     for (const mod of FEATURES) {
       const enabled = flags[mod.id] !== false
@@ -154,6 +157,7 @@ export function mountThreadKitRuntime(
       }
     }
     mountedFeatures.clear()
+    tooltips.destroy()
     popovers.destroy()
     toast.destroy()
     rpc.destroy()

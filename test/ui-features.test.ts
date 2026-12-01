@@ -134,19 +134,58 @@ describe('ui/features end-to-end', () => {
     expect(forkBtns[0].getAttribute('data-atk-turn')).toBe('1')
     expect(forkBtns[1].getAttribute('data-atk-turn')).toBe('2')
 
-    // Hovering first historical fork button triggers zero-shift hairline & tooltip (no extra .atk-cut-line row)
+    // Hovering first historical fork button triggers zero-shift inline split track, turn target halo, and Portal tooltip
     forkBtns[0].dispatchEvent(new happyWin.Event('mouseenter') as unknown as Event)
     const firstBar = forkBtns[0].parentElement!
+    const firstResp = firstBar.parentElement!
     expect(firstBar.getAttribute('data-atk-fork-hover')).toBe('1')
+    expect(firstResp.getAttribute('data-atk-fork-target')).toBe('1')
+    expect(firstBar.querySelector('.atk-fork-track-label')?.textContent).toContain('1')
     expect(forkBtns[0].getAttribute('data-atk-tip')).toContain('1')
+    expect(forkBtns[0].getAttribute('data-atk-tip-kbd')).toBe('Shift')
+    expect(forkBtns[0].getAttribute('data-atk-tip-sub')).toBeTruthy()
     expect(forkBtns[0].getAttribute('title')).toBeNull()
     expect(doc.querySelectorAll('.atk-cut-line')).toHaveLength(0)
 
+    // Keyboard focus surfaces the delegated Portal tooltip with styled Shift kbd badge; pointerdown dismisses it
+    forkBtns[0].dispatchEvent(new happyWin.FocusEvent('focusin', { bubbles: true }) as unknown as Event)
+    const tipEl = doc.querySelector('.atk-tooltip')
+    expect(tipEl?.querySelector('.atk-tooltip-main')?.textContent).toContain('1')
+    expect(tipEl?.querySelector('.atk-kbd')?.textContent).toBe('Shift')
+    doc.dispatchEvent(new happyWin.Event('pointerdown', { bubbles: true }) as unknown as Event)
+    expect(doc.querySelector('.atk-tooltip')).toBeNull()
+
     forkBtns[0].dispatchEvent(new happyWin.Event('mouseleave') as unknown as Event)
     expect(firstBar.getAttribute('data-atk-fork-hover')).toBeNull()
+    expect(firstResp.getAttribute('data-atk-fork-target')).toBeNull()
+
+    // Disabling turnFork leaves turnBookmarks mounted and cleans up fork tracks/attributes
+    runtime.applyState({
+      ...state,
+      settings: {
+        ...state.settings,
+        features: { ...state.settings.features, turnFork: false },
+      },
+    })
+    expect(doc.querySelectorAll('.atk-turn-fork-btn')).toHaveLength(0)
+    expect(doc.querySelectorAll('.atk-fork-track')).toHaveLength(0)
+    expect(doc.querySelectorAll('[data-atk-fork-target]')).toHaveLength(0)
+    expect(doc.querySelectorAll('.atk-bookmark-btn')).toHaveLength(2)
+
+    // Re-enable turnFork cleanly and restore fork button order before clicking
+    runtime.applyState({
+      ...state,
+      settings: {
+        ...state.settings,
+        features: { ...state.settings.features, turnFork: true },
+      },
+    })
+    const restoredForkBtns = doc.querySelectorAll('.atk-turn-fork-btn')
+    expect(restoredForkBtns).toHaveLength(2)
+    expect(restoredForkBtns[0].previousElementSibling?.classList.contains('atk-fork-track')).toBe(true)
 
     // Clicking first historical fork button forks from turn 1 and navigates
-    ;(forkBtns[0] as HTMLButtonElement).click()
+    ;(restoredForkBtns[0] as HTMLButtonElement).click()
     await new Promise((r) => setTimeout(r, 10))
     expect(calls.some((c) => c.action === 'forkAtTurn' && c.params.turnIndex === 1)).toBe(true)
     expect(navigatedTo).toEqual(['conv-new-fork'])

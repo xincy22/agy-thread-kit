@@ -33,7 +33,7 @@ L2  src/ui/            注入到桌面端渲染进程的前端 UI
 | `src/daemon/main.ts` | 守护进程主循环（端口发现、主 frame 校验绑定、禁用自动卸载） |
 | `src/ui/selectors.ts` | **集中式弹性宿主选择器表**（宿主 DOM 改版只需改这一处） |
 | `src/ui/host-bridge.ts` | 只读适配 React Fiber Store / Router 与 `markOwned` 共存隔离标记 |
-| `src/ui/components/` | `slots.ts`（共享插槽）、`toast.ts`、`popover.ts` |
+| `src/ui/components/` | `slots.ts`（共享插槽）、`toast.ts`、`tooltip.ts`、`popover.ts` |
 | `src/ui/features/` | **独立功能模块（彼此零导入）** |
 
 ## 如何随时开关或删掉某个功能

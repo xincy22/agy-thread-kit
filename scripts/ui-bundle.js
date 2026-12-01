@@ -591,6 +591,232 @@
     };
   }
 
+  // src/ui/components/tooltip.ts
+  var TIP_SELECTOR = "[data-atk-tip]";
+  var OPEN_DELAY_MS = 150;
+  var WARM_DELAY_MS = 40;
+  var WARM_WINDOW_MS = 260;
+  function findTipAnchor(target) {
+    if (!target || typeof target !== "object") return null;
+    const el = target;
+    if (typeof el.closest !== "function") return null;
+    const anchor = el.closest(TIP_SELECTOR);
+    if (!isHtmlElement(anchor)) return null;
+    const tip = anchor.getAttribute("data-atk-tip");
+    return tip && tip.trim().length > 0 ? anchor : null;
+  }
+  function positionTooltip(panel, anchorEl, arrowEl, win) {
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = win.innerWidth || 1280;
+    const vh = win.innerHeight || 800;
+    const pw = panel.offsetWidth || 180;
+    const ph = panel.offsetHeight || 40;
+    const gap = 8;
+    if (rect.width === 0 && rect.height === 0) {
+      panel.setAttribute("data-side", "top");
+      panel.style.left = "16px";
+      panel.style.top = "16px";
+      arrowEl.style.left = "24px";
+      return;
+    }
+    let side = anchorEl.getAttribute("data-atk-tip-pos") === "bottom" ? "bottom" : "top";
+    if (side === "top" && rect.top - ph - gap < 8 && rect.bottom + ph + gap <= vh - 8) {
+      side = "bottom";
+    } else if (side === "bottom" && rect.bottom + ph + gap > vh - 8 && rect.top - ph - gap >= 8) {
+      side = "top";
+    }
+    const rawTop = side === "top" ? rect.top - ph - gap : rect.bottom + gap;
+    const top = Math.min(Math.max(8, rawTop), Math.max(8, vh - ph - 8));
+    const centerX = rect.left + rect.width / 2;
+    const align = anchorEl.getAttribute("data-atk-tip-align");
+    const rawLeft = align === "end" ? rect.right - pw : centerX - pw / 2;
+    const left = Math.min(Math.max(8, rawLeft), Math.max(8, vw - pw - 8));
+    const arrowX = Math.min(Math.max(12, centerX - left), Math.max(12, pw - 12));
+    panel.setAttribute("data-side", side);
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+    arrowEl.style.left = `${Math.round(arrowX)}px`;
+  }
+  function createTooltipController(doc, win) {
+    let activeEl = null;
+    let activeAnchor = null;
+    let pendingAnchor = null;
+    let showTimer = null;
+    let lastClosedAt = 0;
+    let recentPointerDown = false;
+    let pointerResetTimer = null;
+    function clearTimer() {
+      if (showTimer !== null) {
+        clearTimeout(showTimer);
+        showTimer = null;
+      }
+      pendingAnchor = null;
+    }
+    function hide() {
+      clearTimer();
+      if (activeEl) {
+        activeEl.remove();
+        activeEl = null;
+        lastClosedAt = Date.now();
+      }
+      activeAnchor = null;
+    }
+    function renderFor(anchorEl) {
+      if (!anchorEl.isConnected) {
+        hide();
+        return;
+      }
+      const text = anchorEl.getAttribute("data-atk-tip")?.trim();
+      if (!text) {
+        hide();
+        return;
+      }
+      const portal = ensurePortal(doc);
+      if (!portal) return;
+      clearTimer();
+      activeEl?.remove();
+      activeEl = null;
+      const panel = markOwned(doc.createElement("div"));
+      panel.className = "atk-tooltip";
+      panel.setAttribute("role", "tooltip");
+      const main = doc.createElement("div");
+      main.className = "atk-tooltip-main";
+      main.textContent = text;
+      panel.appendChild(main);
+      const kbdText = anchorEl.getAttribute("data-atk-tip-kbd")?.trim();
+      const subText = anchorEl.getAttribute("data-atk-tip-sub")?.trim();
+      if (kbdText || subText) {
+        const hint = doc.createElement("div");
+        hint.className = "atk-tooltip-hint";
+        if (kbdText) {
+          const kbd = doc.createElement("kbd");
+          kbd.className = "atk-kbd";
+          kbd.textContent = kbdText;
+          hint.appendChild(kbd);
+        }
+        if (subText) {
+          const sub = doc.createElement("span");
+          sub.textContent = subText;
+          hint.appendChild(sub);
+        }
+        panel.appendChild(hint);
+      }
+      const arrow = doc.createElement("span");
+      arrow.className = "atk-tooltip-arrow";
+      arrow.setAttribute("aria-hidden", "true");
+      panel.appendChild(arrow);
+      portal.appendChild(panel);
+      positionTooltip(panel, anchorEl, arrow, win);
+      activeEl = panel;
+      activeAnchor = anchorEl;
+    }
+    function scheduleShow(anchorEl, immediate = false) {
+      if (activeAnchor === anchorEl && activeEl?.isConnected) {
+        renderFor(anchorEl);
+        return;
+      }
+      clearTimer();
+      const warm = Date.now() - lastClosedAt < WARM_WINDOW_MS;
+      const delay = immediate ? 0 : warm ? WARM_DELAY_MS : OPEN_DELAY_MS;
+      if (delay === 0) {
+        renderFor(anchorEl);
+        return;
+      }
+      pendingAnchor = anchorEl;
+      showTimer = setTimeout(() => {
+        showTimer = null;
+        const target = pendingAnchor;
+        pendingAnchor = null;
+        if (target) renderFor(target);
+      }, delay);
+    }
+    const onMouseOver = (evt) => {
+      const anchor = findTipAnchor(evt.target);
+      if (!anchor) return;
+      if (anchor === activeAnchor || anchor === pendingAnchor) return;
+      scheduleShow(anchor, false);
+    };
+    const onMouseOut = (evt) => {
+      const anchor = findTipAnchor(evt.target);
+      if (!anchor) return;
+      const related = evt.relatedTarget;
+      if (related && anchor.contains(related)) return;
+      if (pendingAnchor === anchor) {
+        clearTimer();
+      }
+      if (activeAnchor === anchor) {
+        hide();
+      }
+    };
+    const onFocusIn = (evt) => {
+      if (recentPointerDown) return;
+      const anchor = findTipAnchor(evt.target);
+      if (!anchor) return;
+      scheduleShow(anchor, true);
+    };
+    const onFocusOut = (evt) => {
+      const anchor = findTipAnchor(evt.target);
+      if (!anchor) return;
+      const related = evt.relatedTarget;
+      if (related && anchor.contains(related)) return;
+      if (pendingAnchor === anchor) clearTimer();
+      if (activeAnchor === anchor) hide();
+    };
+    const onPointerDown = () => {
+      recentPointerDown = true;
+      if (pointerResetTimer !== null) clearTimeout(pointerResetTimer);
+      pointerResetTimer = setTimeout(() => {
+        pointerResetTimer = null;
+        recentPointerDown = false;
+      }, 300);
+      hide();
+    };
+    const onKeyDown = (evt) => {
+      const ke = evt;
+      if (ke.key === "Tab") {
+        recentPointerDown = false;
+      } else if (ke.key === "Escape") {
+        hide();
+      }
+    };
+    const onScrollOrResize = () => {
+      hide();
+    };
+    doc.addEventListener("mouseover", onMouseOver, true);
+    doc.addEventListener("mouseout", onMouseOut, true);
+    doc.addEventListener("focusin", onFocusIn, true);
+    doc.addEventListener("focusout", onFocusOut, true);
+    doc.addEventListener("pointerdown", onPointerDown, true);
+    doc.addEventListener("keydown", onKeyDown, true);
+    doc.addEventListener("scroll", onScrollOrResize, true);
+    win.addEventListener("blur", onScrollOrResize);
+    win.addEventListener("resize", onScrollOrResize);
+    function prune() {
+      if (activeAnchor && !activeAnchor.isConnected) {
+        hide();
+      } else if (pendingAnchor && !pendingAnchor.isConnected) {
+        clearTimer();
+      }
+    }
+    function destroy() {
+      if (pointerResetTimer !== null) {
+        clearTimeout(pointerResetTimer);
+        pointerResetTimer = null;
+      }
+      hide();
+      doc.removeEventListener("mouseover", onMouseOver, true);
+      doc.removeEventListener("mouseout", onMouseOut, true);
+      doc.removeEventListener("focusin", onFocusIn, true);
+      doc.removeEventListener("focusout", onFocusOut, true);
+      doc.removeEventListener("pointerdown", onPointerDown, true);
+      doc.removeEventListener("keydown", onKeyDown, true);
+      doc.removeEventListener("scroll", onScrollOrResize, true);
+      win.removeEventListener("blur", onScrollOrResize);
+      win.removeEventListener("resize", onScrollOrResize);
+    }
+    return { hide, prune, destroy };
+  }
+
   // src/core/lineage-tree.ts
   var MAX_VISUAL_DEPTH = 4;
   function wouldCreateCycle(childId, candidateParentId, parentById) {
@@ -799,6 +1025,10 @@
       { tag: "circle", attrs: { cx: "18", cy: "6", r: "3" } },
       { tag: "path", attrs: { d: "M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9" } },
       { tag: "path", attrs: { d: "M12 12v3" } }
+    ],
+    splitElbow: [
+      { tag: "circle", attrs: { cx: "6", cy: "5.5", r: "2", fill: "currentColor", stroke: "none" } },
+      { tag: "path", attrs: { d: "M6 7.5v5.5a5 5 0 0 0 5 5h8" } }
     ],
     chevronRight: [{ tag: "polyline", attrs: { points: "9 6 15 12 9 18" } }],
     bookmark: [
@@ -1138,7 +1368,8 @@
     const moreBtn = markOwned(ctx.doc.createElement("button"));
     moreBtn.type = "button";
     moreBtn.className = "atk-tree-icon-btn";
-    moreBtn.setAttribute("aria-label", strings.rename);
+    moreBtn.setAttribute("aria-label", strings.moreActions);
+    moreBtn.setAttribute("data-atk-tip", strings.moreActions);
     moreBtn.appendChild(createIcon(ctx.doc, "more", 13));
     moreBtn.addEventListener("click", (evt) => {
       evt.stopPropagation();
@@ -1300,6 +1531,7 @@
       btn.type = "button";
       btn.className = "atk-tree-tool-btn";
       btn.setAttribute("data-atk-tip", tip);
+      btn.setAttribute("data-atk-tip-pos", "bottom");
       btn.setAttribute("aria-label", tip);
       btn.appendChild(createIcon(ctx.doc, iconName, 12));
       btn.addEventListener("click", async (evt) => {
@@ -1590,12 +1822,14 @@
         }
         const bm = bookmarkedTurns.get(turnIndex);
         const isSaved = Boolean(bm);
-        const tip = isSaved && bm ? `${bm.label} \u2014 ${strings.bookmarkRemove}` : strings.bookmarkTooltip;
+        const tip = isSaved && bm ? `${bm.label} \xB7 ${strings.bookmarkRemove}` : strings.bookmarkTooltip;
         btn.setAttribute("data-atk-turn", String(turnIndex));
         btn.classList.toggle("is-active", isSaved);
         btn.setAttribute("aria-pressed", String(isSaved));
         btn.setAttribute("data-atk-tip", tip);
-        btn.setAttribute("aria-label", tip);
+        btn.setAttribute("data-atk-tip-kbd", "Shift");
+        btn.setAttribute("data-atk-tip-sub", strings.bookmarkTipSub);
+        btn.setAttribute("aria-label", `${tip} (${strings.bookmarkTipSub})`);
         btn.removeAttribute("title");
         const curKind = btn.getAttribute("data-atk-icon");
         const wantKind = isSaved ? "bookmarkFilled" : "bookmark";
@@ -1648,13 +1882,36 @@
 
   // src/ui/features/turn-fork.ts
   var FORK_BTN_CLASS = "atk-turn-fork-btn";
+  var FORK_TRACK_CLASS = "atk-fork-track";
   var HOVER_ATTR = "data-atk-fork-hover";
-  function setBarForkHover(bar, active) {
+  var TARGET_ATTR = "data-atk-fork-target";
+  function setForkHoverPreview(responseEl, bar, active) {
     if (active) {
       bar.setAttribute(HOVER_ATTR, "1");
+      responseEl.setAttribute(TARGET_ATTR, "1");
     } else {
       bar.removeAttribute(HOVER_ATTR);
+      responseEl.removeAttribute(TARGET_ATTR);
     }
+  }
+  function ensureForkTrack(doc, bar) {
+    let track = findDirectChildByClass(bar, FORK_TRACK_CLASS);
+    if (!track) {
+      track = markOwned(doc.createElement("div"));
+      track.className = FORK_TRACK_CLASS;
+      track.setAttribute("aria-hidden", "true");
+      const pill = doc.createElement("span");
+      pill.className = "atk-fork-track-pill";
+      pill.appendChild(createIcon(doc, "splitElbow", 12));
+      const labelEl = doc.createElement("span");
+      labelEl.className = "atk-fork-track-label";
+      pill.appendChild(labelEl);
+      const line = doc.createElement("span");
+      line.className = "atk-fork-track-line";
+      track.append(pill, line);
+      bar.prepend(track);
+    }
+    return track;
   }
   async function performFork(ctx, btn, turnIndex, askCustomTitle) {
     const activeId = ctx.host.getActiveConversationId();
@@ -1706,7 +1963,7 @@
       if (!convView) return;
       const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
       const strings = ctx.getStrings();
-      const showHairline = ctx.getState().settings.showHoverCutLine;
+      const showHoverGuide = ctx.getState().settings.showHoverCutLine;
       for (let i = 0; i < responses.length; i++) {
         const responseEl = responses[i];
         const turnIndex = i + 1;
@@ -1714,14 +1971,20 @@
         const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc);
         const existingBtn = responseEl.querySelector(`.${FORK_BTN_CLASS}`);
         if (streaming) {
-          const parentBar = existingBtn?.parentElement;
+          const parentBar = existingBtn?.closest(".atk-turn-bar");
           existingBtn?.remove();
-          if (parentBar) setBarForkHover(parentBar, false);
+          if (parentBar) {
+            findDirectChildByClass(parentBar, FORK_TRACK_CLASS)?.remove();
+            setForkHoverPreview(responseEl, parentBar, false);
+          } else {
+            responseEl.removeAttribute(TARGET_ATTR);
+          }
           pruneEmptyTurnActionBar(responseEl);
           continue;
         }
         const bar = ensureTurnActionBar(ctx.doc, responseEl);
-        let btn = bar.querySelector(`.${FORK_BTN_CLASS}`);
+        const track = ensureForkTrack(ctx.doc, bar);
+        let btn = findDirectChildByClass(bar, FORK_BTN_CLASS);
         if (!btn) {
           btn = markOwned(ctx.doc.createElement("button"));
           btn.type = "button";
@@ -1731,37 +1994,59 @@
           label.className = "atk-fork-btn-label";
           btn.append(icon, label);
           btn.addEventListener("mouseenter", () => {
-            if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true);
+            if (ctx.getState().settings.showHoverCutLine) {
+              setForkHoverPreview(responseEl, bar, true);
+            }
           });
-          btn.addEventListener("mouseleave", () => setBarForkHover(bar, false));
+          btn.addEventListener("mouseleave", () => setForkHoverPreview(responseEl, bar, false));
           btn.addEventListener("focus", () => {
-            if (ctx.getState().settings.showHoverCutLine) setBarForkHover(bar, true);
+            if (ctx.getState().settings.showHoverCutLine) {
+              setForkHoverPreview(responseEl, bar, true);
+            }
           });
-          btn.addEventListener("blur", () => setBarForkHover(bar, false));
+          btn.addEventListener("blur", () => setForkHoverPreview(responseEl, bar, false));
           btn.addEventListener("click", (evt) => {
             evt.stopPropagation();
             const t = Number(btn?.getAttribute("data-atk-turn") || "1");
             void performFork(ctx, btn, t, evt.shiftKey);
           });
-          bar.prepend(btn);
+        }
+        if (bar.firstElementChild !== track) {
+          bar.prepend(track);
+        }
+        if (track.nextElementSibling !== btn) {
+          track.after(btn);
+        }
+        const trackLabel = track.querySelector(".atk-fork-track-label");
+        const wantTrackHint = strings.forkTrackHint(turnIndex);
+        if (trackLabel && trackLabel.textContent !== wantTrackHint) {
+          trackLabel.textContent = wantTrackHint;
         }
         const tip = strings.forkTip(turnIndex);
         btn.setAttribute("data-atk-turn", String(turnIndex));
         btn.setAttribute("data-atk-tip", tip);
-        btn.setAttribute("aria-label", tip);
+        btn.setAttribute("data-atk-tip-kbd", "Shift");
+        btn.setAttribute("data-atk-tip-sub", strings.forkTipSub);
+        btn.setAttribute("aria-label", `${tip} (${strings.forkTipSub})`);
         btn.removeAttribute("title");
         const labelSpan = btn.querySelector(".atk-fork-btn-label");
         if (labelSpan && labelSpan.textContent !== strings.forkBtn) {
           labelSpan.textContent = strings.forkBtn;
         }
-        if (!showHairline) {
-          setBarForkHover(bar, false);
+        if (!showHoverGuide) {
+          setForkHoverPreview(responseEl, bar, false);
         }
       }
     },
     unmount(ctx) {
+      for (const el of ctx.doc.querySelectorAll(`[${TARGET_ATTR}]`)) {
+        el.removeAttribute(TARGET_ATTR);
+      }
       for (const bar of ctx.doc.querySelectorAll(`[${HOVER_ATTR}]`)) {
         bar.removeAttribute(HOVER_ATTR);
+      }
+      for (const track of ctx.doc.querySelectorAll(`.${FORK_TRACK_CLASS}`)) {
+        track.remove();
       }
       for (const btn of ctx.doc.querySelectorAll(`.${FORK_BTN_CLASS}`)) {
         const responseEl = btn.closest(".atk-turn-bar")?.parentElement;
@@ -1774,7 +2059,9 @@
   // src/ui/i18n.ts
   var ZH_STRINGS = {
     forkBtn: "\u5206\u53C9",
-    forkTip: (turn) => `\u4ECE\u7B2C ${turn} \u8F6E\u5206\u53C9 \xB7 Shift \u81EA\u5B9A\u4E49\u540D\u79F0`,
+    forkTip: (turn) => `\u4ECE\u7B2C ${turn} \u8F6E\u521B\u5EFA\u5206\u652F`,
+    forkTipSub: "+ \u70B9\u51FB\u81EA\u5B9A\u4E49\u540D\u79F0",
+    forkTrackHint: (turn) => turn <= 1 ? "\u7EE7\u627F\u7B2C 1 \u8F6E \xB7 \u5728\u6B64\u5206\u53C9" : `\u7EE7\u627F 1\u2013${turn} \u8F6E \xB7 \u5728\u6B64\u5206\u53C9`,
     forking: "\u6B63\u5728\u5206\u53C9...",
     forkSuccess: (title, turn) => `\u5DF2\u4ECE\u7B2C ${turn} \u8F6E\u5206\u53C9\u51FA\u300C${title}\u300D`,
     forkFailed: (err) => `\u5206\u53C9\u5931\u8D25\uFF1A${err}`,
@@ -1784,7 +2071,8 @@
     cancel: "\u53D6\u6D88",
     bookmarkAdd: "\u6536\u85CF\u672C\u8F6E",
     bookmarkRemove: "\u53D6\u6D88\u6536\u85CF",
-    bookmarkTooltip: "\u6536\u85CF\u6B64\u56DE\u590D \xB7 Shift \u52A0\u5907\u6CE8",
+    bookmarkTooltip: "\u6536\u85CF\u6B64\u56DE\u590D",
+    bookmarkTipSub: "+ \u70B9\u51FB\u6DFB\u52A0\u5907\u6CE8",
     bookmarkCustomTitle: "\u7F16\u8F91\u8F6E\u6B21\u4E66\u7B7E\u5907\u6CE8",
     bookmarkCustomPlaceholder: "\u4F8B\u5982\uFF1A\u65B9\u6848\u5B9A\u7A3F / \u6027\u80FD\u57FA\u51C6...",
     bookmarkPill: (count) => `${count} \u5904\u4E66\u7B7E`,
@@ -1796,6 +2084,7 @@
     branchCountTitle: (count) => `\u5305\u542B ${count} \u4E2A\u5206\u652F`,
     runningDescendantTitle: "\u6298\u53E0\u7684\u5B50\u5206\u652F\u6B63\u5728\u8FD0\u884C",
     rename: "\u91CD\u547D\u540D",
+    moreActions: "\u5206\u652F\u64CD\u4F5C",
     renameTitle: "\u91CD\u547D\u540D\u5206\u652F",
     renamePlaceholder: "\u8F93\u5165\u65B0\u7684\u4F1A\u8BDD\u6807\u9898...",
     detach: "\u8131\u79BB\u7236\u8282\u70B9",
@@ -1811,7 +2100,9 @@
   };
   var EN_STRINGS = {
     forkBtn: "Fork",
-    forkTip: (turn) => `Fork from Turn #${turn} \xB7 Shift to name`,
+    forkTip: (turn) => `Fork from Turn #${turn}`,
+    forkTipSub: "+ Click to name branch",
+    forkTrackHint: (turn) => turn <= 1 ? "Keep #1 \xB7 Split here" : `Keep #1\u2013${turn} \xB7 Split here`,
     forking: "Forking...",
     forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
     forkFailed: (err) => `Fork failed: ${err}`,
@@ -1821,7 +2112,8 @@
     cancel: "Cancel",
     bookmarkAdd: "Bookmark",
     bookmarkRemove: "Remove bookmark",
-    bookmarkTooltip: "Bookmark reply \xB7 Shift to label",
+    bookmarkTooltip: "Bookmark reply",
+    bookmarkTipSub: "+ Click to label",
     bookmarkCustomTitle: "Bookmark Label",
     bookmarkCustomPlaceholder: "e.g., Final design / Benchmark...",
     bookmarkPill: (count) => `${count} bookmark${count > 1 ? "s" : ""}`,
@@ -1833,6 +2125,7 @@
     branchCountTitle: (count) => `${count} nested branch(es)`,
     runningDescendantTitle: "A collapsed child branch is running",
     rename: "Rename",
+    moreActions: "Branch actions",
     renameTitle: "Rename Branch",
     renamePlaceholder: "Enter conversation title...",
     detach: "Detach from parent",
@@ -1927,112 +2220,198 @@
   vertical-align: middle;
 }
 
-/* \u2500\u2500 0. \u7EDF\u4E00\u8F7B\u91CF\u60AC\u6D6E\u63D0\u793A\u6C14\u6CE1\uFF08\u66FF\u4EE3\u539F\u751F\u767D\u5E95 title\uFF0C\u7EDD\u4E0D\u6324\u5360\u5E03\u5C40\uFF09 \u2500\u2500 */
-.atk-action-btn[data-atk-tip],
-.atk-tree-tool-btn[data-atk-tip],
-.atk-tree-icon-btn[data-atk-tip] {
-  position: relative;
-}
-
-.atk-action-btn[data-atk-tip]::after,
-.atk-tree-tool-btn[data-atk-tip]::after,
-.atk-tree-icon-btn[data-atk-tip]::after {
-  content: attr(data-atk-tip);
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 6px);
-  padding: 4px 8px;
-  border-radius: 7px;
-  background: var(--card, #1a1f29);
-  color: var(--foreground, #eef2f7);
-  border: 1px solid var(--border, rgba(148, 163, 184, 0.24));
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.34);
-  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.3;
-  white-space: nowrap;
-  opacity: 0;
-  transform: translateY(2px);
+/* \u2500\u2500 0. \u5168\u5C40 Portal \u60AC\u6D6E\u63D0\u793A\uFF08\u7EDD\u4E0D\u88AB\u6EDA\u52A8\u5BB9\u5668\u88C1\u5207\uFF0C\u652F\u6301\u952E\u5E3D\u63D0\u793A\uFF09 \u2500\u2500 */
+.atk-tooltip {
+  --atk-tip-bg: color-mix(in srgb, var(--card, #181c24) 95%, var(--background, #0f1116));
+  --atk-tip-border: color-mix(in srgb, var(--border, rgba(148, 163, 184, 0.24)) 130%, transparent);
+  position: fixed;
   pointer-events: none;
-  z-index: 2147483630;
-  transition: opacity 110ms ease, transform 110ms ease;
+  z-index: 2147483642;
+  max-width: 260px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--atk-tip-bg);
+  color: var(--foreground, #eef2f7);
+  border: 1px solid var(--atk-tip-border);
+  box-shadow:
+    0 10px 26px color-mix(in srgb, #000000 32%, transparent),
+    0 1px 2px color-mix(in srgb, #000000 16%, transparent);
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11.5px;
+  line-height: 1.35;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  animation: atk-tip-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  transform-origin: center bottom;
 }
 
-/* \u4FA7\u680F\u9876\u90E8\u6309\u94AE\u7684\u63D0\u793A\u5411\u4E0B\u5C55\u5F00\uFF0C\u907F\u514D\u88AB\u4FA7\u680F\u9876\u8FB9\u88C1\u5207 */
-.atk-tree-tool-btn[data-atk-tip]::after {
-  bottom: auto;
-  top: calc(100% + 6px);
-  transform: translateY(-2px);
+.atk-tooltip[data-side="bottom"] {
+  transform-origin: center top;
 }
 
-.atk-action-btn[data-atk-tip]:hover::after,
-.atk-action-btn[data-atk-tip]:focus-visible::after,
-.atk-tree-tool-btn[data-atk-tip]:hover::after,
-.atk-tree-tool-btn[data-atk-tip]:focus-visible::after,
-.atk-tree-icon-btn[data-atk-tip]:hover::after,
-.atk-tree-icon-btn[data-atk-tip]:focus-visible::after {
-  opacity: 1;
-  transform: translateY(0);
+@keyframes atk-tip-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
-/* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u96F6\u4F4D\u79FB\u60AC\u505C\u53CD\u9988 \u2500\u2500 */
+.atk-tooltip-main {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.atk-tooltip-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--muted-foreground, #94a3b8);
+  white-space: nowrap;
+}
+
+.atk-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--foreground, #e5e7eb) 18%, transparent);
+  border-bottom-width: 1.5px;
+  background: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);
+  color: var(--foreground, #eef2f7);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.atk-tooltip-arrow {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  background: var(--atk-tip-bg);
+  border-right: 1px solid var(--atk-tip-border);
+  border-bottom: 1px solid var(--atk-tip-border);
+  transform: translateX(-50%) rotate(45deg);
+  pointer-events: none;
+}
+
+.atk-tooltip[data-side="top"] .atk-tooltip-arrow {
+  bottom: -4px;
+}
+
+.atk-tooltip[data-side="bottom"] .atk-tooltip-arrow {
+  top: -4px;
+  transform: translateX(-50%) rotate(225deg);
+}
+
+/* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u96F6\u4F4D\u79FB\u5206\u53C9\u60AC\u505C\u9884\u89C8 \u2500\u2500 */
+[data-testid="agent-response"] {
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+[data-testid="agent-response"][data-atk-fork-target="1"] {
+  background-color: color-mix(in srgb, var(--primary, #4f7df3) 4%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary, #4f7df3) 18%, transparent);
+  border-radius: 10px;
+}
+
 .atk-turn-bar {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
-  min-height: 24px;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-height: 26px;
   margin-top: 4px;
-  padding: 2px 4px 4px;
-  opacity: 0.72;
-  transition: opacity 140ms ease;
+  padding: 2px 2px 1px;
+  opacity: 0.56;
+  transition: opacity 150ms ease;
 }
 
 [data-testid="agent-response"]:hover > .atk-turn-bar,
 [data-testid="agent-response"]:focus-within > .atk-turn-bar,
 .atk-turn-bar:hover,
 .atk-turn-bar:focus-within,
+.atk-turn-bar[data-atk-fork-hover="1"],
 [data-testid="agent-response"]:last-of-type > .atk-turn-bar {
   opacity: 1;
 }
 
-/* \u60AC\u505C\u5206\u53C9\u6309\u94AE\u65F6\u5E95\u7F18\u6D6E\u73B0 1px \u6E10\u53D8\u5FAE\u7EC6\u7EBF\uFF0C\u7EDD\u5BF9\u5B9A\u4F4D\u96F6\u5E03\u5C40\u6296\u52A8 */
-.atk-turn-bar::after {
-  content: '';
-  position: absolute;
-  left: 4px;
-  right: 4px;
-  bottom: 0;
-  height: 1px;
-  pointer-events: none;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--primary, #4f7df3) 55%, transparent) 30%,
-    color-mix(in srgb, var(--primary, #4f7df3) 80%, transparent) 85%,
-    transparent
-  );
+/* \u540C\u6392\u5DE6\u4FA7\u7A7A\u767D\u8F68\u9053\u6ED1\u5165\u7EE7\u627F\u8F6E\u6B21\u4E0E\u5206\u652F\u5207\u70B9\u6307\u793A\uFF0C\u7EDD\u5BF9\u96F6\u5782\u76F4\u4F4D\u79FB */
+.atk-fork-track {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
   opacity: 0;
-  transform: scaleX(0.92);
-  transform-origin: right center;
-  transition: opacity 140ms ease, transform 160ms ease;
+  transform: translateX(-4px);
+  pointer-events: none;
+  transition:
+    opacity 150ms ease,
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.atk-turn-bar[data-atk-fork-hover="1"]::after {
+.atk-turn-bar[data-atk-fork-hover="1"] > .atk-fork-track {
   opacity: 1;
-  transform: scaleX(1);
+  transform: translateX(0);
+}
+
+.atk-fork-track-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--primary, #4f7df3) 22%, transparent);
+  background: color-mix(in srgb, var(--primary, #4f7df3) 8%, transparent);
+  color: color-mix(in srgb, var(--primary, #6b93ff) 86%, var(--foreground, #eef2f7));
+  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.atk-fork-track-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atk-fork-track-line {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 1px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--primary, #4f7df3) 24%, transparent),
+    color-mix(in srgb, var(--primary, #4f7df3) 56%, transparent)
+  );
 }
 
 .atk-action-btn {
   appearance: none;
+  flex-shrink: 0;
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted-foreground, #8e95a2);
   height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
+  padding: 0 8px;
+  border-radius: 7px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2042,7 +2421,11 @@
   line-height: 1;
   cursor: pointer;
   user-select: none;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease,
+    box-shadow 120ms ease;
 }
 
 .atk-action-btn:hover {
@@ -2055,6 +2438,7 @@
   background: color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent);
   border-color: color-mix(in srgb, var(--primary, #4f7df3) 34%, transparent);
   color: var(--primary, #6b93ff);
+  box-shadow: 0 1px 6px color-mix(in srgb, var(--primary, #4f7df3) 14%, transparent);
 }
 
 .atk-action-btn:focus-visible {
@@ -2733,14 +3117,14 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .atk-tooltip,
+  .atk-fork-track,
+  .atk-turn-bar,
+  [data-testid="agent-response"],
   .atk-tree-children,
   .atk-tree-chevron,
   .atk-running-dot,
-  .atk-turn-flash,
-  .atk-turn-bar::after,
-  .atk-action-btn[data-atk-tip]::after,
-  .atk-tree-tool-btn[data-atk-tip]::after,
-  .atk-tree-icon-btn[data-atk-tip]::after {
+  .atk-turn-flash {
     animation: none !important;
     transition: none !important;
   }
@@ -2786,6 +3170,7 @@
     const host = createHostBridge(doc, win);
     const rpc = createRpcClient(win);
     const toast = createToastController(doc);
+    const tooltips = createTooltipController(doc, win);
     const popovers = createPopoverManager(doc, win);
     const ctx = {
       doc,
@@ -2804,6 +3189,7 @@
     };
     function sync() {
       if (destroyed) return;
+      tooltips.prune();
       const flags = state.settings.features;
       for (const mod of FEATURES) {
         const enabled = flags[mod.id] !== false;
@@ -2857,6 +3243,7 @@
         }
       }
       mountedFeatures.clear();
+      tooltips.destroy();
       popovers.destroy();
       toast.destroy();
       rpc.destroy();

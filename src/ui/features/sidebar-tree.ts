@@ -196,7 +196,8 @@ function buildBranchRowElement(
   const moreBtn = markOwned(ctx.doc.createElement('button'))
   moreBtn.type = 'button'
   moreBtn.className = 'atk-tree-icon-btn'
-  moreBtn.setAttribute('aria-label', strings.rename)
+  moreBtn.setAttribute('aria-label', strings.moreActions)
+  moreBtn.setAttribute('data-atk-tip', strings.moreActions)
   moreBtn.appendChild(createIcon(ctx.doc, 'more', 13))
   moreBtn.addEventListener('click', (evt) => {
     evt.stopPropagation()
@@ -383,6 +384,7 @@ function createBulkToolbar(ctx: UiContext): HTMLElement {
     btn.type = 'button'
     btn.className = 'atk-tree-tool-btn'
     btn.setAttribute('data-atk-tip', tip)
+    btn.setAttribute('data-atk-tip-pos', 'bottom')
     btn.setAttribute('aria-label', tip)
     btn.appendChild(createIcon(ctx.doc, iconName, 12))
     btn.addEventListener('click', async (evt) => {

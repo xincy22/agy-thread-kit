@@ -2,6 +2,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg'
 
 export type IconName =
   | 'fork'
+  | 'splitElbow'
   | 'chevronRight'
   | 'bookmark'
   | 'bookmarkFilled'
@@ -25,6 +26,10 @@ const ICON_PATHS: Record<IconName, readonly PathSpec[]> = {
     { tag: 'circle', attrs: { cx: '18', cy: '6', r: '3' } },
     { tag: 'path', attrs: { d: 'M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9' } },
     { tag: 'path', attrs: { d: 'M12 12v3' } },
+  ],
+  splitElbow: [
+    { tag: 'circle', attrs: { cx: '6', cy: '5.5', r: '2', fill: 'currentColor', stroke: 'none' } },
+    { tag: 'path', attrs: { d: 'M6 7.5v5.5a5 5 0 0 0 5 5h8' } },
   ],
   chevronRight: [{ tag: 'polyline', attrs: { points: '9 6 15 12 9 18' } }],
   bookmark: [

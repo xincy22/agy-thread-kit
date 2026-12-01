@@ -3,6 +3,8 @@ export type UiLocale = 'zh-CN' | 'en'
 export interface UiStrings {
   readonly forkBtn: string
   readonly forkTip: (turn: number) => string
+  readonly forkTipSub: string
+  readonly forkTrackHint: (turn: number) => string
   readonly forking: string
   readonly forkSuccess: (title: string, turn: number) => string
   readonly forkFailed: (err: string) => string
@@ -13,6 +15,7 @@ export interface UiStrings {
   readonly bookmarkAdd: string
   readonly bookmarkRemove: string
   readonly bookmarkTooltip: string
+  readonly bookmarkTipSub: string
   readonly bookmarkCustomTitle: string
   readonly bookmarkCustomPlaceholder: string
   readonly bookmarkPill: (count: number) => string
@@ -24,6 +27,7 @@ export interface UiStrings {
   readonly branchCountTitle: (count: number) => string
   readonly runningDescendantTitle: string
   readonly rename: string
+  readonly moreActions: string
   readonly renameTitle: string
   readonly renamePlaceholder: string
   readonly detach: string
@@ -40,7 +44,9 @@ export interface UiStrings {
 
 const ZH_STRINGS: UiStrings = {
   forkBtn: '分叉',
-  forkTip: (turn) => `从第 ${turn} 轮分叉 · Shift 自定义名称`,
+  forkTip: (turn) => `从第 ${turn} 轮创建分支`,
+  forkTipSub: '+ 点击自定义名称',
+  forkTrackHint: (turn) => (turn <= 1 ? '继承第 1 轮 · 在此分叉' : `继承 1–${turn} 轮 · 在此分叉`),
   forking: '正在分叉...',
   forkSuccess: (title, turn) => `已从第 ${turn} 轮分叉出「${title}」`,
   forkFailed: (err) => `分叉失败：${err}`,
@@ -50,7 +56,8 @@ const ZH_STRINGS: UiStrings = {
   cancel: '取消',
   bookmarkAdd: '收藏本轮',
   bookmarkRemove: '取消收藏',
-  bookmarkTooltip: '收藏此回复 · Shift 加备注',
+  bookmarkTooltip: '收藏此回复',
+  bookmarkTipSub: '+ 点击添加备注',
   bookmarkCustomTitle: '编辑轮次书签备注',
   bookmarkCustomPlaceholder: '例如：方案定稿 / 性能基准...',
   bookmarkPill: (count) => `${count} 处书签`,
@@ -62,6 +69,7 @@ const ZH_STRINGS: UiStrings = {
   branchCountTitle: (count) => `包含 ${count} 个分支`,
   runningDescendantTitle: '折叠的子分支正在运行',
   rename: '重命名',
+  moreActions: '分支操作',
   renameTitle: '重命名分支',
   renamePlaceholder: '输入新的会话标题...',
   detach: '脱离父节点',
@@ -78,7 +86,9 @@ const ZH_STRINGS: UiStrings = {
 
 const EN_STRINGS: UiStrings = {
   forkBtn: 'Fork',
-  forkTip: (turn) => `Fork from Turn #${turn} · Shift to name`,
+  forkTip: (turn) => `Fork from Turn #${turn}`,
+  forkTipSub: '+ Click to name branch',
+  forkTrackHint: (turn) => (turn <= 1 ? 'Keep #1 · Split here' : `Keep #1–${turn} · Split here`),
   forking: 'Forking...',
   forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
   forkFailed: (err) => `Fork failed: ${err}`,
@@ -88,7 +98,8 @@ const EN_STRINGS: UiStrings = {
   cancel: 'Cancel',
   bookmarkAdd: 'Bookmark',
   bookmarkRemove: 'Remove bookmark',
-  bookmarkTooltip: 'Bookmark reply · Shift to label',
+  bookmarkTooltip: 'Bookmark reply',
+  bookmarkTipSub: '+ Click to label',
   bookmarkCustomTitle: 'Bookmark Label',
   bookmarkCustomPlaceholder: 'e.g., Final design / Benchmark...',
   bookmarkPill: (count) => `${count} bookmark${count > 1 ? 's' : ''}`,
@@ -100,6 +111,7 @@ const EN_STRINGS: UiStrings = {
   branchCountTitle: (count) => `${count} nested branch(es)`,
   runningDescendantTitle: 'A collapsed child branch is running',
   rename: 'Rename',
+  moreActions: 'Branch actions',
   renameTitle: 'Rename Branch',
   renamePlaceholder: 'Enter conversation title...',
   detach: 'Detach from parent',
