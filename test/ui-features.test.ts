@@ -264,12 +264,26 @@ describe('ui/features end-to-end', () => {
     ;(treeRows[0] as HTMLElement).click()
     expect(navigated).toEqual(['conv-b1'])
 
-    // Click chevron on native root row expands the tree individually
+    // Click chevron on native root row expands the tree individually while preserving DOM nodes for smooth CSS transitions
+    const rootChildrenBoxBefore = doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-root"]')!
+    const childChevBefore = doc.querySelector('.atk-tree-row[data-atk-tree-id="conv-b1"] .atk-tree-chevron') as HTMLButtonElement
+    const childChildrenBoxBefore = doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-b1"]')!
     const chevron = rootNativeRow.querySelector('.atk-tree-chevron') as HTMLButtonElement
     chevron.click()
     await new Promise((r) => setTimeout(r, 10))
     expect(state.collapsedIds).toEqual([])
-    expect(doc.querySelector('.atk-tree-children')?.getAttribute('data-collapsed')).toBe('false')
+    expect(doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-root"]')).toBe(rootChildrenBoxBefore)
+    expect(rootChildrenBoxBefore.getAttribute('data-collapsed')).toBe('false')
+
+    // Click chevron on nested child branch (conv-b1) collapses it in-place without recreating its chevron or children container
+    childChevBefore.click()
+    await new Promise((r) => setTimeout(r, 10))
+    expect(state.collapsedIds).toEqual(['conv-b1'])
+    expect(doc.querySelector('.atk-tree-row[data-atk-tree-id="conv-b1"] .atk-tree-chevron')).toBe(childChevBefore)
+    expect(doc.querySelector('.atk-tree-children[data-atk-parent-id="conv-b1"]')).toBe(childChildrenBoxBefore)
+    expect(childChevBefore.getAttribute('data-collapsed')).toBe('true')
+    expect(childChildrenBoxBefore.getAttribute('data-collapsed')).toBe('true')
+    expect(doc.querySelector('.atk-tree-row[data-atk-tree-id="conv-b1"] .atk-branch-badge')?.textContent).toContain('1')
 
     // Feature flag toggle: disabling turnBookmarks removes only its UI cleanly
     runtime.applyState({

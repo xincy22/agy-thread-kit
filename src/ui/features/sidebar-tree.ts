@@ -240,6 +240,48 @@ function openBranchMenu(ctx: UiContext, anchor: PopoverAnchor, node: TreeNode): 
   ])
 }
 
+function syncChildRowMeta(
+  doc: Document,
+  row: HTMLElement,
+  node: TreeNode,
+  strings: ReturnType<UiContext['getStrings']>,
+): void {
+  const hasChildren = node.children.length > 0
+  const showDot = node.conversation.running || (node.collapsed && node.hasRunningDescendant)
+  const showBadge = hasChildren && node.collapsed
+  let metaWrap = findDirectChildByClass(row, 'atk-tree-row-meta')
+
+  if (!showDot && !showBadge) {
+    metaWrap?.remove()
+    return
+  }
+
+  if (!metaWrap) {
+    metaWrap = doc.createElement('div')
+    metaWrap.className = 'atk-tree-row-meta'
+    const actions = findDirectChildByClass(row, 'atk-tree-row-actions')
+    if (actions) actions.before(metaWrap)
+    else row.appendChild(metaWrap)
+  }
+
+  metaWrap.replaceChildren()
+  if (showDot) {
+    const dot = doc.createElement('span')
+    dot.className = 'atk-running-dot'
+    if (node.collapsed && node.hasRunningDescendant) {
+      dot.title = strings.runningDescendantTitle
+    }
+    metaWrap.appendChild(dot)
+  }
+  if (showBadge) {
+    const badge = doc.createElement('span')
+    badge.className = 'atk-branch-badge'
+    badge.title = strings.branchCountTitle(node.descendantCount)
+    badge.textContent = `⑂ ${node.descendantCount}`
+    metaWrap.appendChild(badge)
+  }
+}
+
 function buildBranchRowElement(
   ctx: UiContext,
   node: TreeNode,
@@ -268,6 +310,7 @@ function buildBranchRowElement(
     const chev = markOwned(ctx.doc.createElement('button'))
     chev.type = 'button'
     chev.className = CHEVRON_CLASS
+    chev.setAttribute('data-atk-parent-id', cid)
     chev.setAttribute('data-collapsed', String(node.collapsed))
     chev.setAttribute('aria-expanded', String(!node.collapsed))
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
@@ -295,29 +338,7 @@ function buildBranchRowElement(
   row.appendChild(titleEl)
 
   // 右侧元信息容器：仅展示运行脉冲点与折叠分支数；行悬停时与操作菜单平滑交叉淡入，不挤压标题
-  const metaWrap = ctx.doc.createElement('div')
-  metaWrap.className = 'atk-tree-row-meta'
-
-  if (node.conversation.running || (node.collapsed && node.hasRunningDescendant)) {
-    const dot = ctx.doc.createElement('span')
-    dot.className = 'atk-running-dot'
-    if (node.collapsed && node.hasRunningDescendant) {
-      dot.title = strings.runningDescendantTitle
-    }
-    metaWrap.appendChild(dot)
-  }
-
-  if (hasChildren && node.collapsed) {
-    const badge = ctx.doc.createElement('span')
-    badge.className = 'atk-branch-badge'
-    badge.title = strings.branchCountTitle(node.descendantCount)
-    badge.textContent = `⑂ ${node.descendantCount}`
-    metaWrap.appendChild(badge)
-  }
-
-  if (metaWrap.children.length > 0) {
-    row.appendChild(metaWrap)
-  }
+  syncChildRowMeta(ctx.doc, row, node, strings)
 
   // 悬停轻操作菜单按钮（重命名 / 脱离 / 归档 / 删除）
   const actions = ctx.doc.createElement('div')
@@ -369,6 +390,7 @@ function buildBranchRowElement(
   if (hasChildren) {
     const childBox = markOwned(ctx.doc.createElement('div'))
     childBox.className = CHILDREN_CLASS
+    childBox.setAttribute('data-atk-parent-id', cid)
     childBox.setAttribute('data-atk-depth', String(node.visualDepth))
     childBox.setAttribute('data-collapsed', String(node.collapsed))
     const inner = ctx.doc.createElement('div')
@@ -381,6 +403,29 @@ function buildBranchRowElement(
   }
 
   return wrapper
+}
+
+/** 仅包含树拓扑/文案/运行态的结构签名（排除 collapsed 与 activeId），结构不变时原地更新属性以保留 CSS 折叠过渡动画。 */
+function buildTreeStructureSignature(
+  node: TreeNode,
+  bulkEnabled: boolean,
+  localeTag: string,
+): string {
+  const parts: string[] = [
+    node.conversation.id,
+    node.conversation.title,
+    String(node.forkTurnIndex ?? ''),
+    String(node.visualDepth),
+    String(node.descendantCount),
+    String(node.conversation.running ? 1 : 0),
+    String(node.hasRunningDescendant ? 1 : 0),
+    String(bulkEnabled ? 1 : 0),
+    localeTag,
+  ]
+  for (const ch of node.children) {
+    parts.push(buildTreeStructureSignature(ch, bulkEnabled, localeTag))
+  }
+  return parts.join('\x1f')
 }
 
 function buildTreeSignature(
@@ -405,6 +450,48 @@ function buildTreeSignature(
     parts.push(buildTreeSignature(ch, activeId, bulkEnabled, localeTag))
   }
   return parts.join('\x1f')
+}
+
+/** 结构未变时原地更新整棵子树的折叠态、选中态与元信息，使母会话与任意层级子分支均保留完整 CSS 旋转与展开/收起过渡动画。 */
+function patchTreeInPlace(
+  doc: Document,
+  childrenBox: HTMLElement,
+  node: TreeNode,
+  activeId: string,
+  strings: ReturnType<UiContext['getStrings']>,
+): boolean {
+  childrenBox.setAttribute('data-collapsed', String(node.collapsed))
+  const inner = findDirectChildByClass(childrenBox, 'atk-tree-children-inner')
+  if (!inner) return false
+  const items = Array.from(inner.children).filter(
+    (el): el is HTMLElement => isHtmlElement(el) && el.classList.contains('atk-tree-branch-item'),
+  )
+  if (items.length !== node.children.length) return false
+
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i]
+    const item = items[i]
+    if (item.getAttribute('data-atk-branch-id') !== child.conversation.id) return false
+
+    const row = findDirectChildByClass(item, 'atk-tree-row')
+    if (!row) return false
+    row.setAttribute('data-selected', String(child.conversation.id === activeId))
+
+    const lead = findDirectChildByClass(row, LEAD_CLASS)
+    const chev = lead ? findDirectChildByClass(lead, CHEVRON_CLASS) : null
+    if (chev) {
+      chev.setAttribute('data-collapsed', String(child.collapsed))
+      chev.setAttribute('aria-expanded', String(!child.collapsed))
+    }
+    syncChildRowMeta(doc, row, child, strings)
+
+    if (child.children.length > 0) {
+      const nestedBox = findDirectChildByClass(item, CHILDREN_CLASS)
+      if (!nestedBox) return false
+      if (!patchTreeInPlace(doc, nestedBox, child, activeId, strings)) return false
+    }
+  }
+  return true
 }
 
 function attachChevronAndMetaToNativeRow(
@@ -564,6 +651,7 @@ export const sidebarTreeFeature: FeatureModule = {
 
         const mountAnchor = resolveRowMountAnchor(row, listEl)
         const sig = buildTreeSignature(node, activeId, bulkEnabled, strings.moreActions)
+        const structSig = buildTreeStructureSignature(node, bulkEnabled, strings.moreActions)
         const nextSib = mountAnchor.nextElementSibling
         const existingBox =
           isHtmlElement(nextSib) &&
@@ -577,12 +665,23 @@ export const sidebarTreeFeature: FeatureModule = {
           continue
         }
 
+        if (
+          existingBox &&
+          existingBox.getAttribute('data-atk-struct-sig') === structSig &&
+          patchTreeInPlace(ctx.doc, existingBox, node, activeId, strings)
+        ) {
+          existingBox.setAttribute('data-atk-sig', sig)
+          mountedBoxByParentId.set(cid, existingBox)
+          continue
+        }
+
         const box = markOwned(ctx.doc.createElement('div'))
         box.className = CHILDREN_CLASS
         box.setAttribute(ROOT_CHILDREN_ATTR, '1')
         box.setAttribute('data-atk-parent-id', cid)
         box.setAttribute('data-atk-depth', '0')
         box.setAttribute('data-atk-sig', sig)
+        box.setAttribute('data-atk-struct-sig', structSig)
         box.setAttribute('data-collapsed', String(node.collapsed))
         // 彻底隔离树容器内的所有点击/右键事件，绝不冒泡到父会话的宿主行或右键菜单触发器
         stopHostBubble(box)

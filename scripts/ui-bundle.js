@@ -1233,6 +1233,39 @@
       }
     ]);
   }
+  function syncChildRowMeta(doc, row, node, strings) {
+    const hasChildren = node.children.length > 0;
+    const showDot = node.conversation.running || node.collapsed && node.hasRunningDescendant;
+    const showBadge = hasChildren && node.collapsed;
+    let metaWrap = findDirectChildByClass(row, "atk-tree-row-meta");
+    if (!showDot && !showBadge) {
+      metaWrap?.remove();
+      return;
+    }
+    if (!metaWrap) {
+      metaWrap = doc.createElement("div");
+      metaWrap.className = "atk-tree-row-meta";
+      const actions = findDirectChildByClass(row, "atk-tree-row-actions");
+      if (actions) actions.before(metaWrap);
+      else row.appendChild(metaWrap);
+    }
+    metaWrap.replaceChildren();
+    if (showDot) {
+      const dot = doc.createElement("span");
+      dot.className = "atk-running-dot";
+      if (node.collapsed && node.hasRunningDescendant) {
+        dot.title = strings.runningDescendantTitle;
+      }
+      metaWrap.appendChild(dot);
+    }
+    if (showBadge) {
+      const badge = doc.createElement("span");
+      badge.className = "atk-branch-badge";
+      badge.title = strings.branchCountTitle(node.descendantCount);
+      badge.textContent = `\u2442 ${node.descendantCount}`;
+      metaWrap.appendChild(badge);
+    }
+  }
   function buildBranchRowElement(ctx, node, activeId, forest) {
     const strings = ctx.getStrings();
     const cid = node.conversation.id;
@@ -1252,6 +1285,7 @@
       const chev = markOwned(ctx.doc.createElement("button"));
       chev.type = "button";
       chev.className = CHEVRON_CLASS;
+      chev.setAttribute("data-atk-parent-id", cid);
       chev.setAttribute("data-collapsed", String(node.collapsed));
       chev.setAttribute("aria-expanded", String(!node.collapsed));
       chev.appendChild(createIcon(ctx.doc, "chevronRight", 12));
@@ -1276,26 +1310,7 @@
     titleEl.textContent = node.conversation.title;
     titleEl.title = node.conversation.title;
     row.appendChild(titleEl);
-    const metaWrap = ctx.doc.createElement("div");
-    metaWrap.className = "atk-tree-row-meta";
-    if (node.conversation.running || node.collapsed && node.hasRunningDescendant) {
-      const dot = ctx.doc.createElement("span");
-      dot.className = "atk-running-dot";
-      if (node.collapsed && node.hasRunningDescendant) {
-        dot.title = strings.runningDescendantTitle;
-      }
-      metaWrap.appendChild(dot);
-    }
-    if (hasChildren && node.collapsed) {
-      const badge = ctx.doc.createElement("span");
-      badge.className = "atk-branch-badge";
-      badge.title = strings.branchCountTitle(node.descendantCount);
-      badge.textContent = `\u2442 ${node.descendantCount}`;
-      metaWrap.appendChild(badge);
-    }
-    if (metaWrap.children.length > 0) {
-      row.appendChild(metaWrap);
-    }
+    syncChildRowMeta(ctx.doc, row, node, strings);
     const actions = ctx.doc.createElement("div");
     actions.className = "atk-tree-row-actions";
     const moreBtn = markOwned(ctx.doc.createElement("button"));
@@ -1336,6 +1351,7 @@
     if (hasChildren) {
       const childBox = markOwned(ctx.doc.createElement("div"));
       childBox.className = CHILDREN_CLASS;
+      childBox.setAttribute("data-atk-parent-id", cid);
       childBox.setAttribute("data-atk-depth", String(node.visualDepth));
       childBox.setAttribute("data-collapsed", String(node.collapsed));
       const inner = ctx.doc.createElement("div");
@@ -1347,6 +1363,23 @@
       wrapper.appendChild(childBox);
     }
     return wrapper;
+  }
+  function buildTreeStructureSignature(node, bulkEnabled, localeTag) {
+    const parts = [
+      node.conversation.id,
+      node.conversation.title,
+      String(node.forkTurnIndex ?? ""),
+      String(node.visualDepth),
+      String(node.descendantCount),
+      String(node.conversation.running ? 1 : 0),
+      String(node.hasRunningDescendant ? 1 : 0),
+      String(bulkEnabled ? 1 : 0),
+      localeTag
+    ];
+    for (const ch of node.children) {
+      parts.push(buildTreeStructureSignature(ch, bulkEnabled, localeTag));
+    }
+    return parts.join("");
   }
   function buildTreeSignature(node, activeId, bulkEnabled, localeTag) {
     const parts = [
@@ -1365,6 +1398,36 @@
       parts.push(buildTreeSignature(ch, activeId, bulkEnabled, localeTag));
     }
     return parts.join("");
+  }
+  function patchTreeInPlace(doc, childrenBox, node, activeId, strings) {
+    childrenBox.setAttribute("data-collapsed", String(node.collapsed));
+    const inner = findDirectChildByClass(childrenBox, "atk-tree-children-inner");
+    if (!inner) return false;
+    const items = Array.from(inner.children).filter(
+      (el) => isHtmlElement(el) && el.classList.contains("atk-tree-branch-item")
+    );
+    if (items.length !== node.children.length) return false;
+    for (let i = 0; i < node.children.length; i++) {
+      const child = node.children[i];
+      const item = items[i];
+      if (item.getAttribute("data-atk-branch-id") !== child.conversation.id) return false;
+      const row = findDirectChildByClass(item, "atk-tree-row");
+      if (!row) return false;
+      row.setAttribute("data-selected", String(child.conversation.id === activeId));
+      const lead = findDirectChildByClass(row, LEAD_CLASS);
+      const chev = lead ? findDirectChildByClass(lead, CHEVRON_CLASS) : null;
+      if (chev) {
+        chev.setAttribute("data-collapsed", String(child.collapsed));
+        chev.setAttribute("aria-expanded", String(!child.collapsed));
+      }
+      syncChildRowMeta(doc, row, child, strings);
+      if (child.children.length > 0) {
+        const nestedBox = findDirectChildByClass(item, CHILDREN_CLASS);
+        if (!nestedBox) return false;
+        if (!patchTreeInPlace(doc, nestedBox, child, activeId, strings)) return false;
+      }
+    }
+    return true;
   }
   function attachChevronAndMetaToNativeRow(ctx, nativeRow, node, bulkEnabled) {
     const strings = ctx.getStrings();
@@ -1502,9 +1565,15 @@
           attachChevronAndMetaToNativeRow(ctx, row, node, bulkEnabled);
           const mountAnchor = resolveRowMountAnchor(row, listEl);
           const sig = buildTreeSignature(node, activeId, bulkEnabled, strings.moreActions);
+          const structSig = buildTreeStructureSignature(node, bulkEnabled, strings.moreActions);
           const nextSib = mountAnchor.nextElementSibling;
           const existingBox = isHtmlElement(nextSib) && nextSib.classList.contains(CHILDREN_CLASS) && nextSib.getAttribute("data-atk-parent-id") === cid ? nextSib : null;
           if (existingBox && existingBox.getAttribute("data-atk-sig") === sig) {
+            mountedBoxByParentId.set(cid, existingBox);
+            continue;
+          }
+          if (existingBox && existingBox.getAttribute("data-atk-struct-sig") === structSig && patchTreeInPlace(ctx.doc, existingBox, node, activeId, strings)) {
+            existingBox.setAttribute("data-atk-sig", sig);
             mountedBoxByParentId.set(cid, existingBox);
             continue;
           }
@@ -1514,6 +1583,7 @@
           box.setAttribute("data-atk-parent-id", cid);
           box.setAttribute("data-atk-depth", "0");
           box.setAttribute("data-atk-sig", sig);
+          box.setAttribute("data-atk-struct-sig", structSig);
           box.setAttribute("data-collapsed", String(node.collapsed));
           stopHostBubble(box);
           const inner = ctx.doc.createElement("div");
