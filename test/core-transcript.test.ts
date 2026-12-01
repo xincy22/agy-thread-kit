@@ -2,15 +2,36 @@ import { describe, expect, it } from 'vitest'
 import {
   buildForkHydrationPayload,
   cleanUserContent,
+  DEFAULT_MAX_HYDRATION_BYTES,
   extractHeadTailKey,
   extractInheritedForkContext,
+  FORK_CONTEXT_END_MARKER,
+  FORK_CONTEXT_MARKER,
+  HOST_TRUNCATION_MARKER,
   matchMountedResponsesToTurns,
   parseTranscriptBundle,
   parseTranscriptTurns,
   parseTranscriptTurnsMeta,
+  resolveModelUpToStep,
   resolveTurnIndexFromHints,
   sliceTurnsUpTo,
+  truncateUtf8Bytes,
+  utf8ByteLength,
 } from '../src/core/transcript.ts'
+
+function hydrateSteps(
+  steps: readonly object[],
+  options: Partial<Parameters<typeof buildForkHydrationPayload>[1]> = {},
+): string {
+  const bundle = parseTranscriptBundle('parent', steps.map((step) => JSON.stringify(step)).join('\n'))
+  return buildForkHydrationPayload('child', {
+    sourceConversationId: 'parent',
+    sourceTitle: 'Transcript',
+    turns: bundle.turns,
+    checkpoints: bundle.checkpoints,
+    ...options,
+  }).systemMessage
+}
 
 describe('core/transcript', () => {
   it('strips Antigravity wrapper tags from USER_INPUT content', () => {
@@ -123,6 +144,163 @@ describe('core/transcript', () => {
     expect(bounded.systemMessage).toContain('Turn 1')
     expect(bounded.systemMessage).toContain('Turn 6')
     expect(bounded.systemMessage).toContain('abbreviated')
+  })
+
+  it('counts and truncates UTF-8 without splitting characters or exceeding explicit byte budgets', () => {
+    expect(utf8ByteLength('Aé中🧭')).toBe(Buffer.byteLength('Aé中🧭', 'utf8'))
+    expect(truncateUtf8Bytes('Aé中🧭ending', 9, '…')).toBe('Aé中…')
+    expect(truncateUtf8Bytes('🧭abc', 3)).toBe('')
+    expect(truncateUtf8Bytes('abc', 1, '…')).toBe('a')
+    expect(truncateUtf8Bytes('abc', 0, '…')).toBe('')
+
+    const markerBytes = utf8ByteLength(FORK_CONTEXT_END_MARKER)
+    for (const maxBytes of [0, markerBytes - 1, markerBytes, 64, 256, 500]) {
+      const message = hydrateSteps([
+        { step_index: 0, type: 'USER_INPUT', content: '用户的问题' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', content: '答复🧭'.repeat(500) },
+      ], { maxBytes, maxChars: 5000 })
+      expect(Buffer.byteLength(message, 'utf8')).toBeLessThanOrEqual(maxBytes)
+      if (maxBytes >= markerBytes) expect(message.endsWith(FORK_CONTEXT_END_MARKER)).toBe(true)
+    }
+  })
+
+  it('fits a native checkpoint and all recent turns from a 46-turn multilingual transcript', () => {
+    const summary = `Compacted decisions: ${'方案。'.repeat(2434)} 完整摘要结尾`
+    const steps: object[] = []
+    for (let turn = 1; turn <= 46; turn++) {
+      steps.push(
+        { step_index: turn * 3, type: 'USER_INPUT', content: `Question ${turn}：为什么？` },
+        { step_index: turn * 3 + 1, type: 'PLANNER_RESPONSE', content: `Reply ${turn}：${'分析🧭'.repeat(95)} final conclusion ${turn}` },
+      )
+      if (turn === 32) steps.push({ step_index: 98, type: 'CHECKPOINT', content: summary })
+    }
+
+    const message = hydrateSteps(steps, {
+      forkTurnIndex: 46,
+      sourceTranscriptPath: 'C:\\Antigravity\\transcript_full.jsonl',
+    })
+    expect(utf8ByteLength(message)).toBeLessThanOrEqual(DEFAULT_MAX_HYDRATION_BYTES)
+    expect(Buffer.byteLength(message, 'utf8')).toBe(utf8ByteLength(message))
+    expect(message).toContain('C:\\Antigravity\\transcript_full.jsonl')
+    expect(message).toContain('step_index <= 139')
+    expect(message).toContain('## Compacted Prior Context (up to step 98)')
+    expect(message).toContain(summary)
+    expect(message).toContain('Question 33')
+    expect(message).toContain('final conclusion 46')
+    expect(message.indexOf('Question 33')).toBeLessThan(message.indexOf('final conclusion 46'))
+    expect(message).not.toContain('Question 32')
+    expect(message).not.toContain('Question 1：')
+    expect(message).not.toContain(HOST_TRUNCATION_MARKER)
+    expect(message.endsWith(FORK_CONTEXT_END_MARKER)).toBe(true)
+  })
+
+  it('replays only post-checkpoint assistant steps for a turn that spans compaction', () => {
+    const createdAt = '2026-11-30T01:00:00Z'
+    const steps = [
+      { step_index: 0, type: 'USER_INPUT', content: 'PRE_COMPACTION_USER' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'PRE_COMPACTION_ASSISTANT', model: 'model-x' },
+      { step_index: 2, type: 'CHECKPOINT', content: 'Checkpoint explains the work so far.', created_at: createdAt },
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'Resumed the work.', model: 'model-y' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', content: 'Finished the work.' },
+      { step_index: 5, type: 'USER_INPUT', content: 'Next objective' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', content: 'Next reply' },
+    ]
+    const bundle = parseTranscriptBundle('parent', steps.map((step) => JSON.stringify(step)).join('\n'))
+    expect(bundle.checkpoints).toEqual([{ stepIndex: 2, content: steps[2].content, createdAt }])
+    expect(bundle.turns[0]).toMatchObject({
+      model: 'model-y',
+      assistantSteps: [
+        { stepIndex: 1, text: 'PRE_COMPACTION_ASSISTANT', model: 'model-x' },
+        { stepIndex: 3, text: 'Resumed the work.', model: 'model-y' },
+        { stepIndex: 4, text: 'Finished the work.' },
+      ],
+    })
+    expect(resolveModelUpToStep(bundle, 0)).toBeUndefined()
+    expect(resolveModelUpToStep(bundle, 2)).toBe('model-x')
+    expect(resolveModelUpToStep(bundle, 4)).toBe('model-y')
+    expect(resolveModelUpToStep(bundle)).toBe('model-y')
+
+    const message = hydrateSteps(steps)
+    expect(message).toContain('### Turn 1 (continued after compaction)\n\n**Assistant:**\nResumed the work.\n\nFinished the work.')
+    expect(message).toContain('### Turn 2\n\n**User:**\nNext objective')
+    expect(message).not.toContain('PRE_COMPACTION')
+    expect(hydrateSteps(steps, { forkStepIndex: 3 })).not.toContain('Finished the work.')
+  })
+
+  it('ignores checkpoints and planner steps beyond an explicit cut, even in the selected turn', () => {
+    const message = hydrateSteps([
+      { step_index: 0, type: 'USER_INPUT', content: 'Selected question' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Selected partial reply' },
+      { step_index: 2, type: 'CHECKPOINT', content: 'FUTURE_CHECKPOINT' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'FUTURE_REPLY', tool_calls: [{ name: 'FUTURE_TOOL' }] },
+      { step_index: 4, type: 'USER_INPUT', content: 'FUTURE_USER' },
+    ], { forkStepIndex: 1 })
+    expect(message).toContain('right after Turn #1')
+    expect(message).toContain('Selected question')
+    expect(message).toContain('Selected partial reply')
+    expect(message).not.toContain('Compacted Prior Context')
+    expect(message).not.toContain('FUTURE_')
+  })
+
+  it('trims an oversized checkpoint before sacrificing a 6 KB selected reply', () => {
+    const summary = `Baseline begins. ${'旧'.repeat(14_000)} BASELINE_END`
+    const reply = `Beginning of reply. ${'新'.repeat(2_000)} Selected ending.`
+    const message = hydrateSteps([
+      { step_index: 0, type: 'CHECKPOINT', content: 'Older checkpoint' },
+      { step_index: 1, type: 'CHECKPOINT', content: summary },
+      { step_index: 2, type: 'USER_INPUT', content: 'Oldest post-cp question' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: '远'.repeat(4000) },
+      { step_index: 4, type: 'USER_INPUT', content: 'Earlier question' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', content: '繁'.repeat(8000) },
+      { step_index: 6, type: 'USER_INPUT', content: 'Recent question' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', content: 'Recent developments' },
+      { step_index: 8, type: 'USER_INPUT', content: 'Selected question' },
+      { step_index: 9, type: 'PLANNER_RESPONSE', content: reply },
+    ])
+    expect(message).toContain('Compacted Prior Context (up to step 1)')
+    expect(message).toContain('Baseline begins.')
+    expect(message).toContain(reply)
+    expect(message).toContain('Recent developments')
+    // Oversized penultimate turn is abbreviated into available space instead of being wasted, while even older turns may abbreviate/omit cleanly
+    expect(message).toContain('Earlier question')
+    expect(message).not.toContain('BASELINE_END')
+    expect(message).not.toContain('Older checkpoint')
+    expect(Buffer.byteLength(message, 'utf8')).toBeLessThanOrEqual(DEFAULT_MAX_HYDRATION_BYTES)
+    expect(message.endsWith(FORK_CONTEXT_END_MARKER)).toBe(true)
+  })
+
+  it('keeps the original objective and selected reply from a non-compacted transcript over 100 KB', () => {
+    const steps: object[] = []
+    const reply = `${'结论🧭'.repeat(1200)} 切点的完整结尾。`
+    for (let turn = 1; turn <= 24; turn++) {
+      steps.push(
+        { step_index: turn * 2, type: 'USER_INPUT', content: turn === 1 ? '最初的项目目标' : `问题 ${turn}` },
+        { step_index: turn * 2 + 1, type: 'PLANNER_RESPONSE', content: turn === 24 ? reply : '详细的推导😊'.repeat(500) },
+      )
+    }
+    expect(Buffer.byteLength(JSON.stringify(steps), 'utf8')).toBeGreaterThan(100_000)
+    const message = hydrateSteps(steps)
+    expect(message).toContain('最初的项目目标')
+    expect(message).toContain('### Turn 24')
+    expect(message).toContain(reply)
+    expect(message).toContain('Earlier turns abbreviated')
+    expect(Buffer.byteLength(message, 'utf8')).toBeLessThanOrEqual(DEFAULT_MAX_HYDRATION_BYTES)
+    expect(message).not.toMatch(/[\uD800-\uDFFF]/u)
+    expect(message.endsWith(FORK_CONTEXT_END_MARKER)).toBe(true)
+  })
+
+  it('rejects damaged ancestor context and extracts a later clean rescue without its footer', () => {
+    const context = `${FORK_CONTEXT_MARKER}conversation parent right after Turn #1.\n\nAncestor reply.`
+    const damaged = JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: `${context}\n<truncated 123 bytes>\n\nNOTE: The output was truncated.`,
+    })
+    const rescued = JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n${context}\n\n${FORK_CONTEXT_END_MARKER}\n</SYSTEM_MESSAGE>`,
+    })
+    expect(extractInheritedForkContext(damaged)).toBeUndefined()
+    expect(extractInheritedForkContext(`${damaged}\n${rescued}`)).toBe(context)
   })
 
   it('preserves literal </USER_REQUEST> in prompts, joins multi-step assistant replies, and carries inherited ancestor context', () => {
@@ -309,5 +487,87 @@ describe('core/transcript', () => {
     const ht = extractHeadTailKey(huge)
     expect(ht.head.startsWith('headuniqueprefix123')).toBe(true)
     expect(ht.tail.endsWith('tailuniquesuffix987')).toBe(true)
+  })
+
+  it('prefers footer-terminated rescue, allows quoted truncation prose, returns unused anchor budget, abbreviates oversized recent turns, and keeps in-range tools', () => {
+    // 1. Prefer complete footer-terminated rescue over earlier footerless injection; allow literal "<truncated " inside prose
+    const rescueLog = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        content: 'This conversation was forked from conversation root-1 right after Turn #2.\n\nIncomplete early try',
+      }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          '<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nThis conversation was forked from conversation root-1 right after Turn #2.\n\nWe discussed why logs showed `<truncated 28492 bytes>` earlier.\n\n<!-- thread-kit:fork-end -->\n</SYSTEM_MESSAGE>',
+      }),
+    ].join('\n')
+    const extracted = extractInheritedForkContext(rescueLog)
+    expect(extracted).toContain('<truncated 28492 bytes>')
+    expect(extracted).not.toContain('Incomplete early try')
+
+    // 2. Oversized user prompt + short assistant reply gives unused budget back to user prompt
+    const longPrompt = `PROMPT_START ${'提问内容'.repeat(4000)} PROMPT_TAIL`
+    const promptPayload = buildForkHydrationPayload('child-long-prompt', {
+      sourceConversationId: 'parent-prompt',
+      sourceTitle: 'Long Prompt',
+      turns: [
+        {
+          turnIndex: 1,
+          userStepIndex: 0,
+          assistantStepIndex: 1,
+          userText: longPrompt,
+          assistantText: '好的。',
+          toolNames: [],
+        },
+      ],
+      forkTurnIndex: 1,
+      maxBytes: 20_000,
+    })
+    expect(Buffer.byteLength(promptPayload.systemMessage, 'utf8')).toBeGreaterThan(15_000)
+    expect(Buffer.byteLength(promptPayload.systemMessage, 'utf8')).toBeLessThanOrEqual(20_000)
+    expect(promptPayload.systemMessage).toContain('好的。')
+
+    // 3. Oversized penultimate turn is abbreviated instead of breaking early and wasting remaining budget
+    const fourTurnsPayload = buildForkHydrationPayload('child-oversized-mid', {
+      sourceConversationId: 'parent-mid',
+      sourceTitle: 'Oversized Penultimate',
+      turns: [
+        { turnIndex: 1, userStepIndex: 0, assistantStepIndex: 1, userText: 'Goal 1', assistantText: 'Ack 1', toolNames: [] },
+        { turnIndex: 2, userStepIndex: 2, assistantStepIndex: 3, userText: 'Step 2 Q', assistantText: 'Step 2 unique answer', toolNames: [] },
+        { turnIndex: 3, userStepIndex: 4, assistantStepIndex: 5, userText: 'Step 3 Q', assistantText: `S3_HEAD ${'冗长正文'.repeat(4000)} S3_TAIL`, toolNames: [] },
+        { turnIndex: 4, userStepIndex: 6, assistantStepIndex: 7, userText: 'Step 4 Q', assistantText: 'Final anchor reply', toolNames: [] },
+      ],
+      forkTurnIndex: 4,
+      maxBytes: 20_000,
+    })
+    expect(fourTurnsPayload.systemMessage).toContain('Step 2 unique answer')
+    expect(fourTurnsPayload.systemMessage).toContain('S3_HEAD')
+    expect(fourTurnsPayload.systemMessage).toContain('S3_TAIL')
+    expect(fourTurnsPayload.systemMessage).toContain('Final anchor reply')
+    expect(Buffer.byteLength(fourTurnsPayload.systemMessage, 'utf8')).toBeLessThanOrEqual(20_000)
+
+    // 4. Mid-turn checkpoint keeps only in-range planner toolNames (even for tool-only post-checkpoint step)
+    const midToolJsonl = [
+      JSON.stringify({ step_index: 10, type: 'USER_INPUT', content: '<USER_REQUEST>\nRun checks\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 11, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'pre_cp_tool' }], content: 'before cp' }),
+      JSON.stringify({ step_index: 12, type: 'CHECKPOINT', content: 'Compacted summary up to 12.' }),
+      JSON.stringify({ step_index: 13, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'post_cp_tool' }], content: '' }),
+      JSON.stringify({ step_index: 14, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'future_tool' }], content: 'after cut' }),
+    ].join('\n')
+    const bundle = parseTranscriptBundle('conv-mid-tools', midToolJsonl)
+    const slicedPayload = buildForkHydrationPayload('child-mid-tools', {
+      sourceConversationId: 'conv-mid-tools',
+      sourceTitle: 'Mid Tools',
+      turns: bundle.turns,
+      checkpoints: bundle.checkpoints,
+      forkTurnIndex: 1,
+      forkStepIndex: 13,
+    })
+    expect(slicedPayload.systemMessage).toContain('post_cp_tool')
+    expect(slicedPayload.systemMessage).not.toContain('pre_cp_tool')
+    expect(slicedPayload.systemMessage).not.toContain('future_tool')
   })
 })

@@ -5,15 +5,21 @@
  * 1. 非分叉会话快速路径：按 `conversationId` 直查 pending 文件，不存在立即返回 `{}`；
  * 2. 纯 `systemMessage` 注入（不附带易被宿主静默丢弃的 `metadata.user_markdown`）；
  * 3. 文件锁防并发竞态（TOCTOU）+ 轨迹落盘确认幂等：
- *    - `SessionStart` 阶段发射注入但保留 pending 并记入 `.claim`，使同父兄弟分支尽可能共享 Step-0 前缀缓存；
+ *    - 宿主先写入 Step 0 的 `USER_INPUT`，再写入 `SessionStart` 注入；发射时保留 pending 并记入 `.claim`；
  *    - `PreInvocation` 阶段先核验 `transcriptPath` 是否已实际写入分叉上下文：
  *      - 若已落盘 -> 确认成功，写 `.done` 并清理 pending 与 `.claim`，返回 `{}`（绝不重复注入）；
- *      - 若 `SessionStart` 被宿主版本静默丢弃（轨迹中未见标记）-> 由 `PreInvocation` 兜底注入一次并落 `.done`。
+ *      - 若 `SessionStart` 注入缺失或不完整 -> 由 `PreInvocation` 兜底注入一次，新版载荷待完整落盘后再写 `.done`。
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
-import { FORK_CONTEXT_MARKER } from '../core/transcript.ts'
+import {
+  abbreviateUtf8Bytes,
+  DEFAULT_MAX_HYDRATION_BYTES,
+  FORK_CONTEXT_END_MARKER,
+  FORK_CONTEXT_MARKER,
+  isHostTruncatedContent,
+} from '../core/transcript.ts'
 import { isSafeConversationId, type PendingHydration } from '../core/types.ts'
 import {
   resolveCandidateAppDataDirs,
@@ -191,24 +197,27 @@ function transcriptAlreadyContainsForkContext(
   expectedSourceId: string,
   explicitTranscriptPath?: string,
   allowDefaultAppScan = true,
-): boolean {
+  expectedEndMarker?: string,
+): { confirmed: boolean; incomplete: boolean } {
   const candidates: string[] = []
   if (explicitTranscriptPath && explicitTranscriptPath.trim()) {
     const resolved = path.resolve(explicitTranscriptPath.trim())
-    candidates.push(resolved)
+    // 优先核查未压缩的 transcript_full.jsonl，避免先读紧凑版 transcript.jsonl 时被其字段截断干扰
     if (path.basename(resolved) === 'transcript.jsonl') {
       candidates.push(path.join(path.dirname(resolved), 'transcript_full.jsonl'))
     }
+    candidates.push(resolved)
   }
   if (allowDefaultAppScan) {
     for (const base of resolveCandidateAppDataDirs()) {
       const logsDir = path.join(base, 'brain', conversationId, '.system_generated', 'logs')
-      candidates.push(path.join(logsDir, 'transcript.jsonl'))
       candidates.push(path.join(logsDir, 'transcript_full.jsonl'))
+      candidates.push(path.join(logsDir, 'transcript.jsonl'))
     }
   }
 
   const cleanSourceId = expectedSourceId.trim()
+  let incomplete = false
   for (const filePath of candidates) {
     try {
       if (!fs.existsSync(filePath)) continue
@@ -217,23 +226,30 @@ function transcriptAlreadyContainsForkContext(
       for (const rawLine of text.split(/\r?\n/)) {
         const line = rawLine.trim()
         if (!line) continue
-        let step: { type?: unknown; content?: unknown }
+        let step: { type?: unknown; content?: unknown; truncated_fields?: unknown }
         try {
-          step = JSON.parse(line) as { type?: unknown; content?: unknown }
+          step = JSON.parse(line) as { type?: unknown; content?: unknown; truncated_fields?: unknown }
         } catch {
           continue
         }
-        if (step.type !== 'SYSTEM_MESSAGE') continue
+        if (step?.type !== 'SYSTEM_MESSAGE') continue
         const content = typeof step.content === 'string' ? step.content : ''
         if (!content.includes(FORK_CONTEXT_MARKER)) continue
         if (cleanSourceId && !content.includes(cleanSourceId)) continue
-        return true
+        if (
+          isHostTruncatedContent(content, step.truncated_fields) ||
+          (expectedEndMarker && !content.includes(expectedEndMarker))
+        ) {
+          incomplete = true
+          continue
+        }
+        return { confirmed: true, incomplete: false }
       }
     } catch {
       // ignore unreadable candidate
     }
   }
-  return false
+  return { confirmed: false, incomplete }
 }
 
 function findPendingFile(
@@ -287,16 +303,19 @@ function tryConsumePendingHydration(
       return null
     }
     const sourceConversationId = String(raw.sourceConversationId || '')
+    const expectedEndMarker = raw.systemMessage.includes(FORK_CONTEXT_END_MARKER)
+      ? FORK_CONTEXT_END_MARKER
+      : undefined
 
     // 核验轨迹文件：若先前 SessionStart 注入的 SYSTEM_MESSAGE 已实际落盘，则直接写 .done 并清理，绝不重复注入
-    if (
-      transcriptAlreadyContainsForkContext(
-        conversationId,
-        sourceConversationId,
-        explicitTranscriptPath,
-        allowDefaultAppScan,
-      )
-    ) {
+    const delivery = transcriptAlreadyContainsForkContext(
+      conversationId,
+      sourceConversationId,
+      explicitTranscriptPath,
+      allowDefaultAppScan,
+      expectedEndMarker,
+    )
+    if (delivery.confirmed) {
       writeFileAtomicSync(donePath, `${new Date(now).toISOString()}\n`)
       cleanupPendingAcrossDirs(conversationId, candidateDirs)
       return null
@@ -304,7 +323,7 @@ function tryConsumePendingHydration(
 
     const claim = readClaim(claimPath)
     if (event === 'SessionStart') {
-      if (claim?.triedSessionStart) return null
+      if (claim?.triedSessionStart || claim?.triedPreInvocation) return null
       // 保留 pending 文件直到 PreInvocation 确认落盘或兜底，避免 SessionStart 被静默丢弃后永久丢失上下文
       writeFileAtomicSync(
         claimPath,
@@ -312,9 +331,17 @@ function tryConsumePendingHydration(
       )
     } else {
       if (claim?.triedPreInvocation) return null
-      // PreInvocation 经实测稳定落盘：完成注入即刻落 .done 并清理 pending，杜绝后续轮次重复注入破坏缓存
-      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}\n`)
-      cleanupPendingAcrossDirs(conversationId, candidateDirs)
+      if (expectedEndMarker || delivery.incomplete) {
+        // Keep pending until a later invocation confirms the rescued message.
+        writeFileAtomicSync(
+          claimPath,
+          `${JSON.stringify({ triedSessionStart: claim?.triedSessionStart, triedPreInvocation: true, at: now })}\n`,
+        )
+      } else {
+        // Legacy payloads retain their one-shot PreInvocation fallback.
+        writeFileAtomicSync(donePath, `${new Date(now).toISOString()}\n`)
+        cleanupPendingAcrossDirs(conversationId, candidateDirs)
+      }
     }
 
     return {
@@ -372,7 +399,7 @@ export function handleHookEvent(
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: pending.systemMessage,
+          systemMessage: abbreviateUtf8Bytes(pending.systemMessage, DEFAULT_MAX_HYDRATION_BYTES),
         },
       },
     ],

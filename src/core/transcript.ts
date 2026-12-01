@@ -3,6 +3,7 @@ import type {
   ConversationTurnsMeta,
   LogicalTurn,
   PendingHydration,
+  TranscriptCheckpoint,
 } from './types.ts'
 
 interface RawTranscriptStep {
@@ -12,20 +13,98 @@ interface RawTranscriptStep {
   readonly created_at?: unknown
   readonly content?: unknown
   readonly model?: unknown
+  readonly truncated_fields?: unknown
   readonly tool_calls?: ReadonlyArray<{ readonly name?: unknown }>
+}
+
+interface TranscriptModelStep {
+  readonly stepIndex: number
+  readonly model: string
 }
 
 export interface ParsedTranscriptData {
   readonly turns: readonly LogicalTurn[]
   readonly meta: ConversationTurnsMeta
+  readonly checkpoints: readonly TranscriptCheckpoint[]
+  readonly modelSteps?: readonly TranscriptModelStep[]
   readonly lastModel?: string
 }
 
 export const FORK_CONTEXT_MARKER = 'This conversation was forked from '
+export const FORK_CONTEXT_END_MARKER = '<!-- thread-kit:fork-end -->'
+export const HOST_TRUNCATION_MARKER = '<truncated '
+// Leave room for the host's SYSTEM_MESSAGE wrapper under its 49,152-byte cap.
+export const DEFAULT_MAX_HYDRATION_BYTES = 44_000
 
-const DEFAULT_MAX_HYDRATION_CHARS = 48_000
-const MAX_SINGLE_TEXT_CHARS = 4_000
-const ANCHOR_SINGLE_TEXT_CHARS = 12_000
+const HOST_TRUNCATION_TAIL_RE =
+  /<truncated \d+ bytes>(?:\s*(?:\r?\n)+\s*NOTE: The output was truncated[^\r\n]*)?\s*$/i
+
+/**
+ * 精准识别宿主截断的 `SYSTEM_MESSAGE` 记录（区分真正的尾部/紧凑日志截断与对话正文里引用的字面 `<truncated ` 文本）。
+ */
+export function isHostTruncatedContent(content: string, truncatedFields?: unknown): boolean {
+  if (Array.isArray(truncatedFields) && truncatedFields.includes('content')) {
+    return true
+  }
+  const trimmed = content.trim().replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '').trimEnd()
+  return HOST_TRUNCATION_TAIL_RE.test(trimmed)
+}
+
+const utf8Encoder = typeof TextEncoder === 'undefined' ? undefined : new TextEncoder()
+const SECTION_SEPARATOR = '\n\n---\n\n'
+const TEXT_TRUNCATION_NOTE = '\n... [truncated]'
+const MIDDLE_OMISSION_NOTE = '\n\n_[Middle content abbreviated to fit fork context budget]_\n\n'
+
+function codePointByteLength(codePoint: number): number {
+  if (codePoint <= 0x7f) return 1
+  if (codePoint <= 0x7ff) return 2
+  return codePoint <= 0xffff ? 3 : 4
+}
+
+export function utf8ByteLength(text: string): number {
+  if (utf8Encoder) return utf8Encoder.encode(text).length
+  let bytes = 0
+  for (const character of text) bytes += codePointByteLength(character.codePointAt(0)!)
+  return bytes
+}
+
+export function truncateUtf8Bytes(text: string, maxBytes: number, suffix = ''): string {
+  const limit = Math.max(0, Math.floor(maxBytes) || 0)
+  if (utf8ByteLength(text) <= limit) return text
+  const suffixBytes = utf8ByteLength(suffix)
+  const ending = suffixBytes <= limit ? suffix : ''
+  const prefixBudget = limit - (ending ? suffixBytes : 0)
+  let bytes = 0
+  let end = 0
+  for (const character of text) {
+    bytes += codePointByteLength(character.codePointAt(0)!)
+    if (bytes > prefixBudget) break
+    end += character.length
+  }
+  return text.slice(0, end) + ending
+}
+
+/** Keep the opening and conclusion when the middle needs to be shortened. */
+export function abbreviateUtf8Bytes(text: string, maxBytes: number): string {
+  if (utf8ByteLength(text) <= maxBytes) return text
+  const available = maxBytes - utf8ByteLength(MIDDLE_OMISSION_NOTE)
+  if (available < 8) return truncateUtf8Bytes(text, maxBytes)
+  const headBudget = Math.floor(available / 2)
+  const tailBudget = available - headBudget
+  let start = text.length
+  let tailBytes = 0
+  while (start > 0) {
+    const lastUnit = text.charCodeAt(start - 1)
+    const pairStart = lastUnit >= 0xdc00 && lastUnit <= 0xdfff && start >= 2
+      ? text.codePointAt(start - 2)!
+      : 0
+    const isPair = pairStart > 0xffff
+    tailBytes += codePointByteLength(isPair ? pairStart : lastUnit)
+    if (tailBytes > tailBudget) break
+    start -= isPair ? 2 : 1
+  }
+  return truncateUtf8Bytes(text, headBudget) + MIDDLE_OMISSION_NOTE + text.slice(start)
+}
 
 /**
  * 清理用户输入中的 Antigravity 系统附加标签，提取真正可读的用户文本。
@@ -42,12 +121,6 @@ export function cleanUserContent(raw: string): string {
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
     .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '')
   return text.trim()
-}
-
-function truncateText(text: string, limit: number): string {
-  const clean = text.trim()
-  if (clean.length <= limit) return clean
-  return `${clean.slice(0, Math.max(0, limit - 16))}\n... [truncated]`
 }
 
 /**
@@ -87,6 +160,7 @@ export function extractHeadTailKey(
  */
 export function extractInheritedForkContext(jsonlText: string): string | undefined {
   if (!jsonlText || typeof jsonlText !== 'string') return undefined
+  let legacyMatch: string | undefined
   for (const rawLine of jsonlText.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line) continue
@@ -96,10 +170,14 @@ export function extractInheritedForkContext(jsonlText: string): string | undefin
     } catch {
       continue
     }
-    const stepType = typeof step.type === 'string' ? step.type : ''
-    const content = typeof step.content === 'string' ? step.content.trim() : ''
+    const stepType = step?.type
+    const content = typeof step?.content === 'string' ? step.content.trim() : ''
     if (!content) continue
-    if (stepType === 'SYSTEM_MESSAGE' && content.includes(FORK_CONTEXT_MARKER)) {
+    if (
+      stepType === 'SYSTEM_MESSAGE' &&
+      content.includes(FORK_CONTEXT_MARKER) &&
+      !isHostTruncatedContent(content, step?.truncated_fields)
+    ) {
       const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content)
       let clean = (innerMatch ? innerMatch[1] : content).trim()
       clean = clean
@@ -107,18 +185,32 @@ export function extractInheritedForkContext(jsonlText: string): string | undefin
         .trim()
       const markerIdx = clean.indexOf(FORK_CONTEXT_MARKER)
       if (markerIdx >= 0) {
-        return clean.slice(markerIdx).trim()
+        const extracted = clean.slice(markerIdx).trim()
+        // 优先返回带完整结束哨兵的交付记录（避免 PreInvocation 兜底前残缺的 SessionStart 抢占）
+        if (extracted.endsWith(FORK_CONTEXT_END_MARKER)) {
+          return stripForkContextEndMarker(extracted)
+        }
+        if (legacyMatch === undefined) {
+          legacyMatch = stripForkContextEndMarker(extracted)
+        }
       }
     }
   }
-  return undefined
+  return legacyMatch
+}
+
+function stripForkContextEndMarker(text: string): string {
+  const clean = text.trim()
+  return clean.endsWith(FORK_CONTEXT_END_MARKER)
+    ? clean.slice(0, -FORK_CONTEXT_END_MARKER.length).trimEnd()
+    : clean
 }
 
 /**
  * 单遍解析 Antigravity `transcript_full.jsonl` / `transcript.jsonl`，一次产出：
  * - 按时间顺序排列的 1-based 逻辑对话轮次；
  * - 供前端懒加载视口精准对齐真实轮次的轻量指纹元数据；
- * - 父会话最近一次模型回复所使用的 `model` 标识（用于分叉时透传模型，避免落回默认 `flash` 缓存池）。
+ * - 用于按步骤还原分叉上下文的 `CHECKPOINT`、回复片段和模型记录。
  */
 export function parseTranscriptBundle(
   conversationId: string,
@@ -128,6 +220,7 @@ export function parseTranscriptBundle(
     return {
       turns: [],
       meta: { conversationId, totalTurns: 0, turns: [] },
+      checkpoints: [],
     }
   }
 
@@ -137,12 +230,16 @@ export function parseTranscriptBundle(
     assistantStepIndex: number
     userText: string
     assistantParts: string[]
+    assistantSteps: NonNullable<LogicalTurn['assistantSteps']>[number][]
+    model?: string
     toolNames: Set<string>
     createdAt?: string
   }> = []
 
   let active: (typeof acc)[number] | null = null
   let lastModel: string | undefined
+  const checkpoints: TranscriptCheckpoint[] = []
+  const modelSteps: TranscriptModelStep[] = []
 
   for (const rawLine of jsonlText.split(/\r?\n/)) {
     const line = rawLine.trim()
@@ -154,9 +251,15 @@ export function parseTranscriptBundle(
       continue
     }
 
-    const stepIndex = typeof step.step_index === 'number' ? step.step_index : -1
-    const stepType = typeof step.type === 'string' ? step.type : ''
-    const content = typeof step.content === 'string' ? step.content : ''
+    const stepIndex = typeof step?.step_index === 'number' ? step.step_index : -1
+    const stepType = step?.type
+    const content = typeof step?.content === 'string' ? step.content : ''
+    const createdAt = typeof step?.created_at === 'string' ? step.created_at : undefined
+
+    if (stepType === 'CHECKPOINT' && stepIndex >= 0) {
+      const summary = content.trim()
+      if (summary) checkpoints.push({ stepIndex, content: summary, ...(createdAt !== undefined ? { createdAt } : {}) })
+    }
 
     if (stepType === 'USER_INPUT') {
       active = {
@@ -165,29 +268,42 @@ export function parseTranscriptBundle(
         assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
         userText: cleanUserContent(content),
         assistantParts: [],
+        assistantSteps: [],
         toolNames: new Set<string>(),
-        createdAt: typeof step.created_at === 'string' ? step.created_at : undefined,
+        createdAt,
       }
       acc.push(active)
       continue
     }
 
     if (stepType === 'PLANNER_RESPONSE') {
-      if (typeof step.model === 'string' && step.model.trim()) {
-        lastModel = step.model.trim()
+      const model = typeof step.model === 'string' ? step.model.trim() : ''
+      if (model) {
+        lastModel = model
+        if (stepIndex >= 0) modelSteps.push({ stepIndex, model })
       }
       if (!active) continue
-      if (stepIndex >= 0) {
-        active.assistantStepIndex = stepIndex
-      }
+      const trimmed = content.trim()
+      if (model) active.model = model
+      const stepTools: string[] = []
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           if (typeof tc?.name === 'string' && tc.name.trim()) {
-            active.toolNames.add(tc.name.trim())
+            const name = tc.name.trim()
+            active.toolNames.add(name)
+            if (!stepTools.includes(name)) stepTools.push(name)
           }
         }
       }
-      const trimmed = content.trim()
+      if (stepIndex >= 0) {
+        active.assistantStepIndex = stepIndex
+        active.assistantSteps.push({
+          stepIndex,
+          text: trimmed,
+          ...(model ? { model } : {}),
+          ...(stepTools.length > 0 ? { toolNames: stepTools } : {}),
+        })
+      }
       if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
         active.assistantParts.push(trimmed)
       }
@@ -205,6 +321,8 @@ export function parseTranscriptBundle(
       assistantStepIndex: t.assistantStepIndex,
       userText: t.userText,
       assistantText,
+      ...(t.assistantSteps.length > 0 ? { assistantSteps: t.assistantSteps } : {}),
+      ...(t.model ? { model: t.model } : {}),
       toolNames: [...t.toolNames],
       createdAt: t.createdAt,
     })
@@ -232,13 +350,29 @@ export function parseTranscriptBundle(
 
   return {
     turns,
+    checkpoints,
     meta: {
       conversationId,
       totalTurns: metaTurns.length,
       turns: metaTurns,
     },
+    ...(modelSteps.length > 0 ? { modelSteps } : {}),
     ...(lastModel ? { lastModel } : {}),
   }
+}
+
+export function resolveModelUpToStep(
+  bundle: ParsedTranscriptData,
+  maxStepIndex?: number,
+): string | undefined {
+  if (maxStepIndex === undefined) return bundle.lastModel
+  let latest: TranscriptModelStep | undefined
+  for (const step of bundle.modelSteps ?? []) {
+    if (step.stepIndex <= maxStepIndex && (!latest || step.stepIndex >= latest.stepIndex)) {
+      latest = step
+    }
+  }
+  return latest?.model
 }
 
 export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
@@ -267,18 +401,64 @@ export function sliceTurnsUpTo(
   return turns.slice(0, clamped)
 }
 
-function formatSingleTurnBlock(turn: LogicalTurn, perMsgLimit: number): string {
-  const parts: string[] = [`### Turn ${turn.turnIndex}`]
-  if (turn.userText) {
-    parts.push(`**User:**\n${truncateText(turn.userText, perMsgLimit)}`)
+function formatTurnBlock(turn: LogicalTurn, continued: boolean, maxBytes = Infinity): string {
+  const heading = `### Turn ${turn.turnIndex}${continued ? ' (continued after compaction)' : ''}`
+  const userLabel = turn.userText ? '\n\n**User:**\n' : ''
+  const assistantLabel = turn.assistantText ? '\n\n**Assistant:**\n' : ''
+  const tools = turn.toolNames.length > 0 ? `\n\n_Tools used: ${turn.toolNames.slice(0, 12).join(', ')}_` : ''
+  const full = heading + userLabel + turn.userText + tools + assistantLabel + turn.assistantText
+  if (maxBytes === Infinity || utf8ByteLength(full) <= maxBytes) return full
+
+  const contentBudget = maxBytes - utf8ByteLength(heading + userLabel + assistantLabel)
+  if (contentBudget <= 0) return truncateUtf8Bytes(heading, maxBytes)
+  // 给回复保留充足份额，同时把回复未用完的预算全额返还给长用户提问，避免短回复白白砍断长提问
+  const maxAssistantShare = Math.max(contentBudget - 2400, Math.floor(contentBudget * 0.75))
+  const reservedAssistant = assistantLabel ? Math.min(utf8ByteLength(turn.assistantText), maxAssistantShare) : 0
+  const userBudget = assistantLabel
+    ? Math.max(Math.min(2400, Math.floor(contentBudget / 4)), contentBudget - reservedAssistant)
+    : contentBudget
+  const user = truncateUtf8Bytes(turn.userText, userBudget, TEXT_TRUNCATION_NOTE)
+  const assistant = abbreviateUtf8Bytes(turn.assistantText, contentBudget - utf8ByteLength(user))
+  const used = utf8ByteLength(user) + utf8ByteLength(assistant)
+  const fittedTools = used + utf8ByteLength(tools) <= contentBudget ? tools : ''
+  return heading + userLabel + user + fittedTools + assistantLabel + assistant
+}
+
+function turnsWithinContext(
+  turns: readonly LogicalTurn[],
+  cutoffStepIndex: number | undefined,
+  checkpoint: TranscriptCheckpoint | undefined,
+): { turn: LogicalTurn; continued: boolean }[] {
+  const result: { turn: LogicalTurn; continued: boolean }[] = []
+  for (const turn of turns) {
+    const continued = checkpoint !== undefined && turn.userStepIndex <= checkpoint.stepIndex
+    if (continued && turn.assistantStepIndex <= checkpoint.stepIndex) continue
+    const cutWithinTurn = cutoffStepIndex !== undefined && turn.assistantStepIndex > cutoffStepIndex
+    if (!continued && !cutWithinTurn) {
+      result.push({ turn, continued })
+      continue
+    }
+
+    const parts: string[] = []
+    const inRangeTools = new Set<string>()
+    for (const step of turn.assistantSteps ?? []) {
+      if (continued && step.stepIndex <= checkpoint.stepIndex) continue
+      if (cutoffStepIndex !== undefined && step.stepIndex > cutoffStepIndex) continue
+      if (step.text && parts[parts.length - 1] !== step.text) parts.push(step.text)
+      for (const name of step.toolNames ?? []) inRangeTools.add(name)
+    }
+    if (continued && parts.length === 0 && inRangeTools.size === 0) continue
+    result.push({
+      turn: {
+        ...turn,
+        userText: continued ? '' : turn.userText,
+        assistantText: parts.join('\n\n'),
+        toolNames: [...inRangeTools],
+      },
+      continued,
+    })
   }
-  if (turn.toolNames.length > 0) {
-    parts.push(`_Tools used: ${turn.toolNames.slice(0, 12).join(', ')}_`)
-  }
-  if (turn.assistantText) {
-    parts.push(`**Assistant:**\n${truncateText(turn.assistantText, perMsgLimit)}`)
-  }
-  return parts.join('\n\n')
+  return result
 }
 
 export interface BuildHydrationOptions {
@@ -286,131 +466,180 @@ export interface BuildHydrationOptions {
   readonly sourceTitle: string
   readonly turns: readonly LogicalTurn[]
   readonly forkTurnIndex?: number
+  readonly forkStepIndex?: number
+  readonly checkpoints?: readonly TranscriptCheckpoint[]
+  readonly sourceTranscriptPath?: string
   readonly inheritedContext?: string
+  readonly maxBytes?: number
+  /** Legacy alias for the byte budget when maxBytes is omitted. */
   readonly maxChars?: number
   readonly now?: number
 }
 
-/**
- * 构建分叉新会话首次唤醒时一次性注入的上下文载荷。
- * 保持头部格式稳定确定，使同父同轮的兄弟分支最大化共享前缀缓存。
- */
+function sectionCost(section: string): number {
+  return section ? SECTION_SEPARATOR.length + utf8ByteLength(section) : 0
+}
+
+function formatContextSection(
+  heading: string,
+  content: string,
+  maxBytes: number,
+  keepTail = false,
+): string {
+  const prefix = heading + '\n\n'
+  const contentBudget = maxBytes - SECTION_SEPARATOR.length - utf8ByteLength(prefix)
+  if (contentBudget <= 0) return ''
+  const fitted = keepTail
+    ? abbreviateUtf8Bytes(content, contentBudget)
+    : truncateUtf8Bytes(content, contentBudget, TEXT_TRUNCATION_NOTE)
+  return fitted ? prefix + fitted : ''
+}
+
+function buildHydrationBody(
+  turns: ReturnType<typeof turnsWithinContext>,
+  checkpoint: TranscriptCheckpoint | undefined,
+  inherited: string,
+  budget: number,
+): string[] {
+  const baselineHeading = checkpoint
+    ? `## Compacted Prior Context (up to step ${checkpoint.stepIndex})`
+    : '## Inherited Ancestor Context'
+  const baselineContent = checkpoint ? checkpoint.content : inherited
+  const baseline = baselineContent ? baselineHeading + '\n\n' + baselineContent : ''
+  const blocks = turns.map(({ turn, continued }) => formatTurnBlock(turn, continued))
+  const allSections = [baseline, ...blocks].filter(Boolean)
+  if (allSections.length === 0) {
+    allSections.push('(No earlier transcript turns were available on disk; treat this as a clean branch.)')
+  }
+  if (allSections.reduce((used, section) => used + sectionCost(section), 0) <= budget) return allSections
+
+  const last = turns.at(-1)
+  if (!last) {
+    return [formatContextSection(baselineHeading, baselineContent, budget, !checkpoint)].filter(Boolean)
+  }
+
+  const earlierBlocks = blocks.slice(0, -1)
+  const hasEarlierContext = Boolean(baseline || earlierBlocks.length)
+  // Reserve a small part of the budget for history if the anchor itself is very long.
+  const historyReserve = hasEarlierContext ? Math.min(4000, Math.floor(budget / 4)) : 0
+  const anchorBudget = budget - historyReserve
+  const anchor = formatTurnBlock(last.turn, last.continued, anchorBudget - SECTION_SEPARATOR.length)
+  let remaining = budget - sectionCost(anchor)
+  const omission = '_[Earlier turns abbreviated to fit fork context budget]_'
+  const omissionReserve = earlierBlocks.length && sectionCost(omission) <= remaining
+    ? sectionCost(omission)
+    : 0
+  remaining -= omissionReserve
+
+  let ancestorSection = ''
+  if (!checkpoint && baseline) {
+    const share = earlierBlocks.length ? Math.floor(remaining / 2) : remaining
+    ancestorSection = formatContextSection(baselineHeading, inherited, share, true)
+    remaining -= sectionCost(ancestorSection)
+  }
+
+  let firstBlock = ''
+  if (!checkpoint && earlierBlocks.length && remaining >= 128) {
+    const allEarlierFit = earlierBlocks.reduce((used, block) => used + sectionCost(block), 0) <= remaining
+    const firstBudget = allEarlierFit ? remaining : Math.min(2400, Math.floor(remaining / 2))
+    firstBlock = formatTurnBlock(turns[0].turn, false, firstBudget - SECTION_SEPARATOR.length)
+    remaining -= sectionCost(firstBlock)
+  }
+
+  const checkpointReserve = checkpoint
+    ? Math.min(sectionCost(baseline), Math.ceil(remaining / 2))
+    : 0
+  const recentBlocks: string[] = []
+  const firstRecentIndex = firstBlock ? 1 : 0
+  for (let index = earlierBlocks.length - 1; index >= firstRecentIndex; index--) {
+    const avail = remaining - checkpointReserve
+    if (avail < 128) break
+    const block = earlierBlocks[index]
+    const cost = sectionCost(block)
+    if (cost <= avail) {
+      recentBlocks.push(block)
+      remaining -= cost
+      continue
+    }
+    // 遇到超大次新轮次时按可用空间精简装入（多于一轮时保留部分余量给更早的短轮次），剩余不足 2400B 时停止避免塞入碎片段
+    if (avail < 2400) break
+    const slot =
+      index > firstRecentIndex
+        ? Math.min(avail, Math.max(2400, Math.floor(avail * 0.7)))
+        : avail
+    const fitted = formatTurnBlock(turns[index].turn, turns[index].continued, slot - SECTION_SEPARATOR.length)
+    const fittedCost = sectionCost(fitted)
+    if (fitted && fittedCost <= avail) {
+      recentBlocks.push(fitted)
+      remaining -= fittedCost
+    } else {
+      break
+    }
+  }
+
+  const omitted = earlierBlocks.length - firstRecentIndex - recentBlocks.length
+  const omissionSection = omitted > 0 && omissionReserve ? omission : ''
+  if (checkpoint) {
+    if (!omissionSection) remaining += omissionReserve
+    ancestorSection = formatContextSection(baselineHeading, checkpoint.content, remaining)
+  }
+  return [ancestorSection, firstBlock, omissionSection, ...recentBlocks.reverse(), anchor].filter(Boolean)
+}
+
+/** Build the context injected when the fork session first runs. */
 export function buildForkHydrationPayload(
   targetConversationId: string,
   opts: BuildHydrationOptions,
 ): PendingHydration {
-  const maxChars = Math.max(2000, opts.maxChars ?? DEFAULT_MAX_HYDRATION_CHARS)
+  const requestedBytes = opts.maxBytes ?? opts.maxChars ?? DEFAULT_MAX_HYDRATION_BYTES
+  const maxBytes = Math.max(0, Math.floor(requestedBytes) || 0)
   const sliced = sliceTurnsUpTo(opts.turns, opts.forkTurnIndex)
-  const effectiveTurn =
-    sliced.length > 0
-      ? sliced[sliced.length - 1].turnIndex
-      : Math.max(1, opts.forkTurnIndex ?? 1)
+  const cutoffStepIndex = opts.forkStepIndex ?? sliced.at(-1)?.assistantStepIndex
+  const selected = cutoffStepIndex === undefined
+    ? sliced
+    : sliced.filter((turn) => turn.userStepIndex <= cutoffStepIndex)
+  const effectiveTurn = selected.at(-1)?.turnIndex ?? Math.max(1, opts.forkTurnIndex ?? 1)
   const safeTitle = (opts.sourceTitle || 'Untitled').replace(/[\[\]\r\n]/g, ' ').trim() || 'Untitled'
 
   const header = [
     `${FORK_CONTEXT_MARKER}conversation ${opts.sourceConversationId} right after Turn #${effectiveTurn} (title: "${safeTitle}").`,
     'Treat the inherited turns below as established prior conversation context, and continue seamlessly from the user’s next message without re-running completed earlier steps unless asked.',
   ].join(' ')
+  const boundaryNote = cutoffStepIndex === undefined
+    ? 'Only read raw historical tool records if you can verify they precede the fork boundary.'
+    : `If you need raw historical tool outputs, only read records with step_index <= ${cutoffStepIndex}. Never read later turns.`
+  const provenance = opts.sourceTranscriptPath
+    ? `\n\nParent transcript: ${opts.sourceTranscriptPath}. ${boundaryNote}`
+    : ''
 
-  const rawInherited = (opts.inheritedContext || '').trim()
-  let ancestorSection = ''
-  if (rawInherited) {
-    const ancestorBudget =
-      sliced.length === 0
-        ? Math.max(600, maxChars - header.length - 96)
-        : Math.max(400, Math.floor((maxChars - header.length - 160) * 0.42))
-    ancestorSection = `## Inherited Ancestor Context\n\n${truncateText(rawInherited, ancestorBudget)}`
-  }
-
-  const remainingMaxChars = Math.max(
-    1000,
-    maxChars - (ancestorSection ? ancestorSection.length + 12 : 0),
-  )
-
-  let body = ''
-  if (sliced.length === 0) {
-    body = ancestorSection
-      ? ''
-      : '(No earlier transcript turns were available on disk; treat this as a clean branch.)'
-  } else {
-    // 近期锚点轮（最近 2 轮，尤其是分叉切点最后一轮）分配更宽裕的单条预算，避免刚讨论完的关键结论被腰斩
-    const limitForTurnIndex = (idx: number): number =>
-      idx >= sliced.length - 2 ? ANCHOR_SINGLE_TEXT_CHARS : MAX_SINGLE_TEXT_CHARS
-
-    const blocks = sliced.map((t, idx) => formatSingleTurnBlock(t, limitForTurnIndex(idx)))
-    const joined = blocks.join('\n\n---\n\n')
-    if (joined.length + header.length + 128 <= remainingMaxChars) {
-      body = joined
-    } else if (sliced.length > 2) {
-      // 预算紧张时优先保住首轮（原始目标）+ 从分叉锚点倒推尽量多近期完整轮次，充分利用预算
-      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120)
-      const headBudget = Math.min(2400, Math.max(260, Math.floor(bodyBudget * 0.2)))
-      const headPerMsg = Math.max(120, Math.floor((headBudget - 80) / 2))
-      const headBlock = formatSingleTurnBlock(sliced[0], headPerMsg)
-
-      const tailTurns: LogicalTurn[] = []
-      const tailBlocks: string[] = []
-      const sepLen = '\n\n---\n\n'.length
-      const middleReserve = 120
-      let used = headBlock.length + middleReserve
-
-      for (let idx = sliced.length - 1; idx >= 1; idx--) {
-        const candidate = formatSingleTurnBlock(sliced[idx], limitForTurnIndex(idx))
-        const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0)
-        if (tailBlocks.length === 0) {
-          if (used + addLen <= bodyBudget) {
-            tailBlocks.unshift(candidate)
-            tailTurns.unshift(sliced[idx])
-            used += addLen
-          } else {
-            const avail = Math.max(240, bodyBudget - used)
-            const tailPerMsg = Math.max(120, Math.floor((avail - 80) / 2))
-            const trimmedTail = formatSingleTurnBlock(sliced[idx], tailPerMsg)
-            tailBlocks.unshift(trimmedTail)
-            tailTurns.unshift(sliced[idx])
-            used += trimmedTail.length
-            break
-          }
-        } else if (used + addLen <= bodyBudget) {
-          tailBlocks.unshift(candidate)
-          tailTurns.unshift(sliced[idx])
-          used += addLen
-        } else {
-          break
-        }
-      }
-
-      const formatMiddleSummary = (omittedCount: number): string =>
-        `\n\n---\n\n_[${omittedCount} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
-
-      let omitted = sliced.length - 1 - tailTurns.length
-      if (omitted > 0) {
-        let middleSummary = formatMiddleSummary(omitted)
-        body = `${headBlock}${middleSummary}${tailBlocks.join('\n\n---\n\n')}`
-        // 若叠加 middleSummary 后略超预算，逐轮弹出最老的一轮而非一次性丢光中间近期轮次
-        while (body.length > bodyBudget && tailBlocks.length > 1) {
-          tailBlocks.shift()
-          tailTurns.shift()
-          omitted = sliced.length - 1 - tailTurns.length
-          middleSummary = formatMiddleSummary(omitted)
-          body = `${headBlock}${middleSummary}${tailBlocks.join('\n\n---\n\n')}`
-        }
-        if (body.length > bodyBudget) {
-          const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4))
-          body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`
-        }
-      } else {
-        body = [headBlock, ...tailBlocks].join('\n\n---\n\n')
-      }
-    } else {
-      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64)
-      const perMsg = Math.max(140, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)))
-      body = sliced.map((t) => formatSingleTurnBlock(t, perMsg)).join('\n\n---\n\n')
+  let checkpoint: TranscriptCheckpoint | undefined
+  for (const candidate of opts.checkpoints ?? []) {
+    if (
+      cutoffStepIndex !== undefined &&
+      candidate.stepIndex <= cutoffStepIndex &&
+      (!checkpoint || candidate.stepIndex >= checkpoint.stepIndex)
+    ) {
+      checkpoint = candidate
     }
   }
 
-  const sections = [header, ancestorSection, body].filter(Boolean)
-  const systemMessage = sections.join('\n\n---\n\n')
+  const markerBytes = utf8ByteLength(FORK_CONTEXT_END_MARKER)
+  const footer = '\n\n' + FORK_CONTEXT_END_MARKER
+  const sectionBudget = Math.max(0, maxBytes - utf8ByteLength(footer))
+  const headerBudget = Math.min(sectionBudget, Math.max(1024, Math.floor(sectionBudget / 4)))
+  const fittedHeader = truncateUtf8Bytes(header + provenance, headerBudget)
+  const body = fittedHeader
+    ? buildHydrationBody(
+      turnsWithinContext(selected, cutoffStepIndex, checkpoint),
+      checkpoint,
+      stripForkContextEndMarker(opts.inheritedContext ?? ''),
+      sectionBudget - utf8ByteLength(fittedHeader),
+    )
+    : []
+  // Budgets smaller than the marker itself cannot carry a valid context.
+  const systemMessage = fittedHeader
+    ? [fittedHeader, ...body].join(SECTION_SEPARATOR) + footer
+    : maxBytes >= markerBytes ? FORK_CONTEXT_END_MARKER : ''
 
   return {
     conversationId: targetConversationId,

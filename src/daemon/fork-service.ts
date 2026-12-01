@@ -4,6 +4,7 @@ import {
   buildForkHydrationPayload,
   extractInheritedForkContext,
   parseTranscriptBundle,
+  resolveModelUpToStep,
   resolveTurnIndexFromHints,
   sliceTurnsUpTo,
   type ParsedTranscriptData,
@@ -49,6 +50,7 @@ export interface ArchiveBranchesResult {
 interface CachedTranscriptBundle extends ParsedTranscriptData {
   readonly sig: string
   readonly raw: string
+  readonly filePath?: string
 }
 
 const TRANSCRIPT_CACHE_MAX = 16
@@ -183,6 +185,7 @@ export class ForkService {
         sig: '',
         raw: '',
         turns: [],
+        checkpoints: [],
         meta: { conversationId: '', totalTurns: 0, turns: [] },
       }
     }
@@ -193,6 +196,7 @@ export class ForkService {
         sig: '',
         raw: '',
         turns: [],
+        checkpoints: [],
         meta: { conversationId, totalTurns: 0, turns: [] },
       }
     }
@@ -213,6 +217,7 @@ export class ForkService {
     const bundle: CachedTranscriptBundle = {
       sig: found.sig,
       raw,
+      filePath: found.filePath,
       ...parsed,
     }
     if (this.transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
@@ -248,42 +253,61 @@ export class ForkService {
 
   private async resolveInheritedContext(
     sourceId: string,
-    rawTranscript: string,
+    sourceBundle: CachedTranscriptBundle,
+    cutoffStepIndex: number | undefined,
     depth = 0,
     visited: Set<string> = new Set(),
   ): Promise<string | undefined> {
     if (depth > 3 || visited.has(sourceId)) return undefined
     visited.add(sourceId)
 
-    // 1. 若源子分支尚未被首次消费，直接继承其 pending-hydration 中的完整上下文
-    const pending = this.store.readPendingHydration(sourceId)
-    if (pending?.systemMessage?.trim()) {
-      return pending.systemMessage.trim()
+    // An eligible checkpoint already includes the fork's inherited history.
+    if (
+      cutoffStepIndex !== undefined &&
+      sourceBundle.checkpoints.some((checkpoint) => checkpoint.stepIndex <= cutoffStepIndex)
+    ) {
+      return undefined
     }
 
-    // 2. 若源子分支已运行过，优先从其日志提取已注入的祖先分叉上下文（兼容宿主 hook 包装前缀）
-    const fromTranscript = extractInheritedForkContext(rawTranscript)
+    // 1. 若源子分支已运行且轨迹已有完整交付的祖先分叉上下文，优先直接提取（兼容宿主 hook 包装前缀）
+    const fromTranscript = extractInheritedForkContext(sourceBundle.raw)
     if (fromTranscript) return fromTranscript
+
+    // 2. 若源子分支尚未完成注入（包括尚未打开，或已写入 Step 0 USER_INPUT 但 SessionStart 尚未交付），继承其 pending-hydration
+    const pending = this.store.readPendingHydration(sourceId)
+    if (pending?.systemMessage?.trim()) return pending.systemMessage.trim()
 
     // 3. 兜底：若血缘表中存在父会话，回溯重建父会话截断至分叉轮次的上下文（使用真实父标题而非 UUID）
     const edge = this.store.getState().lineage[sourceId]
     if (!edge?.parentId || visited.has(edge.parentId)) return undefined
     const parentBundle = this.loadTranscriptBundle(edge.parentId)
+    const parentCutoff = edge.forkStepIndex
+      ?? sliceTurnsUpTo(parentBundle.turns, edge.forkTurnIndex).at(-1)?.assistantStepIndex
     const grandparentCtx = await this.resolveInheritedContext(
       edge.parentId,
-      parentBundle.raw,
+      parentBundle,
+      parentCutoff,
       depth + 1,
       visited,
     )
-    if (parentBundle.turns.length === 0 && !grandparentCtx) return undefined
+    if (
+      parentBundle.turns.length === 0 &&
+      !grandparentCtx &&
+      (parentCutoff === undefined || !parentBundle.checkpoints.some((checkpoint) => checkpoint.stepIndex <= parentCutoff))
+    ) {
+      return undefined
+    }
     const parentTitle = await this.resolveConversationTitle(edge.parentId)
     const reconstructed = buildForkHydrationPayload(sourceId, {
       sourceConversationId: edge.parentId,
       sourceTitle: parentTitle,
       turns: parentBundle.turns,
       forkTurnIndex: edge.forkTurnIndex,
+      forkStepIndex: edge.forkStepIndex,
+      checkpoints: parentBundle.checkpoints,
+      sourceTranscriptPath: parentBundle.filePath,
       inheritedContext: grandparentCtx,
-      maxChars: 24_000,
+      maxBytes: 22_000,
     })
     return reconstructed.systemMessage
   }
@@ -323,7 +347,6 @@ export class ForkService {
       params.responseTailHint,
       params.userHint,
     )
-    const inheritedContext = await this.resolveInheritedContext(sourceId, sourceBundle.raw)
     const sliced = sliceTurnsUpTo(turns, resolvedTurnHint)
     const effectiveTurn =
       sliced.length > 0
@@ -331,13 +354,15 @@ export class ForkService {
         : Math.max(1, Math.floor(resolvedTurnHint ?? 1))
     const forkStepIndex =
       sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : undefined
+    const forkModel = resolveModelUpToStep(sourceBundle, forkStepIndex)
+    const inheritedContext = await this.resolveInheritedContext(sourceId, sourceBundle, forkStepIndex)
 
     const ordinal = this.store.getNextBranchOrdinal(sourceId)
     const title = params.customTitle?.trim()
       ? params.customTitle.trim().slice(0, 120)
       : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language)
 
-    // 透传父会话最近使用的 model，避免新分支默认回落 flash 引发模型缓存池错配；若旧/退役模型被服务端拒绝则自动降级重试
+    // Use the model at the fork boundary. Retry with the default if the host rejects it.
     const baseCreateInput = {
       projectId,
       environmentId,
@@ -345,11 +370,11 @@ export class ForkService {
       tags: ['thread-kit:fork', `fork-parent:${sourceId}`, `fork-turn:${effectiveTurn}`],
     }
     let created: ConversationRecord
-    if (sourceBundle.lastModel) {
+    if (forkModel) {
       try {
         created = await this.api.createConversation({
           ...baseCreateInput,
-          model: sourceBundle.lastModel,
+          model: forkModel,
         })
       } catch (err: unknown) {
         if (
@@ -357,7 +382,7 @@ export class ForkService {
           (err.status === 400 || err.status === 404 || err.status === 422 || /model/i.test(err.message))
         ) {
           console.warn(
-            `[thread-kit] CreateConversation rejected model "${sourceBundle.lastModel}" (${err.message}); retrying with default model`,
+            `[thread-kit] CreateConversation rejected model "${forkModel}" (${err.message}); retrying with default model`,
           )
           created = await this.api.createConversation(baseCreateInput)
         } else {
@@ -374,6 +399,9 @@ export class ForkService {
       sourceTitle,
       turns,
       forkTurnIndex: effectiveTurn,
+      forkStepIndex,
+      checkpoints: sourceBundle.checkpoints,
+      sourceTranscriptPath: sourceBundle.filePath,
       inheritedContext,
     })
     this.store.writePendingHydration(hydration)

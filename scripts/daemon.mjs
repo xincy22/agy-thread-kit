@@ -347,9 +347,64 @@ import path from "node:path";
 
 // src/core/transcript.ts
 var FORK_CONTEXT_MARKER = "This conversation was forked from ";
-var DEFAULT_MAX_HYDRATION_CHARS = 48e3;
-var MAX_SINGLE_TEXT_CHARS = 4e3;
-var ANCHOR_SINGLE_TEXT_CHARS = 12e3;
+var FORK_CONTEXT_END_MARKER = "<!-- thread-kit:fork-end -->";
+var DEFAULT_MAX_HYDRATION_BYTES = 44e3;
+var HOST_TRUNCATION_TAIL_RE = /<truncated \d+ bytes>(?:\s*(?:\r?\n)+\s*NOTE: The output was truncated[^\r\n]*)?\s*$/i;
+function isHostTruncatedContent(content, truncatedFields) {
+  if (Array.isArray(truncatedFields) && truncatedFields.includes("content")) {
+    return true;
+  }
+  const trimmed = content.trim().replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, "").trimEnd();
+  return HOST_TRUNCATION_TAIL_RE.test(trimmed);
+}
+var utf8Encoder = typeof TextEncoder === "undefined" ? void 0 : new TextEncoder();
+var SECTION_SEPARATOR = "\n\n---\n\n";
+var TEXT_TRUNCATION_NOTE = "\n... [truncated]";
+var MIDDLE_OMISSION_NOTE = "\n\n_[Middle content abbreviated to fit fork context budget]_\n\n";
+function codePointByteLength(codePoint) {
+  if (codePoint <= 127) return 1;
+  if (codePoint <= 2047) return 2;
+  return codePoint <= 65535 ? 3 : 4;
+}
+function utf8ByteLength(text) {
+  if (utf8Encoder) return utf8Encoder.encode(text).length;
+  let bytes = 0;
+  for (const character of text) bytes += codePointByteLength(character.codePointAt(0));
+  return bytes;
+}
+function truncateUtf8Bytes(text, maxBytes, suffix = "") {
+  const limit = Math.max(0, Math.floor(maxBytes) || 0);
+  if (utf8ByteLength(text) <= limit) return text;
+  const suffixBytes = utf8ByteLength(suffix);
+  const ending = suffixBytes <= limit ? suffix : "";
+  const prefixBudget = limit - (ending ? suffixBytes : 0);
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    bytes += codePointByteLength(character.codePointAt(0));
+    if (bytes > prefixBudget) break;
+    end += character.length;
+  }
+  return text.slice(0, end) + ending;
+}
+function abbreviateUtf8Bytes(text, maxBytes) {
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const available = maxBytes - utf8ByteLength(MIDDLE_OMISSION_NOTE);
+  if (available < 8) return truncateUtf8Bytes(text, maxBytes);
+  const headBudget = Math.floor(available / 2);
+  const tailBudget = available - headBudget;
+  let start = text.length;
+  let tailBytes = 0;
+  while (start > 0) {
+    const lastUnit = text.charCodeAt(start - 1);
+    const pairStart = lastUnit >= 56320 && lastUnit <= 57343 && start >= 2 ? text.codePointAt(start - 2) : 0;
+    const isPair = pairStart > 65535;
+    tailBytes += codePointByteLength(isPair ? pairStart : lastUnit);
+    if (tailBytes > tailBudget) break;
+    start -= isPair ? 2 : 1;
+  }
+  return truncateUtf8Bytes(text, headBudget) + MIDDLE_OMISSION_NOTE + text.slice(start);
+}
 function cleanUserContent(raw) {
   if (!raw) return "";
   let text = raw;
@@ -359,12 +414,6 @@ function cleanUserContent(raw) {
   }
   text = text.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "").replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "").replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, "");
   return text.trim();
-}
-function truncateText(text, limit) {
-  const clean = text.trim();
-  if (clean.length <= limit) return clean;
-  return `${clean.slice(0, Math.max(0, limit - 16))}
-... [truncated]`;
 }
 function normalizeMatchKey(raw) {
   if (!raw || typeof raw !== "string") return "";
@@ -390,6 +439,7 @@ function extractHeadTailKey(raw, sliceLen = 72) {
 }
 function extractInheritedForkContext(jsonlText) {
   if (!jsonlText || typeof jsonlText !== "string") return void 0;
+  let legacyMatch;
   for (const rawLine of jsonlText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -399,31 +449,44 @@ function extractInheritedForkContext(jsonlText) {
     } catch {
       continue;
     }
-    const stepType = typeof step.type === "string" ? step.type : "";
-    const content = typeof step.content === "string" ? step.content.trim() : "";
+    const stepType = step?.type;
+    const content = typeof step?.content === "string" ? step.content.trim() : "";
     if (!content) continue;
-    if (stepType === "SYSTEM_MESSAGE" && content.includes(FORK_CONTEXT_MARKER)) {
+    if (stepType === "SYSTEM_MESSAGE" && content.includes(FORK_CONTEXT_MARKER) && !isHostTruncatedContent(content, step?.truncated_fields)) {
       const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content);
       let clean = (innerMatch ? innerMatch[1] : content).trim();
       clean = clean.replace(/^The following system message was injected by a [A-Za-z0-9_-]+ hook:\s*/i, "").trim();
       const markerIdx = clean.indexOf(FORK_CONTEXT_MARKER);
       if (markerIdx >= 0) {
-        return clean.slice(markerIdx).trim();
+        const extracted = clean.slice(markerIdx).trim();
+        if (extracted.endsWith(FORK_CONTEXT_END_MARKER)) {
+          return stripForkContextEndMarker(extracted);
+        }
+        if (legacyMatch === void 0) {
+          legacyMatch = stripForkContextEndMarker(extracted);
+        }
       }
     }
   }
-  return void 0;
+  return legacyMatch;
+}
+function stripForkContextEndMarker(text) {
+  const clean = text.trim();
+  return clean.endsWith(FORK_CONTEXT_END_MARKER) ? clean.slice(0, -FORK_CONTEXT_END_MARKER.length).trimEnd() : clean;
 }
 function parseTranscriptBundle(conversationId, jsonlText) {
   if (!jsonlText || typeof jsonlText !== "string") {
     return {
       turns: [],
-      meta: { conversationId, totalTurns: 0, turns: [] }
+      meta: { conversationId, totalTurns: 0, turns: [] },
+      checkpoints: []
     };
   }
   const acc = [];
   let active = null;
   let lastModel;
+  const checkpoints = [];
+  const modelSteps = [];
   for (const rawLine of jsonlText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -433,9 +496,14 @@ function parseTranscriptBundle(conversationId, jsonlText) {
     } catch {
       continue;
     }
-    const stepIndex = typeof step.step_index === "number" ? step.step_index : -1;
-    const stepType = typeof step.type === "string" ? step.type : "";
-    const content = typeof step.content === "string" ? step.content : "";
+    const stepIndex = typeof step?.step_index === "number" ? step.step_index : -1;
+    const stepType = step?.type;
+    const content = typeof step?.content === "string" ? step.content : "";
+    const createdAt = typeof step?.created_at === "string" ? step.created_at : void 0;
+    if (stepType === "CHECKPOINT" && stepIndex >= 0) {
+      const summary = content.trim();
+      if (summary) checkpoints.push({ stepIndex, content: summary, ...createdAt !== void 0 ? { createdAt } : {} });
+    }
     if (stepType === "USER_INPUT") {
       active = {
         turnIndex: acc.length + 1,
@@ -443,28 +511,41 @@ function parseTranscriptBundle(conversationId, jsonlText) {
         assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
         userText: cleanUserContent(content),
         assistantParts: [],
+        assistantSteps: [],
         toolNames: /* @__PURE__ */ new Set(),
-        createdAt: typeof step.created_at === "string" ? step.created_at : void 0
+        createdAt
       };
       acc.push(active);
       continue;
     }
     if (stepType === "PLANNER_RESPONSE") {
-      if (typeof step.model === "string" && step.model.trim()) {
-        lastModel = step.model.trim();
+      const model = typeof step.model === "string" ? step.model.trim() : "";
+      if (model) {
+        lastModel = model;
+        if (stepIndex >= 0) modelSteps.push({ stepIndex, model });
       }
       if (!active) continue;
-      if (stepIndex >= 0) {
-        active.assistantStepIndex = stepIndex;
-      }
+      const trimmed = content.trim();
+      if (model) active.model = model;
+      const stepTools = [];
       if (Array.isArray(step.tool_calls)) {
         for (const tc of step.tool_calls) {
           if (typeof tc?.name === "string" && tc.name.trim()) {
-            active.toolNames.add(tc.name.trim());
+            const name = tc.name.trim();
+            active.toolNames.add(name);
+            if (!stepTools.includes(name)) stepTools.push(name);
           }
         }
       }
-      const trimmed = content.trim();
+      if (stepIndex >= 0) {
+        active.assistantStepIndex = stepIndex;
+        active.assistantSteps.push({
+          stepIndex,
+          text: trimmed,
+          ...model ? { model } : {},
+          ...stepTools.length > 0 ? { toolNames: stepTools } : {}
+        });
+      }
       if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
         active.assistantParts.push(trimmed);
       }
@@ -480,6 +561,8 @@ function parseTranscriptBundle(conversationId, jsonlText) {
       assistantStepIndex: t.assistantStepIndex,
       userText: t.userText,
       assistantText,
+      ...t.assistantSteps.length > 0 ? { assistantSteps: t.assistantSteps } : {},
+      ...t.model ? { model: t.model } : {},
       toolNames: [...t.toolNames],
       createdAt: t.createdAt
     });
@@ -505,13 +588,25 @@ function parseTranscriptBundle(conversationId, jsonlText) {
   }
   return {
     turns,
+    checkpoints,
     meta: {
       conversationId,
       totalTurns: metaTurns.length,
       turns: metaTurns
     },
+    ...modelSteps.length > 0 ? { modelSteps } : {},
     ...lastModel ? { lastModel } : {}
   };
+}
+function resolveModelUpToStep(bundle, maxStepIndex) {
+  if (maxStepIndex === void 0) return bundle.lastModel;
+  let latest;
+  for (const step of bundle.modelSteps ?? []) {
+    if (step.stepIndex <= maxStepIndex && (!latest || step.stepIndex >= latest.stepIndex)) {
+      latest = step;
+    }
+  }
+  return latest?.model;
 }
 function sliceTurnsUpTo(turns, turnIndex) {
   if (turns.length === 0) return [];
@@ -521,121 +616,169 @@ function sliceTurnsUpTo(turns, turnIndex) {
   const clamped = Math.min(Math.floor(turnIndex), turns.length);
   return turns.slice(0, clamped);
 }
-function formatSingleTurnBlock(turn, perMsgLimit) {
-  const parts = [`### Turn ${turn.turnIndex}`];
-  if (turn.userText) {
-    parts.push(`**User:**
-${truncateText(turn.userText, perMsgLimit)}`);
+function formatTurnBlock(turn, continued, maxBytes = Infinity) {
+  const heading = `### Turn ${turn.turnIndex}${continued ? " (continued after compaction)" : ""}`;
+  const userLabel = turn.userText ? "\n\n**User:**\n" : "";
+  const assistantLabel = turn.assistantText ? "\n\n**Assistant:**\n" : "";
+  const tools = turn.toolNames.length > 0 ? `
+
+_Tools used: ${turn.toolNames.slice(0, 12).join(", ")}_` : "";
+  const full = heading + userLabel + turn.userText + tools + assistantLabel + turn.assistantText;
+  if (maxBytes === Infinity || utf8ByteLength(full) <= maxBytes) return full;
+  const contentBudget = maxBytes - utf8ByteLength(heading + userLabel + assistantLabel);
+  if (contentBudget <= 0) return truncateUtf8Bytes(heading, maxBytes);
+  const maxAssistantShare = Math.max(contentBudget - 2400, Math.floor(contentBudget * 0.75));
+  const reservedAssistant = assistantLabel ? Math.min(utf8ByteLength(turn.assistantText), maxAssistantShare) : 0;
+  const userBudget = assistantLabel ? Math.max(Math.min(2400, Math.floor(contentBudget / 4)), contentBudget - reservedAssistant) : contentBudget;
+  const user = truncateUtf8Bytes(turn.userText, userBudget, TEXT_TRUNCATION_NOTE);
+  const assistant = abbreviateUtf8Bytes(turn.assistantText, contentBudget - utf8ByteLength(user));
+  const used = utf8ByteLength(user) + utf8ByteLength(assistant);
+  const fittedTools = used + utf8ByteLength(tools) <= contentBudget ? tools : "";
+  return heading + userLabel + user + fittedTools + assistantLabel + assistant;
+}
+function turnsWithinContext(turns, cutoffStepIndex, checkpoint) {
+  const result = [];
+  for (const turn of turns) {
+    const continued = checkpoint !== void 0 && turn.userStepIndex <= checkpoint.stepIndex;
+    if (continued && turn.assistantStepIndex <= checkpoint.stepIndex) continue;
+    const cutWithinTurn = cutoffStepIndex !== void 0 && turn.assistantStepIndex > cutoffStepIndex;
+    if (!continued && !cutWithinTurn) {
+      result.push({ turn, continued });
+      continue;
+    }
+    const parts = [];
+    const inRangeTools = /* @__PURE__ */ new Set();
+    for (const step of turn.assistantSteps ?? []) {
+      if (continued && step.stepIndex <= checkpoint.stepIndex) continue;
+      if (cutoffStepIndex !== void 0 && step.stepIndex > cutoffStepIndex) continue;
+      if (step.text && parts[parts.length - 1] !== step.text) parts.push(step.text);
+      for (const name of step.toolNames ?? []) inRangeTools.add(name);
+    }
+    if (continued && parts.length === 0 && inRangeTools.size === 0) continue;
+    result.push({
+      turn: {
+        ...turn,
+        userText: continued ? "" : turn.userText,
+        assistantText: parts.join("\n\n"),
+        toolNames: [...inRangeTools]
+      },
+      continued
+    });
   }
-  if (turn.toolNames.length > 0) {
-    parts.push(`_Tools used: ${turn.toolNames.slice(0, 12).join(", ")}_`);
+  return result;
+}
+function sectionCost(section) {
+  return section ? SECTION_SEPARATOR.length + utf8ByteLength(section) : 0;
+}
+function formatContextSection(heading, content, maxBytes, keepTail = false) {
+  const prefix = heading + "\n\n";
+  const contentBudget = maxBytes - SECTION_SEPARATOR.length - utf8ByteLength(prefix);
+  if (contentBudget <= 0) return "";
+  const fitted = keepTail ? abbreviateUtf8Bytes(content, contentBudget) : truncateUtf8Bytes(content, contentBudget, TEXT_TRUNCATION_NOTE);
+  return fitted ? prefix + fitted : "";
+}
+function buildHydrationBody(turns, checkpoint, inherited, budget) {
+  const baselineHeading = checkpoint ? `## Compacted Prior Context (up to step ${checkpoint.stepIndex})` : "## Inherited Ancestor Context";
+  const baselineContent = checkpoint ? checkpoint.content : inherited;
+  const baseline = baselineContent ? baselineHeading + "\n\n" + baselineContent : "";
+  const blocks = turns.map(({ turn, continued }) => formatTurnBlock(turn, continued));
+  const allSections = [baseline, ...blocks].filter(Boolean);
+  if (allSections.length === 0) {
+    allSections.push("(No earlier transcript turns were available on disk; treat this as a clean branch.)");
   }
-  if (turn.assistantText) {
-    parts.push(`**Assistant:**
-${truncateText(turn.assistantText, perMsgLimit)}`);
+  if (allSections.reduce((used, section) => used + sectionCost(section), 0) <= budget) return allSections;
+  const last = turns.at(-1);
+  if (!last) {
+    return [formatContextSection(baselineHeading, baselineContent, budget, !checkpoint)].filter(Boolean);
   }
-  return parts.join("\n\n");
+  const earlierBlocks = blocks.slice(0, -1);
+  const hasEarlierContext = Boolean(baseline || earlierBlocks.length);
+  const historyReserve = hasEarlierContext ? Math.min(4e3, Math.floor(budget / 4)) : 0;
+  const anchorBudget = budget - historyReserve;
+  const anchor = formatTurnBlock(last.turn, last.continued, anchorBudget - SECTION_SEPARATOR.length);
+  let remaining = budget - sectionCost(anchor);
+  const omission = "_[Earlier turns abbreviated to fit fork context budget]_";
+  const omissionReserve = earlierBlocks.length && sectionCost(omission) <= remaining ? sectionCost(omission) : 0;
+  remaining -= omissionReserve;
+  let ancestorSection = "";
+  if (!checkpoint && baseline) {
+    const share = earlierBlocks.length ? Math.floor(remaining / 2) : remaining;
+    ancestorSection = formatContextSection(baselineHeading, inherited, share, true);
+    remaining -= sectionCost(ancestorSection);
+  }
+  let firstBlock = "";
+  if (!checkpoint && earlierBlocks.length && remaining >= 128) {
+    const allEarlierFit = earlierBlocks.reduce((used, block) => used + sectionCost(block), 0) <= remaining;
+    const firstBudget = allEarlierFit ? remaining : Math.min(2400, Math.floor(remaining / 2));
+    firstBlock = formatTurnBlock(turns[0].turn, false, firstBudget - SECTION_SEPARATOR.length);
+    remaining -= sectionCost(firstBlock);
+  }
+  const checkpointReserve = checkpoint ? Math.min(sectionCost(baseline), Math.ceil(remaining / 2)) : 0;
+  const recentBlocks = [];
+  const firstRecentIndex = firstBlock ? 1 : 0;
+  for (let index = earlierBlocks.length - 1; index >= firstRecentIndex; index--) {
+    const avail = remaining - checkpointReserve;
+    if (avail < 128) break;
+    const block = earlierBlocks[index];
+    const cost = sectionCost(block);
+    if (cost <= avail) {
+      recentBlocks.push(block);
+      remaining -= cost;
+      continue;
+    }
+    if (avail < 2400) break;
+    const slot = index > firstRecentIndex ? Math.min(avail, Math.max(2400, Math.floor(avail * 0.7))) : avail;
+    const fitted = formatTurnBlock(turns[index].turn, turns[index].continued, slot - SECTION_SEPARATOR.length);
+    const fittedCost = sectionCost(fitted);
+    if (fitted && fittedCost <= avail) {
+      recentBlocks.push(fitted);
+      remaining -= fittedCost;
+    } else {
+      break;
+    }
+  }
+  const omitted = earlierBlocks.length - firstRecentIndex - recentBlocks.length;
+  const omissionSection = omitted > 0 && omissionReserve ? omission : "";
+  if (checkpoint) {
+    if (!omissionSection) remaining += omissionReserve;
+    ancestorSection = formatContextSection(baselineHeading, checkpoint.content, remaining);
+  }
+  return [ancestorSection, firstBlock, omissionSection, ...recentBlocks.reverse(), anchor].filter(Boolean);
 }
 function buildForkHydrationPayload(targetConversationId, opts) {
-  const maxChars = Math.max(2e3, opts.maxChars ?? DEFAULT_MAX_HYDRATION_CHARS);
+  const requestedBytes = opts.maxBytes ?? opts.maxChars ?? DEFAULT_MAX_HYDRATION_BYTES;
+  const maxBytes = Math.max(0, Math.floor(requestedBytes) || 0);
   const sliced = sliceTurnsUpTo(opts.turns, opts.forkTurnIndex);
-  const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, opts.forkTurnIndex ?? 1);
+  const cutoffStepIndex = opts.forkStepIndex ?? sliced.at(-1)?.assistantStepIndex;
+  const selected = cutoffStepIndex === void 0 ? sliced : sliced.filter((turn) => turn.userStepIndex <= cutoffStepIndex);
+  const effectiveTurn = selected.at(-1)?.turnIndex ?? Math.max(1, opts.forkTurnIndex ?? 1);
   const safeTitle = (opts.sourceTitle || "Untitled").replace(/[\[\]\r\n]/g, " ").trim() || "Untitled";
   const header = [
     `${FORK_CONTEXT_MARKER}conversation ${opts.sourceConversationId} right after Turn #${effectiveTurn} (title: "${safeTitle}").`,
     "Treat the inherited turns below as established prior conversation context, and continue seamlessly from the user\u2019s next message without re-running completed earlier steps unless asked."
   ].join(" ");
-  const rawInherited = (opts.inheritedContext || "").trim();
-  let ancestorSection = "";
-  if (rawInherited) {
-    const ancestorBudget = sliced.length === 0 ? Math.max(600, maxChars - header.length - 96) : Math.max(400, Math.floor((maxChars - header.length - 160) * 0.42));
-    ancestorSection = `## Inherited Ancestor Context
+  const boundaryNote = cutoffStepIndex === void 0 ? "Only read raw historical tool records if you can verify they precede the fork boundary." : `If you need raw historical tool outputs, only read records with step_index <= ${cutoffStepIndex}. Never read later turns.`;
+  const provenance = opts.sourceTranscriptPath ? `
 
-${truncateText(rawInherited, ancestorBudget)}`;
-  }
-  const remainingMaxChars = Math.max(
-    1e3,
-    maxChars - (ancestorSection ? ancestorSection.length + 12 : 0)
-  );
-  let body = "";
-  if (sliced.length === 0) {
-    body = ancestorSection ? "" : "(No earlier transcript turns were available on disk; treat this as a clean branch.)";
-  } else {
-    const limitForTurnIndex = (idx) => idx >= sliced.length - 2 ? ANCHOR_SINGLE_TEXT_CHARS : MAX_SINGLE_TEXT_CHARS;
-    const blocks = sliced.map((t, idx) => formatSingleTurnBlock(t, limitForTurnIndex(idx)));
-    const joined = blocks.join("\n\n---\n\n");
-    if (joined.length + header.length + 128 <= remainingMaxChars) {
-      body = joined;
-    } else if (sliced.length > 2) {
-      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120);
-      const headBudget = Math.min(2400, Math.max(260, Math.floor(bodyBudget * 0.2)));
-      const headPerMsg = Math.max(120, Math.floor((headBudget - 80) / 2));
-      const headBlock = formatSingleTurnBlock(sliced[0], headPerMsg);
-      const tailTurns = [];
-      const tailBlocks = [];
-      const sepLen = "\n\n---\n\n".length;
-      const middleReserve = 120;
-      let used = headBlock.length + middleReserve;
-      for (let idx = sliced.length - 1; idx >= 1; idx--) {
-        const candidate = formatSingleTurnBlock(sliced[idx], limitForTurnIndex(idx));
-        const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0);
-        if (tailBlocks.length === 0) {
-          if (used + addLen <= bodyBudget) {
-            tailBlocks.unshift(candidate);
-            tailTurns.unshift(sliced[idx]);
-            used += addLen;
-          } else {
-            const avail = Math.max(240, bodyBudget - used);
-            const tailPerMsg = Math.max(120, Math.floor((avail - 80) / 2));
-            const trimmedTail = formatSingleTurnBlock(sliced[idx], tailPerMsg);
-            tailBlocks.unshift(trimmedTail);
-            tailTurns.unshift(sliced[idx]);
-            used += trimmedTail.length;
-            break;
-          }
-        } else if (used + addLen <= bodyBudget) {
-          tailBlocks.unshift(candidate);
-          tailTurns.unshift(sliced[idx]);
-          used += addLen;
-        } else {
-          break;
-        }
-      }
-      const formatMiddleSummary = (omittedCount) => `
-
----
-
-_[${omittedCount} earlier middle turn(s) abbreviated to fit fork context budget]_
-
----
-
-`;
-      let omitted = sliced.length - 1 - tailTurns.length;
-      if (omitted > 0) {
-        let middleSummary = formatMiddleSummary(omitted);
-        body = `${headBlock}${middleSummary}${tailBlocks.join("\n\n---\n\n")}`;
-        while (body.length > bodyBudget && tailBlocks.length > 1) {
-          tailBlocks.shift();
-          tailTurns.shift();
-          omitted = sliced.length - 1 - tailTurns.length;
-          middleSummary = formatMiddleSummary(omitted);
-          body = `${headBlock}${middleSummary}${tailBlocks.join("\n\n---\n\n")}`;
-        }
-        if (body.length > bodyBudget) {
-          const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4));
-          body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`;
-        }
-      } else {
-        body = [headBlock, ...tailBlocks].join("\n\n---\n\n");
-      }
-    } else {
-      const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64);
-      const perMsg = Math.max(140, Math.floor((bodyBudget - 120) / Math.max(1, sliced.length * 2)));
-      body = sliced.map((t) => formatSingleTurnBlock(t, perMsg)).join("\n\n---\n\n");
+Parent transcript: ${opts.sourceTranscriptPath}. ${boundaryNote}` : "";
+  let checkpoint;
+  for (const candidate of opts.checkpoints ?? []) {
+    if (cutoffStepIndex !== void 0 && candidate.stepIndex <= cutoffStepIndex && (!checkpoint || candidate.stepIndex >= checkpoint.stepIndex)) {
+      checkpoint = candidate;
     }
   }
-  const sections = [header, ancestorSection, body].filter(Boolean);
-  const systemMessage = sections.join("\n\n---\n\n");
+  const markerBytes = utf8ByteLength(FORK_CONTEXT_END_MARKER);
+  const footer = "\n\n" + FORK_CONTEXT_END_MARKER;
+  const sectionBudget = Math.max(0, maxBytes - utf8ByteLength(footer));
+  const headerBudget = Math.min(sectionBudget, Math.max(1024, Math.floor(sectionBudget / 4)));
+  const fittedHeader = truncateUtf8Bytes(header + provenance, headerBudget);
+  const body = fittedHeader ? buildHydrationBody(
+    turnsWithinContext(selected, cutoffStepIndex, checkpoint),
+    checkpoint,
+    stripForkContextEndMarker(opts.inheritedContext ?? ""),
+    sectionBudget - utf8ByteLength(fittedHeader)
+  ) : [];
+  const systemMessage = fittedHeader ? [fittedHeader, ...body].join(SECTION_SEPARATOR) + footer : maxBytes >= markerBytes ? FORK_CONTEXT_END_MARKER : "";
   return {
     conversationId: targetConversationId,
     sourceConversationId: opts.sourceConversationId,
@@ -830,6 +973,7 @@ var ForkService = class {
         sig: "",
         raw: "",
         turns: [],
+        checkpoints: [],
         meta: { conversationId: "", totalTurns: 0, turns: [] }
       };
     }
@@ -840,6 +984,7 @@ var ForkService = class {
         sig: "",
         raw: "",
         turns: [],
+        checkpoints: [],
         meta: { conversationId, totalTurns: 0, turns: [] }
       };
     }
@@ -859,6 +1004,7 @@ var ForkService = class {
     const bundle = {
       sig: found.sig,
       raw,
+      filePath: found.filePath,
       ...parsed
     };
     if (this.transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
@@ -889,33 +1035,41 @@ var ForkService = class {
     }
     return cleanHint || "Untitled";
   }
-  async resolveInheritedContext(sourceId, rawTranscript, depth = 0, visited = /* @__PURE__ */ new Set()) {
+  async resolveInheritedContext(sourceId, sourceBundle, cutoffStepIndex, depth = 0, visited = /* @__PURE__ */ new Set()) {
     if (depth > 3 || visited.has(sourceId)) return void 0;
     visited.add(sourceId);
-    const pending = this.store.readPendingHydration(sourceId);
-    if (pending?.systemMessage?.trim()) {
-      return pending.systemMessage.trim();
+    if (cutoffStepIndex !== void 0 && sourceBundle.checkpoints.some((checkpoint) => checkpoint.stepIndex <= cutoffStepIndex)) {
+      return void 0;
     }
-    const fromTranscript = extractInheritedForkContext(rawTranscript);
+    const fromTranscript = extractInheritedForkContext(sourceBundle.raw);
     if (fromTranscript) return fromTranscript;
+    const pending = this.store.readPendingHydration(sourceId);
+    if (pending?.systemMessage?.trim()) return pending.systemMessage.trim();
     const edge = this.store.getState().lineage[sourceId];
     if (!edge?.parentId || visited.has(edge.parentId)) return void 0;
     const parentBundle = this.loadTranscriptBundle(edge.parentId);
+    const parentCutoff = edge.forkStepIndex ?? sliceTurnsUpTo(parentBundle.turns, edge.forkTurnIndex).at(-1)?.assistantStepIndex;
     const grandparentCtx = await this.resolveInheritedContext(
       edge.parentId,
-      parentBundle.raw,
+      parentBundle,
+      parentCutoff,
       depth + 1,
       visited
     );
-    if (parentBundle.turns.length === 0 && !grandparentCtx) return void 0;
+    if (parentBundle.turns.length === 0 && !grandparentCtx && (parentCutoff === void 0 || !parentBundle.checkpoints.some((checkpoint) => checkpoint.stepIndex <= parentCutoff))) {
+      return void 0;
+    }
     const parentTitle = await this.resolveConversationTitle(edge.parentId);
     const reconstructed = buildForkHydrationPayload(sourceId, {
       sourceConversationId: edge.parentId,
       sourceTitle: parentTitle,
       turns: parentBundle.turns,
       forkTurnIndex: edge.forkTurnIndex,
+      forkStepIndex: edge.forkStepIndex,
+      checkpoints: parentBundle.checkpoints,
+      sourceTranscriptPath: parentBundle.filePath,
       inheritedContext: grandparentCtx,
-      maxChars: 24e3
+      maxBytes: 22e3
     });
     return reconstructed.systemMessage;
   }
@@ -941,10 +1095,11 @@ var ForkService = class {
       params.responseTailHint,
       params.userHint
     );
-    const inheritedContext = await this.resolveInheritedContext(sourceId, sourceBundle.raw);
     const sliced = sliceTurnsUpTo(turns, resolvedTurnHint);
     const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, Math.floor(resolvedTurnHint ?? 1));
     const forkStepIndex = sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : void 0;
+    const forkModel = resolveModelUpToStep(sourceBundle, forkStepIndex);
+    const inheritedContext = await this.resolveInheritedContext(sourceId, sourceBundle, forkStepIndex);
     const ordinal = this.store.getNextBranchOrdinal(sourceId);
     const title = params.customTitle?.trim() ? params.customTitle.trim().slice(0, 120) : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language);
     const baseCreateInput = {
@@ -954,16 +1109,16 @@ var ForkService = class {
       tags: ["thread-kit:fork", `fork-parent:${sourceId}`, `fork-turn:${effectiveTurn}`]
     };
     let created;
-    if (sourceBundle.lastModel) {
+    if (forkModel) {
       try {
         created = await this.api.createConversation({
           ...baseCreateInput,
-          model: sourceBundle.lastModel
+          model: forkModel
         });
       } catch (err) {
         if (err instanceof ConversationServiceError && (err.status === 400 || err.status === 404 || err.status === 422 || /model/i.test(err.message))) {
           console.warn(
-            `[thread-kit] CreateConversation rejected model "${sourceBundle.lastModel}" (${err.message}); retrying with default model`
+            `[thread-kit] CreateConversation rejected model "${forkModel}" (${err.message}); retrying with default model`
           );
           created = await this.api.createConversation(baseCreateInput);
         } else {
@@ -978,6 +1133,9 @@ var ForkService = class {
       sourceTitle,
       turns,
       forkTurnIndex: effectiveTurn,
+      forkStepIndex,
+      checkpoints: sourceBundle.checkpoints,
+      sourceTranscriptPath: sourceBundle.filePath,
       inheritedContext
     });
     this.store.writePendingHydration(hydration);

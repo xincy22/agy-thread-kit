@@ -111,7 +111,20 @@ export interface LogicalTurn {
   readonly assistantStepIndex: number
   readonly userText: string
   readonly assistantText: string
+  readonly assistantSteps?: readonly {
+    readonly stepIndex: number
+    readonly text: string
+    readonly model?: string
+    readonly toolNames?: readonly string[]
+  }[]
+  readonly model?: string
   readonly toolNames: readonly string[]
+  readonly createdAt?: string
+}
+
+export interface TranscriptCheckpoint {
+  readonly stepIndex: number
+  readonly content: string
   readonly createdAt?: string
 }
 

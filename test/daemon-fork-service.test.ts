@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { FORK_CONTEXT_END_MARKER } from '../src/core/transcript.ts'
 import { ConversationServiceClient } from '../src/daemon/conversation-api.ts'
 import { ForkService } from '../src/daemon/fork-service.ts'
 import { createRpcRouter } from '../src/daemon/rpc-router.ts'
@@ -43,7 +44,7 @@ describe('daemon/fork-service & rpc-router', () => {
         JSON.stringify({
           step_index: 3,
           type: 'PLANNER_RESPONSE',
-          model: 'gemini-4-neon-xhigh',
+          model: 'model-switched-after-cut',
           content: 'Turn 2 A',
         }),
       ].join('\n'),
@@ -133,6 +134,8 @@ describe('daemon/fork-service & rpc-router', () => {
     expect(hydration.systemMessage).toContain('Turn 1 Q')
     expect(hydration.systemMessage).not.toContain('Turn 2 Q')
     expect(hydration.systemMessage).toContain('Turn #1')
+    expect(hydration.systemMessage).toContain(path.join(logDir, 'transcript.jsonl'))
+    expect(hydration.systemMessage).toContain('step_index <= 1')
     expect(hydration.userMarkdown).toBeUndefined()
 
     // Rename, detach, and archive
@@ -257,12 +260,93 @@ describe('daemon/fork-service & rpc-router', () => {
     const g1Hydration = store.readPendingHydration(g1.conversationId)
     expect(g1Hydration?.systemMessage).toContain('Root objective')
     expect(g1Hydration?.systemMessage).toContain('Root plan finalized.')
+    expect(g1Hydration?.systemMessage.split(FORK_CONTEXT_END_MARKER)).toHaveLength(2)
 
     // Deleting Branch 1 and forking again from root must advance to 分支 3 (not duplicate 分支 2)
     await forkService.archiveBranches([b1.conversationId], 'delete')
     const b3 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
     expect(b3.title).toBe('系统架构 · 分支 3')
   })
+
+  it.each(['eligible checkpoint', 'damaged bootstrap'] as const)(
+    'uses a single baseline when forking a branch with a %s',
+    async (scenario) => {
+      const dataDir = makeTempDir()
+      const appDataDir = makeTempDir()
+      const rootId = 'root'
+      const transcriptPath = (id: string) =>
+        path.join(appDataDir, 'brain', id, '.system_generated', 'logs', 'transcript_full.jsonl')
+      const writeTranscript = (id: string, steps: readonly object[]) => {
+        const file = transcriptPath(id)
+        fs.mkdirSync(path.dirname(file), { recursive: true })
+        fs.writeFileSync(file, steps.map((step) => JSON.stringify(step)).join('\n') + '\n', 'utf8')
+      }
+      writeTranscript(rootId, [
+        { step_index: 0, type: 'USER_INPUT', content: 'Original question' },
+        { step_index: 1, type: 'CHECKPOINT', content: 'Original compacted baseline' },
+        { step_index: 2, type: 'PLANNER_RESPONSE', content: 'Original selected conclusion' },
+      ])
+
+      let nextId = 1
+      const fakeFetch = (async (url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        if (url.endsWith('/GetConversation')) {
+          return Response.json({ id: body.conversationId, annotations: { title: 'Conversation' } })
+        }
+        return Response.json({ conversation: { id: `branch-${nextId++}`, annotations: { title: body.title } } })
+      }) as typeof fetch
+      const store = new ThreadKitStore(dataDir)
+      const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+      const service = new ForkService({ store, api, appDataDir })
+      const branch = await service.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
+      const bootstrap = store.readPendingHydration(branch.conversationId)?.systemMessage ?? ''
+      expect(bootstrap).toContain('Original selected conclusion')
+      expect(store.getClientState().lineage[branch.conversationId]?.forkStepIndex).toBe(2)
+      fs.rmSync(path.join(dataDir, 'pending-hydration', `${branch.conversationId}.json`))
+
+      // The parent transcript grew within the original turn after the saved cutoff.
+      fs.appendFileSync(transcriptPath(rootId), [
+        JSON.stringify({ step_index: 3, type: 'CHECKPOINT', content: 'LATER_ROOT_CHECKPOINT' }),
+        JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', content: 'LATER_ROOT_REPLY' }),
+      ].join('\n') + '\n', 'utf8')
+
+      const compacted = scenario === 'eligible checkpoint'
+      const sysMessage = compacted
+        ? bootstrap
+        : `${bootstrap.slice(0, bootstrap.indexOf(FORK_CONTEXT_END_MARKER))}DAMAGED_SENTINEL\n<truncated 1234 bytes>`
+      writeTranscript(branch.conversationId, [
+        { step_index: 0, type: 'USER_INPUT', content: 'Branch question' },
+        { step_index: 1, type: 'SYSTEM_MESSAGE', content: `<SYSTEM_MESSAGE>\n${sysMessage}\n</SYSTEM_MESSAGE>` },
+        { step_index: 2, type: 'PLANNER_RESPONSE', content: 'Branch work before compaction' },
+        ...(compacted ? [{ step_index: 3, type: 'CHECKPOINT', content: 'Branch checkpoint summarizes both conversations' }] : []),
+        { step_index: 4, type: 'PLANNER_RESPONSE', content: 'Branch selected conclusion' },
+        { step_index: 5, type: 'CHECKPOINT', content: 'LATER_BRANCH_CHECKPOINT' },
+      ])
+
+      const grandchild = await service.forkAtTurn({ sourceConversationId: branch.conversationId, turnIndex: 1 })
+      const message = store.readPendingHydration(grandchild.conversationId)?.systemMessage ?? ''
+      expect(message).toContain(transcriptPath(branch.conversationId))
+      expect(message).toContain('step_index <= 4')
+      expect(message).toContain('Branch selected conclusion')
+      expect(message).not.toContain('LATER_')
+      expect(message.split(FORK_CONTEXT_END_MARKER)).toHaveLength(2)
+      expect(message.endsWith(FORK_CONTEXT_END_MARKER)).toBe(true)
+      if (compacted) {
+        expect(message).toContain('Branch checkpoint summarizes both conversations')
+        expect(message).not.toContain('Branch work before compaction')
+        expect(message).not.toContain('Inherited Ancestor Context')
+        expect(message).not.toContain('Original selected conclusion')
+      } else {
+        expect(message).toContain('Inherited Ancestor Context')
+        expect(message).toContain('Original compacted baseline')
+        expect(message).toContain('Original selected conclusion')
+        expect(message).toContain(transcriptPath(rootId))
+        expect(message).toContain('step_index <= 2')
+        expect(message).not.toContain('DAMAGED_SENTINEL')
+        expect(message).not.toContain('<truncated ')
+      }
+    },
+  )
 
   it('preserves lineage and bookmarks on archive, updates titleCache on rename, and rejects unsafe path-traversal IDs in rpc-router', async () => {
     const dataDir = makeTempDir()
@@ -546,5 +630,48 @@ describe('daemon/fork-service & rpc-router', () => {
     const hydration = store.readPendingHydration(forked.conversationId)
     expect(hydration?.systemMessage).toContain('完整的中间细节段落')
     expect(hydration?.systemMessage).not.toContain('<truncated')
+  })
+
+  it('falls back to pending-hydration when source branch already has USER_INPUT in transcript before SessionStart delivery', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const branchId = 'conv-branch-started'
+    const logDir = path.join(appDataDir, 'brain', branchId, '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    // Host wrote Step 0 USER_INPUT before SessionStart delivered SYSTEM_MESSAGE
+    fs.writeFileSync(
+      path.join(logDir, 'transcript_full.jsonl'),
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nContinue work\n</USER_REQUEST>' })}\n`,
+      'utf8',
+    )
+
+    const store = new ThreadKitStore(dataDir)
+    store.writePendingHydration({
+      conversationId: branchId,
+      sourceConversationId: 'missing-parent',
+      sourceTitle: 'Detached Root',
+      forkTurnIndex: 5,
+      systemMessage: 'This conversation was forked from conversation missing-parent right after Turn #5.\n\nUNDELIVERED_ANCESTOR_FACT\n\n<!-- thread-kit:fork-end -->',
+      createdAt: 1000,
+    })
+
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'GetConversation') {
+        return new Response(JSON.stringify({ id: branchId, annotations: { title: '半启动分支' } }), { status: 200 })
+      }
+      if (method === 'CreateConversation') {
+        return new Response(JSON.stringify({ conversation: { id: 'conv-grandchild-from-pending', annotations: { title: body.title } } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    const grandchild = await forkService.forkAtTurn({ sourceConversationId: branchId, turnIndex: 1 })
+    const hydration = store.readPendingHydration(grandchild.conversationId)
+    expect(hydration?.systemMessage).toContain('UNDELIVERED_ANCESTOR_FACT')
   })
 })

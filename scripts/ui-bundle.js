@@ -1765,6 +1765,7 @@
   }
 
   // src/core/transcript.ts
+  var utf8Encoder = typeof TextEncoder === "undefined" ? void 0 : new TextEncoder();
   function normalizeMatchKey(raw) {
     if (!raw || typeof raw !== "string") return "";
     const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1");

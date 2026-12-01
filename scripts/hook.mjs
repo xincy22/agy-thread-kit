@@ -4,6 +4,62 @@ import path2 from "node:path";
 
 // src/core/transcript.ts
 var FORK_CONTEXT_MARKER = "This conversation was forked from ";
+var FORK_CONTEXT_END_MARKER = "<!-- thread-kit:fork-end -->";
+var DEFAULT_MAX_HYDRATION_BYTES = 44e3;
+var HOST_TRUNCATION_TAIL_RE = /<truncated \d+ bytes>(?:\s*(?:\r?\n)+\s*NOTE: The output was truncated[^\r\n]*)?\s*$/i;
+function isHostTruncatedContent(content, truncatedFields) {
+  if (Array.isArray(truncatedFields) && truncatedFields.includes("content")) {
+    return true;
+  }
+  const trimmed = content.trim().replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, "").trimEnd();
+  return HOST_TRUNCATION_TAIL_RE.test(trimmed);
+}
+var utf8Encoder = typeof TextEncoder === "undefined" ? void 0 : new TextEncoder();
+var MIDDLE_OMISSION_NOTE = "\n\n_[Middle content abbreviated to fit fork context budget]_\n\n";
+function codePointByteLength(codePoint) {
+  if (codePoint <= 127) return 1;
+  if (codePoint <= 2047) return 2;
+  return codePoint <= 65535 ? 3 : 4;
+}
+function utf8ByteLength(text) {
+  if (utf8Encoder) return utf8Encoder.encode(text).length;
+  let bytes = 0;
+  for (const character of text) bytes += codePointByteLength(character.codePointAt(0));
+  return bytes;
+}
+function truncateUtf8Bytes(text, maxBytes, suffix = "") {
+  const limit = Math.max(0, Math.floor(maxBytes) || 0);
+  if (utf8ByteLength(text) <= limit) return text;
+  const suffixBytes = utf8ByteLength(suffix);
+  const ending = suffixBytes <= limit ? suffix : "";
+  const prefixBudget = limit - (ending ? suffixBytes : 0);
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    bytes += codePointByteLength(character.codePointAt(0));
+    if (bytes > prefixBudget) break;
+    end += character.length;
+  }
+  return text.slice(0, end) + ending;
+}
+function abbreviateUtf8Bytes(text, maxBytes) {
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const available = maxBytes - utf8ByteLength(MIDDLE_OMISSION_NOTE);
+  if (available < 8) return truncateUtf8Bytes(text, maxBytes);
+  const headBudget = Math.floor(available / 2);
+  const tailBudget = available - headBudget;
+  let start = text.length;
+  let tailBytes = 0;
+  while (start > 0) {
+    const lastUnit = text.charCodeAt(start - 1);
+    const pairStart = lastUnit >= 56320 && lastUnit <= 57343 && start >= 2 ? text.codePointAt(start - 2) : 0;
+    const isPair = pairStart > 65535;
+    tailBytes += codePointByteLength(isPair ? pairStart : lastUnit);
+    if (tailBytes > tailBudget) break;
+    start -= isPair ? 2 : 1;
+  }
+  return truncateUtf8Bytes(text, headBudget) + MIDDLE_OMISSION_NOTE + text.slice(start);
+}
 
 // src/core/types.ts
 var FORBIDDEN_ID_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
@@ -211,23 +267,24 @@ function cleanupPendingAcrossDirs(conversationId, candidateDirs) {
     }
   }
 }
-function transcriptAlreadyContainsForkContext(conversationId, expectedSourceId, explicitTranscriptPath, allowDefaultAppScan = true) {
+function transcriptAlreadyContainsForkContext(conversationId, expectedSourceId, explicitTranscriptPath, allowDefaultAppScan = true, expectedEndMarker) {
   const candidates = [];
   if (explicitTranscriptPath && explicitTranscriptPath.trim()) {
     const resolved = path2.resolve(explicitTranscriptPath.trim());
-    candidates.push(resolved);
     if (path2.basename(resolved) === "transcript.jsonl") {
       candidates.push(path2.join(path2.dirname(resolved), "transcript_full.jsonl"));
     }
+    candidates.push(resolved);
   }
   if (allowDefaultAppScan) {
     for (const base of resolveCandidateAppDataDirs()) {
       const logsDir = path2.join(base, "brain", conversationId, ".system_generated", "logs");
-      candidates.push(path2.join(logsDir, "transcript.jsonl"));
       candidates.push(path2.join(logsDir, "transcript_full.jsonl"));
+      candidates.push(path2.join(logsDir, "transcript.jsonl"));
     }
   }
   const cleanSourceId = expectedSourceId.trim();
+  let incomplete = false;
   for (const filePath of candidates) {
     try {
       if (!fs2.existsSync(filePath)) continue;
@@ -242,16 +299,20 @@ function transcriptAlreadyContainsForkContext(conversationId, expectedSourceId, 
         } catch {
           continue;
         }
-        if (step.type !== "SYSTEM_MESSAGE") continue;
+        if (step?.type !== "SYSTEM_MESSAGE") continue;
         const content = typeof step.content === "string" ? step.content : "";
         if (!content.includes(FORK_CONTEXT_MARKER)) continue;
         if (cleanSourceId && !content.includes(cleanSourceId)) continue;
-        return true;
+        if (isHostTruncatedContent(content, step.truncated_fields) || expectedEndMarker && !content.includes(expectedEndMarker)) {
+          incomplete = true;
+          continue;
+        }
+        return { confirmed: true, incomplete: false };
       }
     } catch {
     }
   }
-  return false;
+  return { confirmed: false, incomplete };
 }
 function findPendingFile(conversationId, candidateDirs) {
   for (const dir of candidateDirs) {
@@ -286,12 +347,15 @@ function tryConsumePendingHydration(event, conversationId, candidateDirs, now, e
       return null;
     }
     const sourceConversationId = String(raw.sourceConversationId || "");
-    if (transcriptAlreadyContainsForkContext(
+    const expectedEndMarker = raw.systemMessage.includes(FORK_CONTEXT_END_MARKER) ? FORK_CONTEXT_END_MARKER : void 0;
+    const delivery = transcriptAlreadyContainsForkContext(
       conversationId,
       sourceConversationId,
       explicitTranscriptPath,
-      allowDefaultAppScan
-    )) {
+      allowDefaultAppScan,
+      expectedEndMarker
+    );
+    if (delivery.confirmed) {
       writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
 `);
       cleanupPendingAcrossDirs(conversationId, candidateDirs);
@@ -299,7 +363,7 @@ function tryConsumePendingHydration(event, conversationId, candidateDirs, now, e
     }
     const claim = readClaim(claimPath);
     if (event === "SessionStart") {
-      if (claim?.triedSessionStart) return null;
+      if (claim?.triedSessionStart || claim?.triedPreInvocation) return null;
       writeFileAtomicSync(
         claimPath,
         `${JSON.stringify({ triedSessionStart: true, triedPreInvocation: false, at: now })}
@@ -307,9 +371,17 @@ function tryConsumePendingHydration(event, conversationId, candidateDirs, now, e
       );
     } else {
       if (claim?.triedPreInvocation) return null;
-      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
+      if (expectedEndMarker || delivery.incomplete) {
+        writeFileAtomicSync(
+          claimPath,
+          `${JSON.stringify({ triedSessionStart: claim?.triedSessionStart, triedPreInvocation: true, at: now })}
+`
+        );
+      } else {
+        writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
 `);
-      cleanupPendingAcrossDirs(conversationId, candidateDirs);
+        cleanupPendingAcrossDirs(conversationId, candidateDirs);
+      }
     }
     return {
       conversationId,
@@ -351,7 +423,7 @@ function handleHookEvent(event, payload, options = {}) {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: pending.systemMessage
+          systemMessage: abbreviateUtf8Bytes(pending.systemMessage, DEFAULT_MAX_HYDRATION_BYTES)
         }
       }
     ]

@@ -2,7 +2,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { FORK_CONTEXT_MARKER } from '../src/core/transcript.ts'
+import {
+  DEFAULT_MAX_HYDRATION_BYTES,
+  FORK_CONTEXT_END_MARKER,
+  FORK_CONTEXT_MARKER,
+  HOST_TRUNCATION_MARKER,
+} from '../src/core/transcript.ts'
 import { handleHookEvent, resolveHookEvent } from '../src/hook/main.ts'
 
 const tempDirs: string[] = []
@@ -105,6 +110,63 @@ describe('hook/main', () => {
     expect(p2).toEqual({})
   })
 
+  it.each([
+    { reason: 'host truncation', footer: FORK_CONTEXT_END_MARKER, loggedTail: `\n${FORK_CONTEXT_END_MARKER}\n<truncated 123 bytes>` },
+    { reason: 'missing footer', footer: FORK_CONTEXT_END_MARKER, loggedTail: '' },
+    { reason: 'legacy host truncation', footer: '', loggedTail: '\n<truncated 123 bytes>' },
+  ])('rescues a SessionStart injection with $reason and waits for a complete log before sealing', ({ footer, loggedTail }) => {
+    const dir = makeTempDir()
+    const convId = 'incomplete-session-start'
+    const context = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #2.\n\nSelected reply.`
+    const message = footer ? `${context}\n\n${footer}` : context
+    const pendingPath = writePending(dir, convId, message)
+    const donePath = path.join(dir, 'hydrated', `${convId}.done`)
+    const transcriptPath = path.join(dir, 'transcript.jsonl')
+    const payload = { conversationId: convId, transcriptPath }
+
+    expect(handleHookEvent('SessionStart', payload, { dataDir: dir, now: 1000 })
+      .injectSteps?.[0].systemMessage.systemMessage).toBe(message)
+    fs.writeFileSync(transcriptPath, `${JSON.stringify({
+      step_index: 1,
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n${context}${loggedTail}\n</SYSTEM_MESSAGE>`,
+    })}\n`, 'utf8')
+
+    const rescue = handleHookEvent('PreInvocation', payload, { dataDir: dir, now: 2000 })
+    expect(rescue.injectSteps?.[0].systemMessage.systemMessage).toBe(message)
+    expect(fs.existsSync(donePath)).toBe(false)
+    expect(fs.existsSync(pendingPath)).toBe(true)
+    expect(handleHookEvent('PreInvocation', payload, { dataDir: dir, now: 3000 })).toEqual({})
+    expect(fs.existsSync(donePath)).toBe(false)
+
+    fs.appendFileSync(transcriptPath, `${JSON.stringify({
+      step_index: 2,
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n${message}\n</SYSTEM_MESSAGE>`,
+    })}\n`, 'utf8')
+    expect(handleHookEvent('PreInvocation', payload, { dataDir: dir, now: 4000 })).toEqual({})
+    expect(fs.existsSync(donePath)).toBe(true)
+    expect(fs.existsSync(pendingPath)).toBe(false)
+  })
+
+  it.each(['', `\n\n${FORK_CONTEXT_END_MARKER}`])('clamps oversized pending context while keeping its header and tail', (footer) => {
+    const dir = makeTempDir()
+    const convId = 'oversized-pending'
+    const header = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #2.`
+    const tail = `最后的结论 🧭${footer}`
+    const message = `${header}\n\n${'历史🧭'.repeat(6500)}\n\n${tail}`
+    expect(Buffer.byteLength(message, 'utf8')).toBeGreaterThan(60_000)
+    writePending(dir, convId, message)
+
+    const output = handleHookEvent('SessionStart', { conversationId: convId }, { dataDir: dir, now: 1000 })
+    const injected = output.injectSteps?.[0].systemMessage.systemMessage ?? ''
+    expect(injected.startsWith(header)).toBe(true)
+    expect(injected.endsWith(tail)).toBe(true)
+    expect(Buffer.byteLength(injected, 'utf8')).toBeLessThanOrEqual(DEFAULT_MAX_HYDRATION_BYTES)
+    expect(injected).not.toContain(HOST_TRUNCATION_MARKER)
+    expect(injected).not.toMatch(/[\uD800-\uDFFF]/u)
+  })
+
   it('respects atomic lockfile under concurrent invocation and preserves unconsumed pending files beyond 30 days', () => {
     const dir = makeTempDir()
     const convId = 'child-conv-lock'
@@ -156,6 +218,49 @@ describe('hook/main', () => {
     const out = handleHookEvent('SessionStart', { conversationId: convId, transcriptPath }, { dataDir: dir, now: 1000 })
     expect(out.injectSteps).toHaveLength(1)
     expect(out.injectSteps?.[0].systemMessage.systemMessage).toBe(msg)
+  })
+
+  it('confirms delivery when quoted truncation text appears inside prose and prefers transcript_full.jsonl over compact truncated transcript.jsonl', () => {
+    const dir = makeTempDir()
+    const convId = 'child-conv-quoted-trunc'
+    const msg = [
+      `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #2.`,
+      'We investigated why Antigravity showed `<truncated 28492 bytes>` earlier.',
+      FORK_CONTEXT_END_MARKER,
+    ].join('\n\n')
+    const pendingPath = writePending(dir, convId, msg)
+    const compactPath = path.join(dir, 'transcript.jsonl')
+    const fullPath = path.join(dir, 'transcript_full.jsonl')
+
+    // Compact transcript.jsonl has truncated_fields: ['content'], while transcript_full.jsonl has the intact payload
+    fs.writeFileSync(
+      compactPath,
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        truncated_fields: ['content'],
+        content: `<SYSTEM_MESSAGE>\n${FORK_CONTEXT_MARKER}conversation parent-1...\n<truncated 1200 bytes>\n</SYSTEM_MESSAGE>`,
+      })}\n`,
+      'utf8',
+    )
+    fs.writeFileSync(
+      fullPath,
+      `${JSON.stringify({
+        step_index: 1,
+        type: 'SYSTEM_MESSAGE',
+        content: `<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\n${msg}\n</SYSTEM_MESSAGE>`,
+      })}\n`,
+      'utf8',
+    )
+
+    const out = handleHookEvent(
+      'PreInvocation',
+      { conversationId: convId, transcriptPath: compactPath },
+      { dataDir: dir, now: 2000 },
+    )
+    expect(out).toEqual({})
+    expect(fs.existsSync(pendingPath)).toBe(false)
+    expect(fs.existsSync(path.join(dir, 'hydrated', `${convId}.done`))).toBe(true)
   })
 
   it('fails open on invalid conversation IDs or missing pending files', () => {
