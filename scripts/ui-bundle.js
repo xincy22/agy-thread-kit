@@ -1884,14 +1884,11 @@
   var FORK_BTN_CLASS = "atk-turn-fork-btn";
   var FORK_TRACK_CLASS = "atk-fork-track";
   var HOVER_ATTR = "data-atk-fork-hover";
-  var TARGET_ATTR = "data-atk-fork-target";
-  function setForkHoverPreview(responseEl, bar, active) {
+  function setBarForkHover(bar, active) {
     if (active) {
       bar.setAttribute(HOVER_ATTR, "1");
-      responseEl.setAttribute(TARGET_ATTR, "1");
     } else {
       bar.removeAttribute(HOVER_ATTR);
-      responseEl.removeAttribute(TARGET_ATTR);
     }
   }
   function ensureForkTrack(doc, bar) {
@@ -1975,9 +1972,7 @@
           existingBtn?.remove();
           if (parentBar) {
             findDirectChildByClass(parentBar, FORK_TRACK_CLASS)?.remove();
-            setForkHoverPreview(responseEl, parentBar, false);
-          } else {
-            responseEl.removeAttribute(TARGET_ATTR);
+            setBarForkHover(parentBar, false);
           }
           pruneEmptyTurnActionBar(responseEl);
           continue;
@@ -1995,16 +1990,16 @@
           btn.append(icon, label);
           btn.addEventListener("mouseenter", () => {
             if (ctx.getState().settings.showHoverCutLine) {
-              setForkHoverPreview(responseEl, bar, true);
+              setBarForkHover(bar, true);
             }
           });
-          btn.addEventListener("mouseleave", () => setForkHoverPreview(responseEl, bar, false));
+          btn.addEventListener("mouseleave", () => setBarForkHover(bar, false));
           btn.addEventListener("focus", () => {
             if (ctx.getState().settings.showHoverCutLine) {
-              setForkHoverPreview(responseEl, bar, true);
+              setBarForkHover(bar, true);
             }
           });
-          btn.addEventListener("blur", () => setForkHoverPreview(responseEl, bar, false));
+          btn.addEventListener("blur", () => setBarForkHover(bar, false));
           btn.addEventListener("click", (evt) => {
             evt.stopPropagation();
             const t = Number(btn?.getAttribute("data-atk-turn") || "1");
@@ -2034,14 +2029,11 @@
           labelSpan.textContent = strings.forkBtn;
         }
         if (!showHoverGuide) {
-          setForkHoverPreview(responseEl, bar, false);
+          setBarForkHover(bar, false);
         }
       }
     },
     unmount(ctx) {
-      for (const el of ctx.doc.querySelectorAll(`[${TARGET_ATTR}]`)) {
-        el.removeAttribute(TARGET_ATTR);
-      }
       for (const bar of ctx.doc.querySelectorAll(`[${HOVER_ATTR}]`)) {
         bar.removeAttribute(HOVER_ATTR);
       }
@@ -2314,16 +2306,6 @@
 }
 
 /* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u96F6\u4F4D\u79FB\u5206\u53C9\u60AC\u505C\u9884\u89C8 \u2500\u2500 */
-[data-testid="agent-response"] {
-  transition: background-color 150ms ease, box-shadow 150ms ease;
-}
-
-[data-testid="agent-response"][data-atk-fork-target="1"] {
-  background-color: color-mix(in srgb, var(--primary, #4f7df3) 4%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary, #4f7df3) 18%, transparent);
-  border-radius: 10px;
-}
-
 .atk-turn-bar {
   position: relative;
   display: flex;
@@ -3120,7 +3102,6 @@
   .atk-tooltip,
   .atk-fork-track,
   .atk-turn-bar,
-  [data-testid="agent-response"],
   .atk-tree-children,
   .atk-tree-chevron,
   .atk-running-dot,

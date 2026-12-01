@@ -104,16 +104,6 @@
 }
 
 /* ── 1. 每轮 AI 回复末尾操作栏 & 零位移分叉悬停预览 ── */
-[data-testid="agent-response"] {
-  transition: background-color 150ms ease, box-shadow 150ms ease;
-}
-
-[data-testid="agent-response"][data-atk-fork-target="1"] {
-  background-color: color-mix(in srgb, var(--primary, #4f7df3) 4%, transparent);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary, #4f7df3) 18%, transparent);
-  border-radius: 10px;
-}
-
 .atk-turn-bar {
   position: relative;
   display: flex;
@@ -910,7 +900,6 @@
   .atk-tooltip,
   .atk-fork-track,
   .atk-turn-bar,
-  [data-testid="agent-response"],
   .atk-tree-children,
   .atk-tree-chevron,
   .atk-running-dot,

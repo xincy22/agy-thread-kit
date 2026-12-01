@@ -13,15 +13,12 @@ import type { FeatureModule, UiContext } from './types.ts'
 const FORK_BTN_CLASS = 'atk-turn-fork-btn'
 const FORK_TRACK_CLASS = 'atk-fork-track'
 const HOVER_ATTR = 'data-atk-fork-hover'
-const TARGET_ATTR = 'data-atk-fork-target'
 
-function setForkHoverPreview(responseEl: Element, bar: Element, active: boolean): void {
+function setBarForkHover(bar: Element, active: boolean): void {
   if (active) {
     bar.setAttribute(HOVER_ATTR, '1')
-    responseEl.setAttribute(TARGET_ATTR, '1')
   } else {
     bar.removeAttribute(HOVER_ATTR)
-    responseEl.removeAttribute(TARGET_ATTR)
   }
 }
 
@@ -123,9 +120,7 @@ export const turnForkFeature: FeatureModule = {
         existingBtn?.remove()
         if (parentBar) {
           findDirectChildByClass(parentBar, FORK_TRACK_CLASS)?.remove()
-          setForkHoverPreview(responseEl, parentBar, false)
-        } else {
-          responseEl.removeAttribute(TARGET_ATTR)
+          setBarForkHover(parentBar, false)
         }
         pruneEmptyTurnActionBar(responseEl)
         continue
@@ -146,16 +141,16 @@ export const turnForkFeature: FeatureModule = {
 
         btn.addEventListener('mouseenter', () => {
           if (ctx.getState().settings.showHoverCutLine) {
-            setForkHoverPreview(responseEl, bar, true)
+            setBarForkHover(bar, true)
           }
         })
-        btn.addEventListener('mouseleave', () => setForkHoverPreview(responseEl, bar, false))
+        btn.addEventListener('mouseleave', () => setBarForkHover(bar, false))
         btn.addEventListener('focus', () => {
           if (ctx.getState().settings.showHoverCutLine) {
-            setForkHoverPreview(responseEl, bar, true)
+            setBarForkHover(bar, true)
           }
         })
-        btn.addEventListener('blur', () => setForkHoverPreview(responseEl, bar, false))
+        btn.addEventListener('blur', () => setBarForkHover(bar, false))
         btn.addEventListener('click', (evt) => {
           evt.stopPropagation()
           const t = Number(btn?.getAttribute('data-atk-turn') || '1')
@@ -190,15 +185,12 @@ export const turnForkFeature: FeatureModule = {
         labelSpan.textContent = strings.forkBtn
       }
       if (!showHoverGuide) {
-        setForkHoverPreview(responseEl, bar, false)
+        setBarForkHover(bar, false)
       }
     }
   },
 
   unmount(ctx: UiContext): void {
-    for (const el of ctx.doc.querySelectorAll(`[${TARGET_ATTR}]`)) {
-      el.removeAttribute(TARGET_ATTR)
-    }
     for (const bar of ctx.doc.querySelectorAll(`[${HOVER_ATTR}]`)) {
       bar.removeAttribute(HOVER_ATTR)
     }

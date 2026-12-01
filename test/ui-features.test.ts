@@ -134,12 +134,12 @@ describe('ui/features end-to-end', () => {
     expect(forkBtns[0].getAttribute('data-atk-turn')).toBe('1')
     expect(forkBtns[1].getAttribute('data-atk-turn')).toBe('2')
 
-    // Hovering first historical fork button triggers zero-shift inline split track, turn target halo, and Portal tooltip
+    // Hovering first historical fork button triggers zero-shift inline split track and Portal tooltip (without outer box border)
     forkBtns[0].dispatchEvent(new happyWin.Event('mouseenter') as unknown as Event)
     const firstBar = forkBtns[0].parentElement!
     const firstResp = firstBar.parentElement!
     expect(firstBar.getAttribute('data-atk-fork-hover')).toBe('1')
-    expect(firstResp.getAttribute('data-atk-fork-target')).toBe('1')
+    expect(firstResp.getAttribute('data-atk-fork-target')).toBeNull()
     expect(firstBar.querySelector('.atk-fork-track-label')?.textContent).toContain('1')
     expect(forkBtns[0].getAttribute('data-atk-tip')).toContain('1')
     expect(forkBtns[0].getAttribute('data-atk-tip-kbd')).toBe('Shift')
@@ -157,7 +157,6 @@ describe('ui/features end-to-end', () => {
 
     forkBtns[0].dispatchEvent(new happyWin.Event('mouseleave') as unknown as Event)
     expect(firstBar.getAttribute('data-atk-fork-hover')).toBeNull()
-    expect(firstResp.getAttribute('data-atk-fork-target')).toBeNull()
 
     // Disabling turnFork leaves turnBookmarks mounted and cleans up fork tracks/attributes
     runtime.applyState({
@@ -169,7 +168,6 @@ describe('ui/features end-to-end', () => {
     })
     expect(doc.querySelectorAll('.atk-turn-fork-btn')).toHaveLength(0)
     expect(doc.querySelectorAll('.atk-fork-track')).toHaveLength(0)
-    expect(doc.querySelectorAll('[data-atk-fork-target]')).toHaveLength(0)
     expect(doc.querySelectorAll('.atk-bookmark-btn')).toHaveLength(2)
 
     // Re-enable turnFork cleanly and restore fork button order before clicking
