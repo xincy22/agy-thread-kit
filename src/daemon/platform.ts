@@ -35,7 +35,7 @@ export function resolveDaemonDataDir(
   return explicit ? path.resolve(explicit) : canonicalPluginDataDir(homeDir)
 }
 
-/** Hook 检索 `pending-hydration` 时的候选目录列表（按优先级去重）。 */
+/** Hook 检索 `pending-hydration` 时的候选目录列表（按优先级去重，兼容 Sidecar 与 Hook 的不同 PLUGIN_DATA 基路径）。 */
 export function resolveCandidateDataDirs(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
@@ -44,6 +44,9 @@ export function resolveCandidateDataDirs(
     env.THREAD_KIT_DATA_DIR,
     env.PLUGIN_DATA,
     canonicalPluginDataDir(homeDir),
+    ...resolveCandidateAppDataDirs(env, homeDir).map((base) =>
+      path.join(base, 'sidecar_data', PLUGIN_DIR_NAME, 'daemon', 'data'),
+    ),
   ])
 }
 

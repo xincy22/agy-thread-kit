@@ -67,7 +67,8 @@ describe('daemon/platform & store', () => {
   it('resolves candidate data dirs deduplicated and persists store mutations atomically', () => {
     const dir = makeTempDir()
     const cands = resolveCandidateDataDirs({ PLUGIN_DATA: dir }, dir)
-    expect(cands.length).toBeGreaterThanOrEqual(2)
+    expect(cands.length).toBeGreaterThanOrEqual(3)
+    expect(cands.some((p) => p.includes('sidecar_data'))).toBe(true)
 
     const store = new ThreadKitStore(dir)
     store.toggleCollapsed('parent-1', true)

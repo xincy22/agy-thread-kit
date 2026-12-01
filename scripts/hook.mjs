@@ -30,7 +30,18 @@ function resolveCandidateDataDirs(env = process.env, homeDir = os.homedir()) {
   return dedupePaths([
     env.THREAD_KIT_DATA_DIR,
     env.PLUGIN_DATA,
-    canonicalPluginDataDir(homeDir)
+    canonicalPluginDataDir(homeDir),
+    ...resolveCandidateAppDataDirs(env, homeDir).map(
+      (base) => path.join(base, "sidecar_data", PLUGIN_DIR_NAME, "daemon", "data")
+    )
+  ]);
+}
+function resolveCandidateAppDataDirs(env = process.env, homeDir = os.homedir()) {
+  return dedupePaths([
+    env.ANTIGRAVITY_APP_DATA_DIR,
+    path.join(homeDir, ".gemini", "antigravity"),
+    path.join(homeDir, ".gemini", "antigravity-ide"),
+    path.join(homeDir, ".gemini", "antigravity-cli")
   ]);
 }
 function writeFileAtomicSync(filePath, content) {
