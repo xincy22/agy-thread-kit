@@ -47,7 +47,8 @@ export const HOST_SELECTORS = {
   },
   composerStopButton: {
     id: 'composerStopButton',
-    primary: '[data-testid="agent-input-box"] [data-testid="input-cancel-button"], [data-testid="agent-input-box"] [data-testid="stop-button"]',
+    primary:
+      '[data-testid="agent-input-box"] [data-testid="input-cancel-button"], [data-testid="agent-input-box"] [data-testid="stop-button"], [data-testid="agent-input-box"] [data-testid="cancel-button"], [data-testid="agent-loading"]',
     fallback: 'button[aria-label*="stop" i]',
   },
 } as const satisfies Record<string, SelectorContract>

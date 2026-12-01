@@ -15,6 +15,7 @@ import { resolveCandidateDataDirs, writeFileAtomicSync } from '../daemon/platfor
 export interface HookInputPayload {
   readonly hookEventName?: string
   readonly conversationId?: string
+  readonly conversation_id?: string
 }
 
 export interface InjectedSystemStep {
@@ -136,9 +137,10 @@ export function handleHookEvent(
   options: { dataDir?: string; now?: number } = {},
 ): HookOutputPayload {
   if (!event) return {}
-  if (!isSafeConversationId(payload.conversationId)) return {}
+  const rawConvId = payload.conversationId ?? payload.conversation_id
+  if (!isSafeConversationId(rawConvId)) return {}
 
-  const conversationId = payload.conversationId.trim()
+  const conversationId = rawConvId.trim()
   const now = options.now ?? Date.now()
   const candidateDirs = options.dataDir
     ? [path.resolve(options.dataDir)]

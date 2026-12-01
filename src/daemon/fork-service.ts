@@ -27,22 +27,26 @@ export interface ArchiveBranchesResult {
   readonly state: ClientStateSnapshot
 }
 
-function readTranscriptTurnsSafe(appDataDir: string, conversationId: string): LogicalTurn[] {
-  const transcriptPath = path.join(
-    appDataDir,
-    'brain',
-    conversationId,
-    '.system_generated',
-    'logs',
-    'transcript.jsonl',
-  )
-  try {
-    if (!fs.existsSync(transcriptPath)) return []
-    const text = fs.readFileSync(transcriptPath, 'utf8')
-    return parseTranscriptTurns(text)
-  } catch {
-    return []
+function readTranscriptTurnsSafe(appDataDirs: readonly string[], conversationId: string): LogicalTurn[] {
+  for (const baseDir of appDataDirs) {
+    const transcriptPath = path.join(
+      baseDir,
+      'brain',
+      conversationId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    )
+    try {
+      if (!fs.existsSync(transcriptPath)) continue
+      const text = fs.readFileSync(transcriptPath, 'utf8')
+      const turns = parseTranscriptTurns(text)
+      if (turns.length > 0) return turns
+    } catch {
+      // try next candidate directory
+    }
   }
+  return []
 }
 
 function buildDefaultBranchTitle(
@@ -63,16 +67,18 @@ function buildDefaultBranchTitle(
 export class ForkService {
   private readonly store: ThreadKitStore
   private readonly api: ConversationServiceClient
-  private readonly appDataDir: string
+  private readonly appDataDirs: readonly string[]
 
   constructor(options: {
     store: ThreadKitStore
     api: ConversationServiceClient
     appDataDir: string
+    appDataDirs?: readonly string[]
   }) {
     this.store = options.store
     this.api = options.api
-    this.appDataDir = path.resolve(options.appDataDir)
+    const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir]
+    this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))]
   }
 
   public async forkAtTurn(params: ForkAtTurnParams): Promise<ForkAtTurnResult> {
@@ -100,7 +106,7 @@ export class ForkService {
         ? sourceRecord.metadata.environmentId.trim()
         : undefined
 
-    const turns = readTranscriptTurnsSafe(this.appDataDir, sourceId)
+    const turns = readTranscriptTurnsSafe(this.appDataDirs, sourceId)
     const sliced = sliceTurnsUpTo(turns, params.turnIndex)
     const effectiveTurn =
       sliced.length > 0

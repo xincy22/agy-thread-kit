@@ -138,8 +138,9 @@ function tryConsumePendingHydration(conversationId, candidateDirs, now) {
 }
 function handleHookEvent(event, payload, options = {}) {
   if (!event) return {};
-  if (!isSafeConversationId(payload.conversationId)) return {};
-  const conversationId = payload.conversationId.trim();
+  const rawConvId = payload.conversationId ?? payload.conversation_id;
+  if (!isSafeConversationId(rawConvId)) return {};
+  const conversationId = rawConvId.trim();
   const now = options.now ?? Date.now();
   const candidateDirs = options.dataDir ? [path2.resolve(options.dataDir)] : resolveCandidateDataDirs();
   if (event === "SessionStart") {

@@ -20,6 +20,7 @@ import {
   isPluginEnabledInConfig,
   PLUGIN_DIR_NAME,
   resolveAppDataDir,
+  resolveCandidateAppDataDirs,
   resolveDaemonDataDir,
   resolveGlobalConfigPath,
 } from './platform.ts'
@@ -39,9 +40,17 @@ interface AttachedPage {
 
 function resolveUiBundlePath(): string {
   const pluginRoot = process.env.PLUGIN_ROOT?.trim()
-  if (pluginRoot) return path.join(pluginRoot, 'scripts', 'ui-bundle.js')
   const selfDir = path.dirname(fileURLToPath(import.meta.url))
-  return path.resolve(selfDir, '..', 'scripts', 'ui-bundle.js')
+  const candidates = [
+    pluginRoot ? path.join(pluginRoot, 'scripts', 'ui-bundle.js') : '',
+    path.join(selfDir, 'ui-bundle.js'),
+    path.resolve(selfDir, '..', 'scripts', 'ui-bundle.js'),
+    path.resolve(selfDir, '..', '..', 'scripts', 'ui-bundle.js'),
+  ].filter(Boolean)
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return candidates[0]
 }
 
 function readUiBundleCode(): string {
@@ -49,11 +58,14 @@ function readUiBundleCode(): string {
   return fs.readFileSync(bundlePath, 'utf8')
 }
 
-function buildInjectPayload(uiBundleCode: string, initialState: ClientStateSnapshot): string {
-  const safeStateJson = JSON.stringify(initialState).replace(/[<>/\u2028\u2029]/g, (c) => {
+function serializeForEval(value: unknown): string {
+  return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, (c) => {
     return `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
   })
-  return `${uiBundleCode}\n;window.__agyThreadKit?.setInitialState?.(${safeStateJson});window.__agyThreadKit?.sync?.();`
+}
+
+function buildInjectPayload(uiBundleCode: string, initialState: ClientStateSnapshot): string {
+  return `${uiBundleCode}\n;window.__agyThreadKit?.setInitialState?.(${serializeForEval(initialState)});window.__agyThreadKit?.sync?.();`
 }
 
 export class ThreadKitDaemon {
@@ -61,18 +73,21 @@ export class ThreadKitDaemon {
   private readonly router: ReturnType<typeof createRpcRouter>
   private readonly configPath: string
   private readonly attached = new Map<string, AttachedPage>()
+  private readonly api: ConversationServiceClient
   private uiBundleCode = ''
   private pollTimer: ReturnType<typeof setInterval> | null = null
   private ticking = false
   private stopped = false
+  private lastLogStatus = ''
 
   constructor() {
     const dataDir = resolveDaemonDataDir()
     const appDataDir = resolveAppDataDir()
+    const appDataDirs = resolveCandidateAppDataDirs()
     this.configPath = resolveGlobalConfigPath()
     this.store = new ThreadKitStore(dataDir)
-    const api = new ConversationServiceClient()
-    const forkService = new ForkService({ store: this.store, api, appDataDir })
+    this.api = new ConversationServiceClient()
+    const forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs })
     this.router = createRpcRouter({
       store: this.store,
       forkService,
@@ -82,9 +97,14 @@ export class ThreadKitDaemon {
     })
   }
 
+  private logOnce(key: string, message: string): void {
+    if (this.lastLogStatus === key) return
+    this.lastLogStatus = key
+    console.log(`[thread-kit] ${message}`)
+  }
+
   private async broadcastState(state: ClientStateSnapshot): Promise<void> {
-    const safeJson = JSON.stringify(state)
-    const expr = `window.__agyThreadKit?.applyState?.(${safeJson});`
+    const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`
     for (const entry of this.attached.values()) {
       await entry.conn.evaluate(expr).catch(() => {})
     }
@@ -134,7 +154,7 @@ export class ThreadKitDaemon {
       }
       const payload = typeof params.payload === 'string' ? params.payload : ''
       void this.router.handleRawPayload(payload).then(({ id, response }) => {
-        const expr = `window.__agyThreadKitResolveRpc?.(${JSON.stringify(id)}, ${JSON.stringify(response)});`
+        const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`
         return conn.evaluate(expr).catch(() => {})
       })
     })
@@ -185,6 +205,7 @@ export class ThreadKitDaemon {
     this.ticking = true
     try {
       if (!isPluginEnabledInConfig(this.configPath, PLUGIN_DIR_NAME)) {
+        this.logOnce('disabled', 'plugin disabled in config.json; detaching injected UI')
         await this.teardownAll()
         return
       }
@@ -194,7 +215,10 @@ export class ThreadKitDaemon {
       }
 
       const found = discoverDevToolsPort()
-      if (!found) return
+      if (!found) {
+        this.logOnce('no-cdp', 'waiting for Antigravity DevToolsActivePort...')
+        return
+      }
 
       const pages = await listEligiblePages(found.port).catch(() => [])
       const liveIds = new Set(pages.map((p) => p.id))
@@ -208,8 +232,19 @@ export class ThreadKitDaemon {
 
       for (const page of pages) {
         if (!this.attached.has(page.id) && page.webSocketDebuggerUrl) {
-          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch(() => {})
+          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch((err) => {
+            console.error(
+              `[thread-kit] attachPage(${page.id}) failed:`,
+              err instanceof Error ? err.message : String(err),
+            )
+          })
         }
+      }
+      if (this.attached.size > 0) {
+        this.logOnce(
+          `attached:${found.port}:${this.attached.size}`,
+          `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? 'ready' : 'env-missing'})`,
+        )
       }
     } finally {
       this.ticking = false

@@ -58,36 +58,57 @@ export class ConversationServiceError extends Error {
   }
 }
 
+function normalizeLsAddress(raw: string | undefined): string {
+  return (raw ?? '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+}
+
 export class ConversationServiceClient {
-  private readonly lsAddress: string
-  private readonly csrfToken: string
+  private readonly explicitLsAddress?: string
+  private readonly explicitCsrfToken?: string
   private readonly fetchImpl: typeof fetch
   private readonly timeoutMs: number
 
   constructor(options: ConversationApiClientOptions = {}) {
-    this.lsAddress = (options.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? '').trim()
-    this.csrfToken = (options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? '').trim()
+    this.explicitLsAddress = options.lsAddress !== undefined ? normalizeLsAddress(options.lsAddress) : undefined
+    this.explicitCsrfToken = options.csrfToken !== undefined ? options.csrfToken.trim() : undefined
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch
     this.timeoutMs = options.timeoutMs ?? 8000
   }
 
+  private resolveCredentials(): { lsAddress: string; csrfToken: string } {
+    const lsAddress =
+      this.explicitLsAddress !== undefined
+        ? this.explicitLsAddress
+        : normalizeLsAddress(process.env.ANTIGRAVITY_LS_ADDRESS)
+    const csrfToken =
+      this.explicitCsrfToken !== undefined
+        ? this.explicitCsrfToken
+        : (process.env.ANTIGRAVITY_CSRF_TOKEN ?? '').trim()
+    return { lsAddress, csrfToken }
+  }
+
   public isConfigured(): boolean {
-    return Boolean(this.lsAddress && this.csrfToken && typeof this.fetchImpl === 'function')
+    const { lsAddress, csrfToken } = this.resolveCredentials()
+    return Boolean(lsAddress && csrfToken && typeof this.fetchImpl === 'function')
   }
 
   private async call<TRes>(method: string, body: Record<string, unknown>): Promise<TRes> {
-    if (!this.lsAddress || !this.csrfToken) {
+    const { lsAddress, csrfToken } = this.resolveCredentials()
+    if (!lsAddress || !csrfToken) {
       throw new ConversationServiceError(
-        'Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN environment configuration',
+        'Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN in sidecar environment',
       )
     }
-    const url = `http://${this.lsAddress}/product.v1.ConversationService/${method}`
+    const url = `http://${lsAddress}/product.v1.ConversationService/${method}`
     const res = await this.fetchImpl(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Connect-Protocol-Version': '1',
-        'x-antigravity-csrf-token': this.csrfToken,
+        'x-antigravity-csrf-token': csrfToken,
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(this.timeoutMs),

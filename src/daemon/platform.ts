@@ -56,6 +56,19 @@ export function resolveAppDataDir(
   return explicit ? path.resolve(explicit) : path.join(homeDir, '.gemini', 'antigravity')
 }
 
+/** 按优先级返回可能存放 `transcript.jsonl` 的产品数据目录列表（Desktop / IDE / CLI）。 */
+export function resolveCandidateAppDataDirs(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string[] {
+  return dedupePaths([
+    env.ANTIGRAVITY_APP_DATA_DIR,
+    path.join(homeDir, '.gemini', 'antigravity'),
+    path.join(homeDir, '.gemini', 'antigravity-ide'),
+    path.join(homeDir, '.gemini', 'antigravity-cli'),
+  ])
+}
+
 /** 解析全局 `config.json` 路径，用于检测用户是否停用了插件。 */
 export function resolveGlobalConfigPath(
   env: NodeJS.ProcessEnv = process.env,

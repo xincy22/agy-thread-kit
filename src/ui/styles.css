@@ -400,6 +400,19 @@
   justify-content: flex-end;
   gap: 2px;
   flex-shrink: 0;
+  margin-left: auto;
+}
+
+.atk-tree-parent-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.atk-tree-parent-row > a,
+.atk-tree-parent-row > button:not(.atk-tree-chevron):not(.atk-tree-icon-btn),
+.atk-tree-parent-row > span:not(.atk-tree-lead):not(.atk-tree-parent-meta) {
+  min-width: 0;
 }
 
 .atk-tree-tool-btn {

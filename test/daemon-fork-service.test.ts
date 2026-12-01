@@ -78,11 +78,16 @@ describe('daemon/fork-service & rpc-router', () => {
 
     const store = new ThreadKitStore(dataDir)
     const api = new ConversationServiceClient({
-      lsAddress: '127.0.0.1:51000',
+      lsAddress: 'http://127.0.0.1:51000/',
       csrfToken: 'test-token',
       fetchImpl: fakeFetch,
     })
-    const forkService = new ForkService({ store, api, appDataDir })
+    const forkService = new ForkService({
+      store,
+      api,
+      appDataDir: makeTempDir(),
+      appDataDirs: [makeTempDir(), appDataDir],
+    })
     let changeNotifications = 0
     const router = createRpcRouter({
       store,

@@ -58,15 +58,19 @@ export function mountThreadKitRuntime(
   let state = createDefaultClientState()
   let destroyed = false
   let syncTimer: ReturnType<typeof setTimeout> | null = null
+  let observedBody: HTMLElement | null = null
   const mountedFeatures = new Set<string>()
 
-  const head = doc.head || doc.documentElement
-  if (head && !doc.getElementById(STYLE_ID)) {
-    const styleEl = markOwned(doc.createElement('style'))
-    styleEl.id = STYLE_ID
-    styleEl.textContent = CSS_TEXT
-    head.appendChild(styleEl)
+  function ensureStylesInjected(): void {
+    const target = doc.head || doc.documentElement
+    if (target && !doc.getElementById(STYLE_ID)) {
+      const styleEl = markOwned(doc.createElement('style'))
+      styleEl.id = STYLE_ID
+      styleEl.textContent = CSS_TEXT
+      target.appendChild(styleEl)
+    }
   }
+  ensureStylesInjected()
 
   const host = createHostBridge(doc, win)
   const rpc = createRpcClient(win)
@@ -90,8 +94,32 @@ export function mountThreadKitRuntime(
     syncAll: () => scheduleSync(),
   }
 
+  // 监听 DOM 变化但严格忽略插件自身节点，防止触发自观测死循环
+  const Observer =
+    (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
+    globalThis.MutationObserver
+  const observer = Observer
+    ? new Observer((records: MutationRecord[]) => {
+        for (const rec of records) {
+          if (!isOwnedElement(rec.target)) {
+            scheduleSync()
+            break
+          }
+        }
+      })
+    : null
+
+  function ensureBodyObserver(): void {
+    if (!observer || !doc.body || observedBody === doc.body) return
+    observer.disconnect()
+    observer.observe(doc.body, { childList: true, subtree: true })
+    observedBody = doc.body
+  }
+
   function sync(): void {
     if (destroyed) return
+    ensureStylesInjected()
+    ensureBodyObserver()
     tooltips.prune()
     const flags = state.settings.features
     for (const mod of FEATURES) {
@@ -117,23 +145,14 @@ export function mountThreadKitRuntime(
     }, 60)
   }
 
-  // 监听 DOM 变化但严格忽略插件自身节点，防止触发自观测死循环
-  const Observer =
-    (win as unknown as { MutationObserver?: typeof MutationObserver }).MutationObserver ??
-    globalThis.MutationObserver
-  const observer = Observer
-    ? new Observer((records: MutationRecord[]) => {
-        for (const rec of records) {
-          if (!isOwnedElement(rec.target)) {
-            scheduleSync()
-            break
-          }
-        }
-      })
-    : null
-
-  if (observer && doc.body) {
-    observer.observe(doc.body, { childList: true, subtree: true })
+  ensureBodyObserver()
+  const onDomReady = (): void => {
+    ensureStylesInjected()
+    ensureBodyObserver()
+    scheduleSync()
+  }
+  if (!doc.body) {
+    doc.addEventListener('DOMContentLoaded', onDomReady, { once: true })
   }
 
   const unsubStore = host.subscribe(() => scheduleSync())
@@ -147,7 +166,9 @@ export function mountThreadKitRuntime(
       clearTimeout(syncTimer)
       syncTimer = null
     }
+    doc.removeEventListener('DOMContentLoaded', onDomReady)
     observer?.disconnect()
+    observedBody = null
     unsubStore()
     win.removeEventListener('popstate', onPopState)
 

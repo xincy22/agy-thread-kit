@@ -4,7 +4,6 @@ import { getRowConversationId, isOwnedElement, markOwned } from '../host-bridge.
 import { createIcon } from '../icons.ts'
 import {
   findDirectChildByClass,
-  findDirectChildrenByClass,
   HOST_SELECTORS,
   isHtmlElement,
   queryAll,
@@ -20,9 +19,10 @@ const PARENT_HOVER_CLASS = 'atk-tree-parent-hover-actions'
 const CHILDREN_CLASS = 'atk-tree-children'
 const TOOLBAR_CLASS = 'atk-tree-toolbar'
 const HEADER_HOST_ATTR = 'data-atk-header-host'
+const ROOT_CHILDREN_ATTR = 'data-atk-root-children'
 
 const HEADER_HOST_SELECTOR =
-  '.sec-title, [data-testid="project-header"], [data-testid="pinned-section-header"]'
+  '.sec-title, [data-testid="pinned-section-header"], [data-testid="section-header"], [data-testid="coordinator-section-header"]'
 
 function cssEscape(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
@@ -139,6 +139,7 @@ function buildBranchRowElement(
     chev.setAttribute('aria-expanded', String(!node.collapsed))
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
     chev.addEventListener('click', async (evt) => {
+      evt.preventDefault()
       evt.stopPropagation()
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
       if (res.state) ctx.applyState(res.state)
@@ -298,6 +299,7 @@ function attachChevronAndMetaToNativeRow(
     chev.className = CHEVRON_CLASS
     chev.appendChild(createIcon(ctx.doc, 'chevronRight', 12))
     chev.addEventListener('click', async (evt) => {
+      evt.preventDefault()
       evt.stopPropagation()
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
       if (res.state) ctx.applyState(res.state)
@@ -473,6 +475,7 @@ export const sidebarTreeFeature: FeatureModule = {
 
         const box = markOwned(ctx.doc.createElement('div'))
         box.className = CHILDREN_CLASS
+        box.setAttribute(ROOT_CHILDREN_ATTR, '1')
         box.setAttribute('data-atk-parent-id', cid)
         box.setAttribute('data-atk-depth', '0')
         box.setAttribute('data-atk-sig', sig)
@@ -492,8 +495,8 @@ export const sidebarTreeFeature: FeatureModule = {
         }
       }
 
-      // 清理已失去子分支的旧容器
-      for (const orphanBox of findDirectChildrenByClass(listEl, CHILDREN_CLASS)) {
+      // 清理已失去子分支的旧容器（兼容行节点被包裹在分区/虚拟列表包装层中的真实宿主 DOM）
+      for (const orphanBox of listEl.querySelectorAll(`.${CHILDREN_CLASS}[${ROOT_CHILDREN_ATTR}="1"]`)) {
         const pid = orphanBox.getAttribute('data-atk-parent-id') || ''
         if (!activeParentIdsInList.has(pid)) {
           orphanBox.remove()
@@ -504,7 +507,7 @@ export const sidebarTreeFeature: FeatureModule = {
     // 仅隐藏父节点已经安全接管的子分支原生扁平行，绝不导致会话丢失
     syncHideStyle(ctx.doc, hiddenDescendantIds)
 
-    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在分区标题右侧，无标题时回退独立微条）
+    // Feature 4: 批量展开/收起图标按钮（优先内联嵌在侧栏分区标题右侧，无标题时回退独立微条）
     const existingToolbar = ctx.doc.querySelector(`.${TOOLBAR_CLASS}`)
     if (!bulkEnabled || parentIds.length === 0 || lists.length === 0) {
       existingToolbar?.remove()
@@ -516,8 +519,13 @@ export const sidebarTreeFeature: FeatureModule = {
 
     const firstList = lists[0]
     const prevEl = firstList.previousElementSibling
+    const innerHeader = firstList.querySelector(HEADER_HOST_SELECTOR)
     const headerHost =
-      prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) ? prevEl : null
+      prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR)
+        ? prevEl
+        : isHtmlElement(innerHeader)
+          ? innerHeader
+          : null
 
     if (existingToolbar) {
       if (headerHost && existingToolbar.parentElement !== headerHost) {

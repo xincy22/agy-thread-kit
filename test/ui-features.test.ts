@@ -14,19 +14,21 @@ function setupWorkspaceDom() {
   doc.body.innerHTML = `
     <div id="app">
       <aside>
-        <div class="sec-title">Conversations</div>
         <div data-testid="conversation-list-sidebar">
-          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="true">
-            <span class="truncate">主对话：架构设计</span>
-          </div>
-          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="false">
-            <span class="truncate">主对话 · 分支 1</span>
-          </div>
-          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b2" data-selected="false" data-running="true">
-            <span class="truncate">主对话 · 分支 2</span>
-          </div>
-          <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1a" data-selected="false">
-            <span class="truncate">分支 1 · 子试验</span>
+          <div data-testid="section-header">Conversations</div>
+          <div data-sidebar-section-drop-id="main-section">
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-root" data-selected="true">
+              <span class="truncate">主对话：架构设计</span>
+            </div>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1" data-selected="false">
+              <span class="truncate">主对话 · 分支 1</span>
+            </div>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b2" data-selected="false" data-running="true">
+              <span class="truncate">主对话 · 分支 2</span>
+            </div>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-b1a" data-selected="false">
+              <span class="truncate">分支 1 · 子试验</span>
+            </div>
           </div>
         </div>
       </aside>
@@ -243,13 +245,24 @@ describe('ui/features end-to-end', () => {
     expect(rootNativeRow.querySelector('.atk-tree-parent-hover-actions .atk-tree-icon-btn')).toBeTruthy()
     expect(doc.getElementById('atk-hide-attached-children-css')?.textContent).toContain('conv-b1a')
 
-    // Bulk Expand/Collapse buttons mount inline inside section header with icon-only data-atk-tip
-    const headerHost = doc.querySelector('.sec-title')!
+    // Bulk Expand/Collapse buttons mount inline inside host [data-testid="section-header"] with bottom-positioned tip
+    const headerHost = doc.querySelector('[data-testid="section-header"]')!
     expect(headerHost.getAttribute('data-atk-header-host')).toBe('1')
     const toolBtns = headerHost.querySelectorAll('.atk-tree-tool-btn')
     expect(toolBtns).toHaveLength(2)
     expect(toolBtns[0].textContent).toBe('')
     expect(toolBtns[0].getAttribute('data-atk-tip')).toBeTruthy()
+    expect(toolBtns[0].getAttribute('data-atk-tip-pos')).toBe('bottom')
+
+    // Detaching all children cleans up nested root .atk-tree-children containers inside wrapped host sections
+    runtime.applyState({
+      ...state,
+      detachedIds: ['conv-b1', 'conv-b2', 'conv-b1a'],
+    })
+    expect(doc.querySelectorAll('[data-atk-root-children="1"]')).toHaveLength(0)
+
+    // Restore children before verifying tree rows & expand toggle
+    runtime.applyState(state)
 
     // Nested child rows align via .atk-tree-lead (parent gets chevron, leaves get subtle fork icon)
     const treeRows = doc.querySelectorAll('.atk-tree-row')

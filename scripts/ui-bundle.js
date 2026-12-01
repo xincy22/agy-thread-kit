@@ -61,7 +61,7 @@
     },
     composerStopButton: {
       id: "composerStopButton",
-      primary: '[data-testid="agent-input-box"] [data-testid="input-cancel-button"], [data-testid="agent-input-box"] [data-testid="stop-button"]',
+      primary: '[data-testid="agent-input-box"] [data-testid="input-cancel-button"], [data-testid="agent-input-box"] [data-testid="stop-button"], [data-testid="agent-input-box"] [data-testid="cancel-button"], [data-testid="agent-loading"]',
       fallback: 'button[aria-label*="stop" i]'
     }
   };
@@ -79,16 +79,6 @@
       }
     }
     return null;
-  }
-  function findDirectChildrenByClass(parent, className) {
-    const out = [];
-    for (let i = 0; i < parent.children.length; i++) {
-      const child = parent.children[i];
-      if (child.classList.contains(className) && isHtmlElement(child)) {
-        out.push(child);
-      }
-    }
-    return out;
   }
   function queryOne(root, contract) {
     if (!root || typeof root.querySelector !== "function") return null;
@@ -1224,7 +1214,8 @@
   var CHILDREN_CLASS = "atk-tree-children";
   var TOOLBAR_CLASS = "atk-tree-toolbar";
   var HEADER_HOST_ATTR = "data-atk-header-host";
-  var HEADER_HOST_SELECTOR = '.sec-title, [data-testid="project-header"], [data-testid="pinned-section-header"]';
+  var ROOT_CHILDREN_ATTR = "data-atk-root-children";
+  var HEADER_HOST_SELECTOR = '.sec-title, [data-testid="pinned-section-header"], [data-testid="section-header"], [data-testid="coordinator-section-header"]';
   function cssEscape(value) {
     if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
       return CSS.escape(value);
@@ -1321,6 +1312,7 @@
       chev.setAttribute("aria-expanded", String(!node.collapsed));
       chev.appendChild(createIcon(ctx.doc, "chevronRight", 12));
       chev.addEventListener("click", async (evt) => {
+        evt.preventDefault();
         evt.stopPropagation();
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
         if (res.state) ctx.applyState(res.state);
@@ -1457,6 +1449,7 @@
       chev2.className = CHEVRON_CLASS;
       chev2.appendChild(createIcon(ctx.doc, "chevronRight", 12));
       chev2.addEventListener("click", async (evt) => {
+        evt.preventDefault();
         evt.stopPropagation();
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
         if (res.state) ctx.applyState(res.state);
@@ -1598,6 +1591,7 @@
           }
           const box = markOwned(ctx.doc.createElement("div"));
           box.className = CHILDREN_CLASS;
+          box.setAttribute(ROOT_CHILDREN_ATTR, "1");
           box.setAttribute("data-atk-parent-id", cid);
           box.setAttribute("data-atk-depth", "0");
           box.setAttribute("data-atk-sig", sig);
@@ -1614,7 +1608,7 @@
             row.after(box);
           }
         }
-        for (const orphanBox of findDirectChildrenByClass(listEl, CHILDREN_CLASS)) {
+        for (const orphanBox of listEl.querySelectorAll(`.${CHILDREN_CLASS}[${ROOT_CHILDREN_ATTR}="1"]`)) {
           const pid = orphanBox.getAttribute("data-atk-parent-id") || "";
           if (!activeParentIdsInList.has(pid)) {
             orphanBox.remove();
@@ -1632,7 +1626,8 @@
       }
       const firstList = lists[0];
       const prevEl = firstList.previousElementSibling;
-      const headerHost = prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) ? prevEl : null;
+      const innerHeader = firstList.querySelector(HEADER_HOST_SELECTOR);
+      const headerHost = prevEl && isHtmlElement(prevEl) && prevEl.matches(HEADER_HOST_SELECTOR) ? prevEl : isHtmlElement(innerHeader) ? innerHeader : null;
       if (existingToolbar) {
         if (headerHost && existingToolbar.parentElement !== headerHost) {
           headerHost.setAttribute(HEADER_HOST_ATTR, "1");
@@ -2602,6 +2597,19 @@
   justify-content: flex-end;
   gap: 2px;
   flex-shrink: 0;
+  margin-left: auto;
+}
+
+.atk-tree-parent-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.atk-tree-parent-row > a,
+.atk-tree-parent-row > button:not(.atk-tree-chevron):not(.atk-tree-icon-btn),
+.atk-tree-parent-row > span:not(.atk-tree-lead):not(.atk-tree-parent-meta) {
+  min-width: 0;
 }
 
 .atk-tree-tool-btn {
@@ -3140,14 +3148,18 @@
     let state = createDefaultClientState();
     let destroyed = false;
     let syncTimer = null;
+    let observedBody = null;
     const mountedFeatures = /* @__PURE__ */ new Set();
-    const head = doc.head || doc.documentElement;
-    if (head && !doc.getElementById(STYLE_ID)) {
-      const styleEl = markOwned(doc.createElement("style"));
-      styleEl.id = STYLE_ID;
-      styleEl.textContent = styles_default;
-      head.appendChild(styleEl);
+    function ensureStylesInjected() {
+      const target = doc.head || doc.documentElement;
+      if (target && !doc.getElementById(STYLE_ID)) {
+        const styleEl = markOwned(doc.createElement("style"));
+        styleEl.id = STYLE_ID;
+        styleEl.textContent = styles_default;
+        target.appendChild(styleEl);
+      }
     }
+    ensureStylesInjected();
     const host = createHostBridge(doc, win);
     const rpc = createRpcClient(win);
     const toast = createToastController(doc);
@@ -3168,8 +3180,25 @@
       getStrings: () => getStrings(resolveUiLocale(state.settings.language, doc)),
       syncAll: () => scheduleSync()
     };
+    const Observer = win.MutationObserver ?? globalThis.MutationObserver;
+    const observer = Observer ? new Observer((records) => {
+      for (const rec of records) {
+        if (!isOwnedElement(rec.target)) {
+          scheduleSync();
+          break;
+        }
+      }
+    }) : null;
+    function ensureBodyObserver() {
+      if (!observer || !doc.body || observedBody === doc.body) return;
+      observer.disconnect();
+      observer.observe(doc.body, { childList: true, subtree: true });
+      observedBody = doc.body;
+    }
     function sync() {
       if (destroyed) return;
+      ensureStylesInjected();
+      ensureBodyObserver();
       tooltips.prune();
       const flags = state.settings.features;
       for (const mod of FEATURES) {
@@ -3193,17 +3222,14 @@
         sync();
       }, 60);
     }
-    const Observer = win.MutationObserver ?? globalThis.MutationObserver;
-    const observer = Observer ? new Observer((records) => {
-      for (const rec of records) {
-        if (!isOwnedElement(rec.target)) {
-          scheduleSync();
-          break;
-        }
-      }
-    }) : null;
-    if (observer && doc.body) {
-      observer.observe(doc.body, { childList: true, subtree: true });
+    ensureBodyObserver();
+    const onDomReady = () => {
+      ensureStylesInjected();
+      ensureBodyObserver();
+      scheduleSync();
+    };
+    if (!doc.body) {
+      doc.addEventListener("DOMContentLoaded", onDomReady, { once: true });
     }
     const unsubStore = host.subscribe(() => scheduleSync());
     const onPopState = () => scheduleSync();
@@ -3215,7 +3241,9 @@
         clearTimeout(syncTimer);
         syncTimer = null;
       }
+      doc.removeEventListener("DOMContentLoaded", onDomReady);
       observer?.disconnect();
+      observedBody = null;
       unsubStore();
       win.removeEventListener("popstate", onPopState);
       for (const mod of FEATURES) {

@@ -179,33 +179,43 @@ var ConversationServiceError = class extends Error {
     this.status = status;
   }
 };
+function normalizeLsAddress(raw) {
+  return (raw ?? "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
 var ConversationServiceClient = class {
-  lsAddress;
-  csrfToken;
+  explicitLsAddress;
+  explicitCsrfToken;
   fetchImpl;
   timeoutMs;
   constructor(options = {}) {
-    this.lsAddress = (options.lsAddress ?? process.env.ANTIGRAVITY_LS_ADDRESS ?? "").trim();
-    this.csrfToken = (options.csrfToken ?? process.env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
+    this.explicitLsAddress = options.lsAddress !== void 0 ? normalizeLsAddress(options.lsAddress) : void 0;
+    this.explicitCsrfToken = options.csrfToken !== void 0 ? options.csrfToken.trim() : void 0;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.timeoutMs = options.timeoutMs ?? 8e3;
   }
+  resolveCredentials() {
+    const lsAddress = this.explicitLsAddress !== void 0 ? this.explicitLsAddress : normalizeLsAddress(process.env.ANTIGRAVITY_LS_ADDRESS);
+    const csrfToken = this.explicitCsrfToken !== void 0 ? this.explicitCsrfToken : (process.env.ANTIGRAVITY_CSRF_TOKEN ?? "").trim();
+    return { lsAddress, csrfToken };
+  }
   isConfigured() {
-    return Boolean(this.lsAddress && this.csrfToken && typeof this.fetchImpl === "function");
+    const { lsAddress, csrfToken } = this.resolveCredentials();
+    return Boolean(lsAddress && csrfToken && typeof this.fetchImpl === "function");
   }
   async call(method, body) {
-    if (!this.lsAddress || !this.csrfToken) {
+    const { lsAddress, csrfToken } = this.resolveCredentials();
+    if (!lsAddress || !csrfToken) {
       throw new ConversationServiceError(
-        "Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN environment configuration"
+        "Missing ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN in sidecar environment"
       );
     }
-    const url = `http://${this.lsAddress}/product.v1.ConversationService/${method}`;
+    const url = `http://${lsAddress}/product.v1.ConversationService/${method}`;
     const res = await this.fetchImpl(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Connect-Protocol-Version": "1",
-        "x-antigravity-csrf-token": this.csrfToken
+        "x-antigravity-csrf-token": csrfToken
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(this.timeoutMs)
@@ -433,22 +443,25 @@ ${body}`;
 }
 
 // src/daemon/fork-service.ts
-function readTranscriptTurnsSafe(appDataDir, conversationId) {
-  const transcriptPath = path.join(
-    appDataDir,
-    "brain",
-    conversationId,
-    ".system_generated",
-    "logs",
-    "transcript.jsonl"
-  );
-  try {
-    if (!fs.existsSync(transcriptPath)) return [];
-    const text = fs.readFileSync(transcriptPath, "utf8");
-    return parseTranscriptTurns(text);
-  } catch {
-    return [];
+function readTranscriptTurnsSafe(appDataDirs, conversationId) {
+  for (const baseDir of appDataDirs) {
+    const transcriptPath = path.join(
+      baseDir,
+      "brain",
+      conversationId,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
+    try {
+      if (!fs.existsSync(transcriptPath)) continue;
+      const text = fs.readFileSync(transcriptPath, "utf8");
+      const turns = parseTranscriptTurns(text);
+      if (turns.length > 0) return turns;
+    } catch {
+    }
   }
+  return [];
 }
 function buildDefaultBranchTitle(baseTitle, siblingOrdinal, language) {
   const cleanBase = baseTitle.replace(/\s+/g, " ").trim() || "Untitled";
@@ -459,11 +472,12 @@ function buildDefaultBranchTitle(baseTitle, siblingOrdinal, language) {
 var ForkService = class {
   store;
   api;
-  appDataDir;
+  appDataDirs;
   constructor(options) {
     this.store = options.store;
     this.api = options.api;
-    this.appDataDir = path.resolve(options.appDataDir);
+    const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir];
+    this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))];
   }
   async forkAtTurn(params) {
     const sourceId = params.sourceConversationId?.trim();
@@ -478,7 +492,7 @@ var ForkService = class {
     const sourceTitle = sourceRecord?.annotations?.title?.trim() || sourceRecord?.state?.summary?.trim() || params.sourceTitleHint?.trim() || "Untitled";
     const projectId = sourceRecord?.metadata?.projectId?.trim() || params.projectIdHint?.trim() || void 0;
     const environmentId = projectId && sourceRecord?.metadata?.environmentId?.trim() ? sourceRecord.metadata.environmentId.trim() : void 0;
-    const turns = readTranscriptTurnsSafe(this.appDataDir, sourceId);
+    const turns = readTranscriptTurnsSafe(this.appDataDirs, sourceId);
     const sliced = sliceTurnsUpTo(turns, params.turnIndex);
     const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, Math.floor(params.turnIndex ?? 1));
     const forkStepIndex = sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : void 0;
@@ -584,6 +598,14 @@ function resolveDaemonDataDir(env = process.env, homeDir = os.homedir()) {
 function resolveAppDataDir(env = process.env, homeDir = os.homedir()) {
   const explicit = env.ANTIGRAVITY_APP_DATA_DIR?.trim();
   return explicit ? path2.resolve(explicit) : path2.join(homeDir, ".gemini", "antigravity");
+}
+function resolveCandidateAppDataDirs(env = process.env, homeDir = os.homedir()) {
+  return dedupePaths([
+    env.ANTIGRAVITY_APP_DATA_DIR,
+    path2.join(homeDir, ".gemini", "antigravity"),
+    path2.join(homeDir, ".gemini", "antigravity-ide"),
+    path2.join(homeDir, ".gemini", "antigravity-cli")
+  ]);
 }
 function resolveGlobalConfigPath(env = process.env, homeDir = os.homedir()) {
   const explicit = env.ANTIGRAVITY_CONFIG_PATH?.trim();
@@ -1125,37 +1147,50 @@ var BINDING_NAME = "__agyThreadKitCall";
 var POLL_INTERVAL_MS = 2500;
 function resolveUiBundlePath() {
   const pluginRoot = process.env.PLUGIN_ROOT?.trim();
-  if (pluginRoot) return path4.join(pluginRoot, "scripts", "ui-bundle.js");
   const selfDir = path4.dirname(fileURLToPath(import.meta.url));
-  return path4.resolve(selfDir, "..", "scripts", "ui-bundle.js");
+  const candidates = [
+    pluginRoot ? path4.join(pluginRoot, "scripts", "ui-bundle.js") : "",
+    path4.join(selfDir, "ui-bundle.js"),
+    path4.resolve(selfDir, "..", "scripts", "ui-bundle.js"),
+    path4.resolve(selfDir, "..", "..", "scripts", "ui-bundle.js")
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs4.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 function readUiBundleCode() {
   const bundlePath = resolveUiBundlePath();
   return fs4.readFileSync(bundlePath, "utf8");
 }
-function buildInjectPayload(uiBundleCode, initialState) {
-  const safeStateJson = JSON.stringify(initialState).replace(/[<>/\u2028\u2029]/g, (c) => {
+function serializeForEval(value) {
+  return JSON.stringify(value).replace(/[<>/\u2028\u2029]/g, (c) => {
     return `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
   });
+}
+function buildInjectPayload(uiBundleCode, initialState) {
   return `${uiBundleCode}
-;window.__agyThreadKit?.setInitialState?.(${safeStateJson});window.__agyThreadKit?.sync?.();`;
+;window.__agyThreadKit?.setInitialState?.(${serializeForEval(initialState)});window.__agyThreadKit?.sync?.();`;
 }
 var ThreadKitDaemon = class {
   store;
   router;
   configPath;
   attached = /* @__PURE__ */ new Map();
+  api;
   uiBundleCode = "";
   pollTimer = null;
   ticking = false;
   stopped = false;
+  lastLogStatus = "";
   constructor() {
     const dataDir = resolveDaemonDataDir();
     const appDataDir = resolveAppDataDir();
+    const appDataDirs = resolveCandidateAppDataDirs();
     this.configPath = resolveGlobalConfigPath();
     this.store = new ThreadKitStore(dataDir);
-    const api = new ConversationServiceClient();
-    const forkService = new ForkService({ store: this.store, api, appDataDir });
+    this.api = new ConversationServiceClient();
+    const forkService = new ForkService({ store: this.store, api: this.api, appDataDir, appDataDirs });
     this.router = createRpcRouter({
       store: this.store,
       forkService,
@@ -1164,9 +1199,13 @@ var ThreadKitDaemon = class {
       }
     });
   }
+  logOnce(key, message) {
+    if (this.lastLogStatus === key) return;
+    this.lastLogStatus = key;
+    console.log(`[thread-kit] ${message}`);
+  }
   async broadcastState(state) {
-    const safeJson = JSON.stringify(state);
-    const expr = `window.__agyThreadKit?.applyState?.(${safeJson});`;
+    const expr = `window.__agyThreadKit?.applyState?.(${serializeForEval(state)});`;
     for (const entry of this.attached.values()) {
       await entry.conn.evaluate(expr).catch(() => {
       });
@@ -1205,7 +1244,7 @@ var ThreadKitDaemon = class {
       }
       const payload = typeof params.payload === "string" ? params.payload : "";
       void this.router.handleRawPayload(payload).then(({ id, response }) => {
-        const expr = `window.__agyThreadKitResolveRpc?.(${JSON.stringify(id)}, ${JSON.stringify(response)});`;
+        const expr = `window.__agyThreadKitResolveRpc?.(${serializeForEval(id)}, ${serializeForEval(response)});`;
         return conn.evaluate(expr).catch(() => {
         });
       });
@@ -1250,6 +1289,7 @@ var ThreadKitDaemon = class {
     this.ticking = true;
     try {
       if (!isPluginEnabledInConfig(this.configPath, PLUGIN_DIR_NAME)) {
+        this.logOnce("disabled", "plugin disabled in config.json; detaching injected UI");
         await this.teardownAll();
         return;
       }
@@ -1257,7 +1297,10 @@ var ThreadKitDaemon = class {
         this.uiBundleCode = readUiBundleCode();
       }
       const found = discoverDevToolsPort();
-      if (!found) return;
+      if (!found) {
+        this.logOnce("no-cdp", "waiting for Antigravity DevToolsActivePort...");
+        return;
+      }
       const pages = await listEligiblePages(found.port).catch(() => []);
       const liveIds = new Set(pages.map((p) => p.id));
       for (const [id, entry] of this.attached.entries()) {
@@ -1268,9 +1311,19 @@ var ThreadKitDaemon = class {
       }
       for (const page of pages) {
         if (!this.attached.has(page.id) && page.webSocketDebuggerUrl) {
-          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch(() => {
+          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch((err) => {
+            console.error(
+              `[thread-kit] attachPage(${page.id}) failed:`,
+              err instanceof Error ? err.message : String(err)
+            );
           });
         }
+      }
+      if (this.attached.size > 0) {
+        this.logOnce(
+          `attached:${found.port}:${this.attached.size}`,
+          `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? "ready" : "env-missing"})`
+        );
       }
     } finally {
       this.ticking = false;
