@@ -10,7 +10,26 @@ export interface CdpTargetInfo {
   readonly webSocketDebuggerUrl?: string
 }
 
-/** 严格过滤仅可注入的 Antigravity 主页面（绝不触碰 devtools、launchpad、plugin iframe 等）。 */
+function parseLoopbackTarget(
+  target: Partial<CdpTargetInfo> | null | undefined,
+): { scheme: string; pathname: string; title: string } | null {
+  if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return null
+  const url = String(target.url ?? '').trim()
+  const title = String(target.title ?? '').trim()
+  if (!url) return null
+  const lowUrl = url.toLowerCase()
+  if (/^launchpad$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
+    return null
+  }
+  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url)
+  if (!m) return null
+  const pathname = (m[3] || '/').toLowerCase()
+  if (/^\/(?:viewer|sandbox|stream|api|docs)(?:\/|$)/.test(pathname)) return null
+  if (/preview(?:-template)?\.html$/i.test(pathname)) return null
+  return { scheme: m[1].toLowerCase(), pathname, title }
+}
+
+/** 严格过滤可直接附着的 Antigravity 主页面（绝不触碰 devtools、launchpad、plugin iframe、辅助窗口与预览页）。 */
 export function isEligibleTarget(target: Partial<CdpTargetInfo> | null | undefined): target is CdpTargetInfo {
   if (!target || target.type !== 'page' || !target.webSocketDebuggerUrl) return false
   const url = String(target.url ?? '').trim()
@@ -30,7 +49,7 @@ export function isEligibleTarget(target: Partial<CdpTargetInfo> | null | undefin
   ) {
     return false
   }
-  if (/^(?:untitled|launchpad)$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
+  if (/^launchpad$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
     return false
   }
   if (lowUrl.startsWith('vscode-file://') || lowUrl.startsWith('app://')) {
@@ -44,24 +63,54 @@ export function isEligibleTarget(target: Partial<CdpTargetInfo> | null | undefin
     return /workbench|antigravity/i.test(lowUrl) && !/\.md(?:[?#]|$)/i.test(lowUrl)
   }
 
-  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url)
-  if (!m) return false
-  const pathname = (m[3] || '/').toLowerCase()
-  if (/^\/(?:viewer|sandbox|stream|api|docs)(?:\/|$)/.test(pathname)) return false
-  if (/preview(?:-template)?\.html$/i.test(pathname)) return false
-  if (/^antigravity(?:\s|$|[-–—|·/])/i.test(title) || /\bantigravity\s+(?:desktop|app|workbench|ide)\b/i.test(title)) {
+  const loopback = parseLoopbackTarget(target)
+  if (!loopback) return false
+  // 兼容 Electron/VS Code 各种窗口标题格式："Antigravity"、"<对话标题> - Antigravity"、"Antigravity · <项目>" 等
+  if (/\bantigravity\b/i.test(loopback.title)) {
     return true
   }
   return false
 }
 
+/**
+ * 识别 Antigravity 自有 `DevToolsActivePort` 上可能需要通过 DOM 特征二次确认的本地回环候选页
+ * （例如守护进程中途重启时，窗口标题已切为纯对话名不含 "Antigravity" 字样）。
+ */
+export function isCandidateLocalhostTarget(
+  target: Partial<CdpTargetInfo> | null | undefined,
+): boolean {
+  if (isEligibleTarget(target)) return true
+  const loopback = parseLoopbackTarget(target)
+  if (!loopback) return false
+  // 仅对根路径或对话路由放行候选探测，排除静态资源文件
+  if (/\.[a-z0-9]{1,8}$/i.test(loopback.pathname) && !/\.html?$/i.test(loopback.pathname)) {
+    return false
+  }
+  return true
+}
+
+/**
+ * 读取指定 CDP 端口下全部存活的 `page` 目标（网络/超时失败时返回 `null`，绝不误判为窗口已全部关闭）。
+ */
+export async function listPageTargets(port: number): Promise<CdpTargetInfo[] | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(2500),
+    })
+    if (!res.ok) return null
+    const targets = (await res.json()) as Array<Partial<CdpTargetInfo>>
+    if (!Array.isArray(targets)) return null
+    return targets.filter(
+      (t): t is CdpTargetInfo => Boolean(t && t.type === 'page' && t.id && t.webSocketDebuggerUrl),
+    )
+  } catch {
+    return null
+  }
+}
+
 export async function listEligiblePages(port: number): Promise<CdpTargetInfo[]> {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-    signal: AbortSignal.timeout(2000),
-  })
-  if (!res.ok) return []
-  const targets = (await res.json()) as Array<Partial<CdpTargetInfo>>
-  return Array.isArray(targets) ? targets.filter(isEligibleTarget) : []
+  const targets = await listPageTargets(port)
+  return targets ? targets.filter(isEligibleTarget) : []
 }
 
 interface PendingCall {

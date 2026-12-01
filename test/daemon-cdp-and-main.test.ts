@@ -4,30 +4,77 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   CdpConnection,
+  isCandidateLocalhostTarget,
   isEligibleTarget,
 } from '../src/daemon/cdp-client.ts'
 import {
   enqueueNewDocumentScriptRefresh,
   isMainContextAllowed,
+  pruneAttachedEntries,
   verifyMainContext,
 } from '../src/daemon/main.ts'
 
 describe('daemon/cdp-client & daemon/main security and lifecycle', () => {
-  it('filters CDP targets strictly, rejecting preview.html, auxiliary windows, docs, devtools, and untitled localhost servers', () => {
+  it('filters CDP targets accurately across dynamic conversation titles while rejecting preview.html, auxiliary windows, docs, devtools, and untitled servers', () => {
     const base = { id: 't1', type: 'page', webSocketDebuggerUrl: 'ws://127.0.0.1:9222/page/t1' }
 
     expect(isEligibleTarget({ ...base, url: 'app://antigravity/index.html', title: 'Antigravity' })).toBe(true)
     expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/workbench.html', title: 'Antigravity' })).toBe(true)
     expect(isEligibleTarget({ ...base, url: 'http://localhost:3000/c/123', title: 'Antigravity' })).toBe(true)
+    // Dynamic Electron window titles with conversation/project prefix MUST stay directly eligible
+    expect(isEligibleTarget({ ...base, url: 'http://127.0.0.1:51234/c/123', title: 'Thread Kit Bug Deletion Issue - Antigravity' })).toBe(true)
+    expect(isEligibleTarget({ ...base, url: 'https://127.0.0.1:51234/', title: 'agy-plugins — Antigravity' })).toBe(true)
 
-    // Must reject preview.html, VS Code auxiliary pages, devtools, untitled localhost servers, and random localhost pages
+    // Mid-session pure conversation title without "Antigravity" is handled as a DOM-verified candidate
+    expect(isEligibleTarget({ ...base, url: 'http://127.0.0.1:51234/c/bf99ea62', title: '当前情况查看' })).toBe(false)
+    expect(isCandidateLocalhostTarget({ ...base, url: 'http://127.0.0.1:51234/c/bf99ea62', title: '当前情况查看' })).toBe(true)
+    expect(isCandidateLocalhostTarget({ ...base, url: 'https://127.0.0.1:8443/', title: '' })).toBe(true)
+
+    // Must reject preview.html, VS Code auxiliary pages, devtools, docs, launchpad, and untitled direct eligibility
     expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/processExplorer.html', title: 'Process Explorer' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'vscode-file://vscode-app/issueReporter.html', title: 'Issue Reporter' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'file:///C:/repo/thread-kit/preview.html', title: 'Thread Kit — Antigravity' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'https://127.0.0.1:8443/', title: '' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'http://localhost:5173/docs/antigravity', title: 'My Antigravity Notes' })).toBe(false)
+    expect(isCandidateLocalhostTarget({ ...base, url: 'http://localhost:5173/docs/antigravity', title: 'My Antigravity Notes' })).toBe(false)
+    expect(isCandidateLocalhostTarget({ ...base, url: 'http://127.0.0.1:51234/launchpad.html', title: 'Launchpad' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'devtools://devtools/bundled/inspector.html', title: 'DevTools' })).toBe(false)
     expect(isEligibleTarget({ ...base, url: 'plugin://thread-kit/index.html', title: 'Antigravity' })).toBe(false)
+  })
+
+  it('never detaches live attached pages on transient /json/list failure or title change; only prunes closed sockets or truly closed tabs', () => {
+    let closedLive = false
+    let closedGone = false
+    const liveConn = {
+      isClosed: () => closedLive,
+      close: () => {
+        closedLive = true
+      },
+    } as unknown as CdpConnection
+    const goneConn = {
+      isClosed: () => closedGone,
+      close: () => {
+        closedGone = true
+      },
+    } as unknown as CdpConnection
+
+    const attached = new Map<string, { conn: CdpConnection }>([
+      ['page-live', { conn: liveConn }],
+      ['page-gone', { conn: goneConn }],
+    ])
+
+    // 1. Transient /json/list failure (null) MUST keep all open connections alive
+    expect(pruneAttachedEntries(attached, null)).toEqual([])
+    expect(attached.size).toBe(2)
+    expect(closedLive).toBe(false)
+    expect(closedGone).toBe(false)
+
+    // 2. When page-gone is no longer in allLivePageIds, only page-gone is detached; page-live remains attached regardless of title
+    expect(pruneAttachedEntries(attached, new Set(['page-live']))).toEqual(['page-gone'])
+    expect(attached.has('page-live')).toBe(true)
+    expect(attached.has('page-gone')).toBe(false)
+    expect(closedLive).toBe(false)
+    expect(closedGone).toBe(true)
   })
 
   it('enforces order-independent Fail-Closed main-frame isolation and self-heals on out-of-order navigation without allowing sub-iframes', async () => {

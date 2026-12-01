@@ -278,6 +278,7 @@ function buildBranchRowElement(
       evt.stopPropagation()
       const res = await ctx.rpc.call('toggleCollapse', { conversationId: cid })
       if (res.state) ctx.applyState(res.state)
+      else if (!res.ok && res.error) ctx.toast.show(res.error, 'error')
     })
     lead.appendChild(chev)
   } else {

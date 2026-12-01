@@ -12,7 +12,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ClientStateSnapshot } from '../core/types.ts'
-import { CdpConnection, listEligiblePages } from './cdp-client.ts'
+import {
+  CdpConnection,
+  isCandidateLocalhostTarget,
+  isEligibleTarget,
+  listPageTargets,
+} from './cdp-client.ts'
 import { ConversationServiceClient } from './conversation-api.ts'
 import { ForkService } from './fork-service.ts'
 import {
@@ -31,6 +36,7 @@ const BINDING_NAME = '__agyThreadKitCall'
 const POLL_INTERVAL_MS = 2500
 const PRUNE_INTERVAL_MS = 120_000
 const SELF_UPGRADE_GRACE_MS = 10_000
+const REJECTED_TARGET_COOLDOWN_MS = 15_000
 
 export interface AttachedPage {
   readonly targetId: string
@@ -188,6 +194,30 @@ export function enqueueNewDocumentScriptRefresh(
   return next
 }
 
+/**
+ * 清理已真正关闭的 CDP 页面连接：
+ * - 当 `allLivePageIds === null`（`/json/list` 瞬时网络/超时失败）时，仅清理已关闭的 socket，绝不误杀存活连接；
+ * - 当已附着页面仅仅更改了 `document.title` 或路由时，因为仍在 `allLivePageIds` 中，绝不会中途断连导致僵尸 UI 报 `RPC timeout`。
+ */
+export function pruneAttachedEntries(
+  attached: Map<string, Pick<AttachedPage, 'conn'>>,
+  allLivePageIds: ReadonlySet<string> | null,
+): string[] {
+  const removed: string[] = []
+  for (const [id, entry] of attached.entries()) {
+    const closed = entry.conn.isClosed()
+    const gone = allLivePageIds !== null && !allLivePageIds.has(id)
+    if (closed || gone) {
+      attached.delete(id)
+      if (!closed) {
+        entry.conn.close()
+      }
+      removed.push(id)
+    }
+  }
+  return removed
+}
+
 export class ThreadKitDaemon {
   private readonly store: ThreadKitStore
   private readonly forkService: ForkService
@@ -195,6 +225,7 @@ export class ThreadKitDaemon {
   private readonly configPath: string
   private readonly pluginDirName: string
   private readonly attached = new Map<string, AttachedPage>()
+  private readonly rejectedTargetCooldown = new Map<string, { url: string; until: number }>()
   private readonly api: ConversationServiceClient
   private readonly selfScriptPath: string
   private readonly selfScriptSig: string
@@ -243,8 +274,12 @@ export class ThreadKitDaemon {
     }
   }
 
-  private async attachPage(targetId: string, wsUrl: string): Promise<void> {
-    if (this.attached.has(targetId) || this.stopped) return
+  private async attachPage(
+    targetId: string,
+    wsUrl: string,
+    options: { requireDomVerify?: boolean; targetUrl?: string } = {},
+  ): Promise<boolean> {
+    if (this.attached.has(targetId) || this.stopped) return false
     const conn = await CdpConnection.connect(wsUrl)
     const entry: AttachedPage = {
       targetId,
@@ -256,10 +291,31 @@ export class ThreadKitDaemon {
       newDocScriptId: null,
       refreshChain: Promise.resolve(),
     }
+
+    if (options.requireDomVerify) {
+      const isHostDom = await conn
+        .evaluate<boolean>(
+          'Boolean(document.querySelector(\'[data-testid="conversation-list-sidebar"], [data-testid="conversation-view"], [data-testid="agent-input-box"]\') || /\\bantigravity\\b/i.test(document.title || ""))',
+          2500,
+        )
+        .catch(() => false)
+      if (!isHostDom) {
+        conn.close()
+        this.rejectedTargetCooldown.set(targetId, {
+          url: options.targetUrl || '',
+          until: Date.now() + REJECTED_TARGET_COOLDOWN_MS,
+        })
+        return false
+      }
+    }
+
+    this.rejectedTargetCooldown.delete(targetId)
     this.attached.set(targetId, entry)
 
-    conn.onClose = () => {
-      this.attached.delete(targetId)
+    conn.onClose = (reason) => {
+      if (this.attached.delete(targetId)) {
+        console.log(`[thread-kit] detached page ${targetId} (${reason})`)
+      }
     }
 
     conn.on('Page.frameNavigated', (params) => {
@@ -341,7 +397,13 @@ export class ThreadKitDaemon {
 
       const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState())
       await enqueueNewDocumentScriptRefresh(entry, scriptSource)
-      await conn.evaluate(scriptSource).catch(() => {})
+      await conn.evaluate(scriptSource).catch((err: unknown) => {
+        console.error(
+          `[thread-kit] initial UI inject error (${targetId}):`,
+          err instanceof Error ? err.message : String(err),
+        )
+      })
+      return true
     } catch (err: unknown) {
       this.attached.delete(targetId)
       conn.close()
@@ -436,21 +498,40 @@ export class ThreadKitDaemon {
         return
       }
 
-      const pages = await listEligiblePages(found.port).catch(() => [])
-      const liveIds = new Set(pages.map((p) => p.id))
+      const allPages = await listPageTargets(found.port)
+      const allLiveIds = allPages ? new Set(allPages.map((p) => p.id)) : null
 
-      for (const [id, entry] of this.attached.entries()) {
-        if (!liveIds.has(id) || entry.conn.isClosed()) {
-          this.attached.delete(id)
-          entry.conn.close()
-        }
+      // 仅移除已关闭 socket 或真正关闭的窗口，绝不因标题变更或单次 /json/list 抖动误杀已附着页面
+      const detachedIds = pruneAttachedEntries(this.attached, allLiveIds)
+      if (detachedIds.length > 0) {
+        console.log(`[thread-kit] pruned closed page target(s): ${detachedIds.join(', ')}`)
       }
 
-      for (const page of pages) {
-        if (!this.attached.has(page.id) && page.webSocketDebuggerUrl) {
-          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch((err) => {
+      if (allPages) {
+        const now = Date.now()
+        for (const id of [...this.rejectedTargetCooldown.keys()]) {
+          if (!allLiveIds?.has(id)) this.rejectedTargetCooldown.delete(id)
+        }
+        for (const page of allPages) {
+          const pageId = page.id
+          const pageUrl = page.url || ''
+          const wsUrl = page.webSocketDebuggerUrl
+          if (this.attached.has(pageId) || !wsUrl) continue
+          const directEligible = Boolean(isEligibleTarget(page))
+          const candidateEligible = !directEligible && isCandidateLocalhostTarget(page)
+          if (!directEligible && !candidateEligible) continue
+          if (candidateEligible) {
+            const cd = this.rejectedTargetCooldown.get(pageId)
+            if (cd && cd.url === pageUrl && now < cd.until) {
+              continue
+            }
+          }
+          await this.attachPage(pageId, wsUrl, {
+            requireDomVerify: candidateEligible,
+            targetUrl: pageUrl,
+          }).catch((err) => {
             console.error(
-              `[thread-kit] attachPage(${page.id}) failed:`,
+              `[thread-kit] attachPage(${pageId}) failed:`,
               err instanceof Error ? err.message : String(err),
             )
           })
@@ -460,6 +541,11 @@ export class ThreadKitDaemon {
         this.logOnce(
           `attached:${found.port}:${this.attached.size}`,
           `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? 'ready' : 'env-missing'})`,
+        )
+      } else if (allPages && allPages.length > 0) {
+        this.logOnce(
+          `no-eligible:${found.port}:${allPages.length}`,
+          `CDP port ${found.port} ready (${allPages.length} page target(s)), waiting for Antigravity workbench page...`,
         )
       }
 

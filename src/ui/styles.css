@@ -365,6 +365,7 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
 }
 
 .atk-tree-children-inner {
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

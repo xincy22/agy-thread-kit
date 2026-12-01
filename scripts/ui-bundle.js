@@ -1262,6 +1262,7 @@
         evt.stopPropagation();
         const res = await ctx.rpc.call("toggleCollapse", { conversationId: cid });
         if (res.state) ctx.applyState(res.state);
+        else if (!res.ok && res.error) ctx.toast.show(res.error, "error");
       });
       lead.appendChild(chev);
     } else {
@@ -2964,6 +2965,7 @@ html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs
 }
 
 .atk-tree-children-inner {
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

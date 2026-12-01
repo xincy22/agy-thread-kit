@@ -4,6 +4,22 @@ import path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/daemon/cdp-client.ts
+function parseLoopbackTarget(target) {
+  if (!target || target.type !== "page" || !target.webSocketDebuggerUrl) return null;
+  const url = String(target.url ?? "").trim();
+  const title = String(target.title ?? "").trim();
+  if (!url) return null;
+  const lowUrl = url.toLowerCase();
+  if (/^launchpad$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
+    return null;
+  }
+  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url);
+  if (!m) return null;
+  const pathname = (m[3] || "/").toLowerCase();
+  if (/^\/(?:viewer|sandbox|stream|api|docs)(?:\/|$)/.test(pathname)) return null;
+  if (/preview(?:-template)?\.html$/i.test(pathname)) return null;
+  return { scheme: m[1].toLowerCase(), pathname, title };
+}
 function isEligibleTarget(target) {
   if (!target || target.type !== "page" || !target.webSocketDebuggerUrl) return false;
   const url = String(target.url ?? "").trim();
@@ -13,7 +29,7 @@ function isEligibleTarget(target) {
   if (lowUrl.startsWith("devtools://") || lowUrl.startsWith("data:") || lowUrl.startsWith("about:") || lowUrl.startsWith("chrome:") || lowUrl.startsWith("chrome-extension:") || lowUrl.startsWith("edge:") || lowUrl.startsWith("blob:") || lowUrl.startsWith("plugin:")) {
     return false;
   }
-  if (/^(?:untitled|launchpad)$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
+  if (/^launchpad$/i.test(title) || /\/launchpad(?:\.html)?(?:[?#]|$)/i.test(lowUrl)) {
     return false;
   }
   if (lowUrl.startsWith("vscode-file://") || lowUrl.startsWith("app://")) {
@@ -26,23 +42,36 @@ function isEligibleTarget(target) {
     if (/preview(?:-template)?\.html(?:[?#]|$)/i.test(lowUrl)) return false;
     return /workbench|antigravity/i.test(lowUrl) && !/\.md(?:[?#]|$)/i.test(lowUrl);
   }
-  const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url);
-  if (!m) return false;
-  const pathname = (m[3] || "/").toLowerCase();
-  if (/^\/(?:viewer|sandbox|stream|api|docs)(?:\/|$)/.test(pathname)) return false;
-  if (/preview(?:-template)?\.html$/i.test(pathname)) return false;
-  if (/^antigravity(?:\s|$|[-–—|·/])/i.test(title) || /\bantigravity\s+(?:desktop|app|workbench|ide)\b/i.test(title)) {
+  const loopback = parseLoopbackTarget(target);
+  if (!loopback) return false;
+  if (/\bantigravity\b/i.test(loopback.title)) {
     return true;
   }
   return false;
 }
-async function listEligiblePages(port) {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
-    signal: AbortSignal.timeout(2e3)
-  });
-  if (!res.ok) return [];
-  const targets = await res.json();
-  return Array.isArray(targets) ? targets.filter(isEligibleTarget) : [];
+function isCandidateLocalhostTarget(target) {
+  if (isEligibleTarget(target)) return true;
+  const loopback = parseLoopbackTarget(target);
+  if (!loopback) return false;
+  if (/\.[a-z0-9]{1,8}$/i.test(loopback.pathname) && !/\.html?$/i.test(loopback.pathname)) {
+    return false;
+  }
+  return true;
+}
+async function listPageTargets(port) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      signal: AbortSignal.timeout(2500)
+    });
+    if (!res.ok) return null;
+    const targets = await res.json();
+    if (!Array.isArray(targets)) return null;
+    return targets.filter(
+      (t) => Boolean(t && t.type === "page" && t.id && t.webSocketDebuggerUrl)
+    );
+  } catch {
+    return null;
+  }
 }
 var CdpConnection = class _CdpConnection {
   ws;
@@ -1881,6 +1910,7 @@ var BINDING_NAME = "__agyThreadKitCall";
 var POLL_INTERVAL_MS = 2500;
 var PRUNE_INTERVAL_MS = 12e4;
 var SELF_UPGRADE_GRACE_MS = 1e4;
+var REJECTED_TARGET_COOLDOWN_MS = 15e3;
 function isMainContextAllowed(entry, executionContextId) {
   if (typeof executionContextId !== "number") return false;
   if (entry.verifiedMainContextIds.has(executionContextId)) return true;
@@ -1976,6 +2006,21 @@ function enqueueNewDocumentScriptRefresh(entry, scriptSource) {
   entry.refreshChain = next;
   return next;
 }
+function pruneAttachedEntries(attached, allLivePageIds) {
+  const removed = [];
+  for (const [id, entry] of attached.entries()) {
+    const closed = entry.conn.isClosed();
+    const gone = allLivePageIds !== null && !allLivePageIds.has(id);
+    if (closed || gone) {
+      attached.delete(id);
+      if (!closed) {
+        entry.conn.close();
+      }
+      removed.push(id);
+    }
+  }
+  return removed;
+}
 var ThreadKitDaemon = class {
   store;
   forkService;
@@ -1983,6 +2028,7 @@ var ThreadKitDaemon = class {
   configPath;
   pluginDirName;
   attached = /* @__PURE__ */ new Map();
+  rejectedTargetCooldown = /* @__PURE__ */ new Map();
   api;
   selfScriptPath;
   selfScriptSig;
@@ -2027,8 +2073,8 @@ var ThreadKitDaemon = class {
       });
     }
   }
-  async attachPage(targetId, wsUrl) {
-    if (this.attached.has(targetId) || this.stopped) return;
+  async attachPage(targetId, wsUrl, options = {}) {
+    if (this.attached.has(targetId) || this.stopped) return false;
     const conn = await CdpConnection.connect(wsUrl);
     const entry = {
       targetId,
@@ -2040,9 +2086,26 @@ var ThreadKitDaemon = class {
       newDocScriptId: null,
       refreshChain: Promise.resolve()
     };
+    if (options.requireDomVerify) {
+      const isHostDom = await conn.evaluate(
+        `Boolean(document.querySelector('[data-testid="conversation-list-sidebar"], [data-testid="conversation-view"], [data-testid="agent-input-box"]') || /\\bantigravity\\b/i.test(document.title || ""))`,
+        2500
+      ).catch(() => false);
+      if (!isHostDom) {
+        conn.close();
+        this.rejectedTargetCooldown.set(targetId, {
+          url: options.targetUrl || "",
+          until: Date.now() + REJECTED_TARGET_COOLDOWN_MS
+        });
+        return false;
+      }
+    }
+    this.rejectedTargetCooldown.delete(targetId);
     this.attached.set(targetId, entry);
-    conn.onClose = () => {
-      this.attached.delete(targetId);
+    conn.onClose = (reason) => {
+      if (this.attached.delete(targetId)) {
+        console.log(`[thread-kit] detached page ${targetId} (${reason})`);
+      }
     };
     conn.on("Page.frameNavigated", (params) => {
       const frame = params.frame;
@@ -2114,8 +2177,13 @@ var ThreadKitDaemon = class {
       await conn.send("Runtime.addBinding", { name: BINDING_NAME });
       const scriptSource = buildInjectPayload(this.uiBundleCode, this.store.getClientState());
       await enqueueNewDocumentScriptRefresh(entry, scriptSource);
-      await conn.evaluate(scriptSource).catch(() => {
+      await conn.evaluate(scriptSource).catch((err) => {
+        console.error(
+          `[thread-kit] initial UI inject error (${targetId}):`,
+          err instanceof Error ? err.message : String(err)
+        );
       });
+      return true;
     } catch (err) {
       this.attached.delete(targetId);
       conn.close();
@@ -2197,19 +2265,37 @@ var ThreadKitDaemon = class {
         this.logOnce("no-cdp", "waiting for Antigravity DevToolsActivePort...");
         return;
       }
-      const pages = await listEligiblePages(found.port).catch(() => []);
-      const liveIds = new Set(pages.map((p) => p.id));
-      for (const [id, entry] of this.attached.entries()) {
-        if (!liveIds.has(id) || entry.conn.isClosed()) {
-          this.attached.delete(id);
-          entry.conn.close();
-        }
+      const allPages = await listPageTargets(found.port);
+      const allLiveIds = allPages ? new Set(allPages.map((p) => p.id)) : null;
+      const detachedIds = pruneAttachedEntries(this.attached, allLiveIds);
+      if (detachedIds.length > 0) {
+        console.log(`[thread-kit] pruned closed page target(s): ${detachedIds.join(", ")}`);
       }
-      for (const page of pages) {
-        if (!this.attached.has(page.id) && page.webSocketDebuggerUrl) {
-          await this.attachPage(page.id, page.webSocketDebuggerUrl).catch((err) => {
+      if (allPages) {
+        const now2 = Date.now();
+        for (const id of [...this.rejectedTargetCooldown.keys()]) {
+          if (!allLiveIds?.has(id)) this.rejectedTargetCooldown.delete(id);
+        }
+        for (const page of allPages) {
+          const pageId = page.id;
+          const pageUrl = page.url || "";
+          const wsUrl = page.webSocketDebuggerUrl;
+          if (this.attached.has(pageId) || !wsUrl) continue;
+          const directEligible = Boolean(isEligibleTarget(page));
+          const candidateEligible = !directEligible && isCandidateLocalhostTarget(page);
+          if (!directEligible && !candidateEligible) continue;
+          if (candidateEligible) {
+            const cd = this.rejectedTargetCooldown.get(pageId);
+            if (cd && cd.url === pageUrl && now2 < cd.until) {
+              continue;
+            }
+          }
+          await this.attachPage(pageId, wsUrl, {
+            requireDomVerify: candidateEligible,
+            targetUrl: pageUrl
+          }).catch((err) => {
             console.error(
-              `[thread-kit] attachPage(${page.id}) failed:`,
+              `[thread-kit] attachPage(${pageId}) failed:`,
               err instanceof Error ? err.message : String(err)
             );
           });
@@ -2219,6 +2305,11 @@ var ThreadKitDaemon = class {
         this.logOnce(
           `attached:${found.port}:${this.attached.size}`,
           `attached ${this.attached.size} page(s) via CDP port ${found.port} (ConversationService ${this.api.isConfigured() ? "ready" : "env-missing"})`
+        );
+      } else if (allPages && allPages.length > 0) {
+        this.logOnce(
+          `no-eligible:${found.port}:${allPages.length}`,
+          `CDP port ${found.port} ready (${allPages.length} page target(s)), waiting for Antigravity workbench page...`
         );
       }
       const now = Date.now();
@@ -2266,6 +2357,7 @@ export {
   enqueueNewDocumentScriptRefresh,
   isDaemonMainEntry,
   isMainContextAllowed,
+  pruneAttachedEntries,
   serializeForEval,
   verifyMainContext
 };
