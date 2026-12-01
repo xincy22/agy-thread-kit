@@ -1,4 +1,10 @@
-import type { ClientStateSnapshot, RpcAction, RpcRequest, RpcResponse } from '../core/types.ts'
+import {
+  isSafeConversationId,
+  type ClientStateSnapshot,
+  type RpcAction,
+  type RpcRequest,
+  type RpcResponse,
+} from '../core/types.ts'
 import type { ForkService } from './fork-service.ts'
 import type { ThreadKitStore } from './store.ts'
 
@@ -12,6 +18,14 @@ function asString(v: unknown): string {
   return typeof v === 'string' ? v.trim() : ''
 }
 
+function requireSafeId(v: unknown, fieldName: string): string {
+  const raw = asString(v)
+  if (!isSafeConversationId(raw)) {
+    throw new Error(`Invalid ${fieldName}`)
+  }
+  return raw
+}
+
 function asNumber(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined
 }
@@ -20,12 +34,31 @@ function asBoolean(v: unknown): boolean | undefined {
   return typeof v === 'boolean' ? v : undefined
 }
 
-function asStringArray(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim() !== '') : []
+function requireSafeIdArray(
+  v: unknown,
+  fieldName: string,
+  options: { allowEmpty?: boolean } = {},
+): string[] {
+  if (!Array.isArray(v)) {
+    throw new Error(`Invalid ${fieldName}`)
+  }
+  const out: string[] = []
+  for (const item of v) {
+    const raw = asString(item)
+    if (!isSafeConversationId(raw)) {
+      throw new Error(`Invalid ${fieldName}`)
+    }
+    out.push(raw)
+  }
+  if (!options.allowEmpty && out.length === 0) {
+    throw new Error(`Invalid ${fieldName}`)
+  }
+  return out
 }
 
 /**
  * 强类型渲染层 RPC 调度器（供 `__agyThreadKitCall` 绑定与单元测试调用）。
+ * 入口统一对所有会话 ID 强制校验合法字符集，杜绝路径穿越与非法注入。
  */
 export function createRpcRouter(deps: RpcRouterDeps) {
   const { store, forkService, onStateChanged } = deps
@@ -40,17 +73,13 @@ export function createRpcRouter(deps: RpcRouterDeps) {
           data = store.getClientState()
           break
         }
-        case 'getInheritedHistory': {
-          data = await forkService.getInheritedHistory(asString(params.conversationId))
-          break
-        }
         case 'getConversationTurnsMeta': {
-          data = forkService.getConversationTurnsMeta(asString(params.conversationId))
+          data = forkService.getConversationTurnsMeta(requireSafeId(params.conversationId, 'conversationId'))
           break
         }
         case 'forkAtTurn': {
           const result = await forkService.forkAtTurn({
-            sourceConversationId: asString(params.sourceConversationId),
+            sourceConversationId: requireSafeId(params.sourceConversationId, 'sourceConversationId'),
             turnIndex: asNumber(params.turnIndex),
             responseHeadHint: asString(params.responseHeadHint) || undefined,
             responseTailHint: asString(params.responseTailHint) || undefined,
@@ -64,14 +93,14 @@ export function createRpcRouter(deps: RpcRouterDeps) {
           break
         }
         case 'toggleCollapse': {
-          const cid = asString(params.conversationId)
+          const cid = requireSafeId(params.conversationId, 'conversationId')
           const collapsed = store.toggleCollapsed(cid, asBoolean(params.collapsed))
           data = { conversationId: cid, collapsed }
           mutatesState = true
           break
         }
         case 'setCollapseAll': {
-          const parentIds = asStringArray(params.parentIds)
+          const parentIds = requireSafeIdArray(params.parentIds, 'parentIds', { allowEmpty: true })
           const collapsed = Boolean(params.collapsed)
           store.setCollapseAll(parentIds, collapsed)
           data = { parentIds, collapsed }
@@ -79,26 +108,30 @@ export function createRpcRouter(deps: RpcRouterDeps) {
           break
         }
         case 'renameConversation': {
-          await forkService.renameConversation(asString(params.conversationId), asString(params.title))
-          data = { conversationId: asString(params.conversationId), title: asString(params.title) }
+          const cid = requireSafeId(params.conversationId, 'conversationId')
+          const title = asString(params.title)
+          await forkService.renameConversation(cid, title)
+          data = { conversationId: cid, title }
           mutatesState = true
           break
         }
         case 'detachBranch': {
-          forkService.detachBranch(asString(params.conversationId))
-          data = { conversationId: asString(params.conversationId) }
+          const cid = requireSafeId(params.conversationId, 'conversationId')
+          forkService.detachBranch(cid)
+          data = { conversationId: cid }
           mutatesState = true
           break
         }
         case 'archiveBranches': {
           const mode = params.mode === 'delete' ? 'delete' : 'archive'
-          data = await forkService.archiveBranches(asStringArray(params.conversationIds), mode)
+          const ids = requireSafeIdArray(params.conversationIds, 'conversationIds')
+          data = await forkService.archiveBranches(ids, mode)
           mutatesState = true
           break
         }
         case 'toggleBookmark': {
           data = store.toggleBookmark({
-            conversationId: asString(params.conversationId),
+            conversationId: requireSafeId(params.conversationId, 'conversationId'),
             turnIndex: asNumber(params.turnIndex) ?? 0,
             label: asString(params.label) || undefined,
             excerpt: asString(params.excerpt) || undefined,

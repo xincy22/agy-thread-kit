@@ -33,9 +33,19 @@ describe('daemon/fork-service & rpc-router', () => {
       path.join(logDir, 'transcript.jsonl'),
       [
         JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nTurn 1 Q\n</USER_REQUEST>' }),
-        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Turn 1 A' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-xhigh',
+          content: 'Turn 1 A',
+        }),
         JSON.stringify({ step_index: 2, type: 'USER_INPUT', content: '<USER_REQUEST>\nTurn 2 Q\n</USER_REQUEST>' }),
-        JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', content: 'Turn 2 A' }),
+        JSON.stringify({
+          step_index: 3,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-xhigh',
+          content: 'Turn 2 A',
+        }),
       ].join('\n'),
       'utf8',
     )
@@ -111,15 +121,19 @@ describe('daemon/fork-service & rpc-router', () => {
     expect(forked.forkTurnIndex).toBe(1)
     expect(changeNotifications).toBe(1)
 
+    const createCall = calls.find((c) => c.method === 'CreateConversation')
+    expect(createCall?.body.model).toBe('gemini-4-neon-xhigh')
+
     const hydrationFile = path.join(dataDir, 'pending-hydration', 'conv-child-1.json')
     expect(fs.existsSync(hydrationFile)).toBe(true)
     const hydration = JSON.parse(fs.readFileSync(hydrationFile, 'utf8')) as {
       systemMessage: string
-      userMarkdown: string
+      userMarkdown?: string
     }
     expect(hydration.systemMessage).toContain('Turn 1 Q')
     expect(hydration.systemMessage).not.toContain('Turn 2 Q')
-    expect(hydration.userMarkdown).toContain('Turn #1')
+    expect(hydration.systemMessage).toContain('Turn #1')
+    expect(hydration.userMarkdown).toBeUndefined()
 
     // Rename, detach, and archive
     const renameRes = await router.dispatch('renameConversation', {
@@ -250,40 +264,42 @@ describe('daemon/fork-service & rpc-router', () => {
     expect(b3.title).toBe('系统架构 · 分支 3')
   })
 
-  it('returns chronological inherited history across multi-level forks and falls back to snapshot after parent transcript removal', async () => {
+  it('preserves lineage and bookmarks on archive, updates titleCache on rename, and rejects unsafe path-traversal IDs in rpc-router', async () => {
     const dataDir = makeTempDir()
     const appDataDir = makeTempDir()
-    const rootId = 'conv-hist-root'
-    const writeTranscript = (cid: string, lines: object[]) => {
-      const dir = path.join(appDataDir, 'brain', cid, '.system_generated', 'logs')
-      fs.mkdirSync(dir, { recursive: true })
-      fs.writeFileSync(
-        path.join(dir, 'transcript.jsonl'),
-        lines.map((l) => JSON.stringify(l)).join('\n'),
-        'utf8',
-      )
-    }
-
-    writeTranscript(rootId, [
-      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot turn 1\n</USER_REQUEST>' },
-      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Root reply 1', tool_calls: [{ name: 'read_file' }] },
-      { step_index: 2, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot turn 2\n</USER_REQUEST>' },
-      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'Root reply 2' },
-    ])
+    const rootId = 'conv-arch-root'
+    const logDir = path.join(appDataDir, 'brain', rootId, '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nRoot prompt\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Root reply' }),
+      ].join('\n'),
+      'utf8',
+    )
 
     let seq = 1
-    const titles: Record<string, string> = { [rootId]: 'UI 重新设计' }
+    let liveRootTitle = '原始标题'
     const fakeFetch = (async (url: string, init?: RequestInit) => {
       const method = url.split('/').pop() ?? ''
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       if (method === 'GetConversation') {
         const id = String(body.conversationId || '')
-        return new Response(JSON.stringify({ id, annotations: { title: titles[id] || 'Untitled' } }), { status: 200 })
+        return new Response(
+          JSON.stringify({ id, annotations: { title: id === rootId ? liveRootTitle : '分支标题' } }),
+          { status: 200 },
+        )
       }
       if (method === 'CreateConversation') {
-        const id = `conv-hist-child-${seq++}`
-        titles[id] = String(body.title || 'Untitled')
-        return new Response(JSON.stringify({ conversation: { id, annotations: { title: titles[id] } } }), { status: 200 })
+        const id = `conv-arch-child-${seq++}`
+        return new Response(JSON.stringify({ conversation: { id, annotations: { title: body.title } } }), { status: 200 })
+      }
+      if (method === 'UpdateConversation') {
+        if (body.conversationId === rootId && (body.annotations as { title?: string })?.title) {
+          liveRootTitle = String((body.annotations as { title?: string }).title)
+        }
+        return new Response(JSON.stringify({ id: body.conversationId }), { status: 200 })
       }
       return new Response('{}', { status: 200 })
     }) as typeof fetch
@@ -291,44 +307,100 @@ describe('daemon/fork-service & rpc-router', () => {
     const store = new ThreadKitStore(dataDir)
     const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
     const forkService = new ForkService({ store, api, appDataDir })
+    const router = createRpcRouter({ store, forkService })
 
-    // 1-level fork at Turn #1
+    // S-1: path traversal IDs must be rejected on every RPC endpoint
+    for (const [action, params] of [
+      ['forkAtTurn', { sourceConversationId: '../escape', turnIndex: 1 }],
+      ['getConversationTurnsMeta', { conversationId: '../escape' }],
+      ['renameConversation', { conversationId: 'a/b', title: 'X' }],
+      ['detachBranch', { conversationId: '..\\win' }],
+      ['toggleCollapse', { conversationId: '../bad' }],
+      ['toggleBookmark', { conversationId: '../bad', turnIndex: 1 }],
+      ['archiveBranches', { conversationIds: ['../bad'], mode: 'archive' }],
+    ] as const) {
+      const res = await router.dispatch(action, params)
+      expect(res.ok, `Expected ${action} to reject unsafe conversationId`).toBe(false)
+    }
+
+    // Create child, bookmark it, then archive (L-4: archive MUST preserve lineage & bookmarks)
     const b1 = await forkService.forkAtTurn({ sourceConversationId: rootId, turnIndex: 1 })
-    const h1 = await forkService.getInheritedHistory(b1.conversationId)
-    expect(h1).not.toBeNull()
-    expect(h1?.parentTitle).toBe('UI 重新设计')
-    expect(h1?.hydrated).toBe(false)
-    expect(h1?.turns).toHaveLength(1)
-    expect(h1?.turns[0].userText).toBe('Root turn 1')
-    expect(h1?.turns[0].assistantText).toBe('Root reply 1')
-    expect(h1?.turns[0].toolNames).toEqual(['read_file'])
+    store.toggleBookmark({
+      conversationId: b1.conversationId,
+      turnIndex: 1,
+      label: '关键节点',
+      excerpt: '摘要',
+    })
+    const archRes = await forkService.archiveBranches([b1.conversationId], 'archive')
+    expect(archRes.processedIds).toEqual([b1.conversationId])
+    expect(store.getClientState().lineage[b1.conversationId]?.parentId).toBe(rootId)
+    expect(store.getClientState().bookmarks[b1.conversationId]).toHaveLength(1)
 
-    // Add 1 turn to b1 and create 2-level grandchild fork
-    writeTranscript(b1.conversationId, [
-      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nBranch 1 turn\n</USER_REQUEST>' },
-      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Branch 1 reply' },
-    ])
+    // P-2 + C-5: renaming parent updates titleCache so ancestor reconstruction reflects new title (never raw UUID)
+    await forkService.renameConversation(rootId, '重命名后的根标题')
+    // Remove pending-hydration of b1 so fork-of-fork triggers ancestor reconstruction via resolveConversationTitle
+    fs.rmSync(path.join(dataDir, 'pending-hydration', `${b1.conversationId}.json`), { force: true })
     const g1 = await forkService.forkAtTurn({ sourceConversationId: b1.conversationId, turnIndex: 1 })
-    const h2 = await forkService.getInheritedHistory(g1.conversationId)
-    expect(h2?.turns).toHaveLength(2)
-    expect(h2?.turns[0].userText).toBe('Root turn 1')
-    expect(h2?.turns[0].sourceConversationId).toBe(rootId)
-    expect(h2?.turns[1].userText).toBe('Branch 1 turn')
-    expect(h2?.turns[1].sourceConversationId).toBe(b1.conversationId)
+    const g1Hydration = store.readPendingHydration(g1.conversationId)
+    expect(g1Hydration?.systemMessage).toContain('重命名后的根标题')
+    expect(g1Hydration?.systemMessage).not.toContain(`"${rootId}"`)
 
-    // Even if root & parent transcripts are removed from disk, snapshot preserves full readable history
-    fs.rmSync(path.join(appDataDir, 'brain', rootId), { recursive: true, force: true })
-    fs.rmSync(path.join(appDataDir, 'brain', b1.conversationId), { recursive: true, force: true })
-    const h2Fallback = await forkService.getInheritedHistory(g1.conversationId)
-    expect(h2Fallback?.turns).toHaveLength(2)
-    expect(h2Fallback?.turns[0].userText).toBe('Root turn 1')
-    expect(h2Fallback?.turns[1].userText).toBe('Branch 1 turn')
+    // Permanent delete removes lineage and bookmarks
+    await forkService.archiveBranches([b1.conversationId], 'delete')
+    expect(store.getClientState().lineage[b1.conversationId]).toBeUndefined()
+    expect(store.getClientState().bookmarks[b1.conversationId]).toBeUndefined()
+  })
 
-    // Deleting g1 cleans up its history snapshot file too
-    const snapPath = path.join(dataDir, 'history-snapshots', `${g1.conversationId}.json`)
-    expect(fs.existsSync(snapPath)).toBe(true)
-    await forkService.archiveBranches([g1.conversationId], 'delete')
-    expect(fs.existsSync(snapPath)).toBe(false)
+  it('reconciles missing lineage edges from official ListConversations(tags) while respecting detachedIds', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const listCalls: Array<Record<string, unknown>> = []
+
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'ListConversations') {
+        listCalls.push(body)
+        return new Response(
+          JSON.stringify({
+            conversations: [
+              {
+                id: 'child-recovered',
+                annotations: {
+                  title: '恢复的分支',
+                  tags: ['thread-kit:fork', 'fork-parent:root-host', 'fork-turn:4'],
+                },
+                metadata: { createdAt: '2026-12-01T01:00:00Z' },
+              },
+              {
+                id: 'child-detached',
+                annotations: {
+                  title: '已解绑分支',
+                  tags: ['thread-kit:fork', 'fork-parent:root-host', 'fork-turn:2'],
+                },
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const store = new ThreadKitStore(dataDir)
+    store.detachConversation('child-detached')
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    const added = await forkService.syncLineageFromHost()
+    expect(added).toBe(1)
+    expect(listCalls[0]?.tags).toEqual(['thread-kit:fork'])
+    expect(store.getClientState().lineage['child-recovered']).toMatchObject({
+      childId: 'child-recovered',
+      parentId: 'root-host',
+      forkTurnIndex: 4,
+    })
+    expect(store.getClientState().lineage['child-detached']).toBeUndefined()
   })
 
   it('resolves exact real turn index from response hints when lazy-loaded UI submits a stale DOM index', async () => {
@@ -370,13 +442,13 @@ describe('daemon/fork-service & rpc-router', () => {
     })
     expect(forked.forkTurnIndex).toBe(10)
 
-    const hist = await forkService.getInheritedHistory(forked.conversationId)
-    expect(hist?.turns).toHaveLength(10)
-    expect(hist?.turns[0].userText).toBe('Prompt #1')
-    expect(hist?.turns[9].userText).toBe('Prompt #10')
+    const hydration = store.readPendingHydration(forked.conversationId)
+    expect(hydration?.systemMessage).toContain('Prompt #1')
+    expect(hydration?.systemMessage).toContain('Prompt #10')
+    expect(hydration?.systemMessage).toContain('concluding architecture check 10.')
   })
 
-  it('prefers untruncated transcript_full.jsonl over compact transcript.jsonl when loading inherited history', async () => {
+  it('prefers untruncated transcript_full.jsonl over compact transcript.jsonl when building pending hydration', async () => {
     const dataDir = makeTempDir()
     const appDataDir = makeTempDir()
     const srcId = 'conv-full-vs-compact'
@@ -400,14 +472,25 @@ describe('daemon/fork-service & rpc-router', () => {
       'utf8',
     )
 
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'GetConversation') {
+        return new Response(JSON.stringify({ id: srcId, annotations: { title: '全文测试' } }), { status: 200 })
+      }
+      if (method === 'CreateConversation') {
+        return new Response(JSON.stringify({ conversation: { id: 'conv-full-child', annotations: { title: body.title } } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
     const store = new ThreadKitStore(dataDir)
-    store.recordLineage({ childId: 'conv-full-child', parentId: srcId, forkTurnIndex: 1, createdAt: 10 })
-    const api = new ConversationServiceClient({ lsAddress: '', csrfToken: '' })
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
     const forkService = new ForkService({ store, api, appDataDir })
 
-    const hist = await forkService.getInheritedHistory('conv-full-child')
-    expect(hist?.turns).toHaveLength(1)
-    expect(hist?.turns[0].assistantText).toContain('完整的中间细节段落')
-    expect(hist?.turns[0].assistantText).not.toContain('<truncated')
+    const forked = await forkService.forkAtTurn({ sourceConversationId: srcId, turnIndex: 1 })
+    const hydration = store.readPendingHydration(forked.conversationId)
+    expect(hydration?.systemMessage).toContain('完整的中间细节段落')
+    expect(hydration?.systemMessage).not.toContain('<truncated')
   })
 })

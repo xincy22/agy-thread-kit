@@ -213,6 +213,8 @@
     const listeners = /* @__PURE__ */ new Set();
     let storeUnsub = null;
     let routerUnsub = null;
+    let lastProbeFailAt = 0;
+    const PROBE_COOLDOWN_MS = 2e3;
     function notifyListeners() {
       for (const cb of listeners) {
         try {
@@ -263,8 +265,15 @@
         bindHostSubscriptions();
         return;
       }
+      const now = Date.now();
+      if (lastProbeFailAt > 0 && now - lastProbeFailAt < PROBE_COOLDOWN_MS) {
+        return;
+      }
       const start = findFiberRoot(doc);
-      if (!start) return;
+      if (!start) {
+        lastProbeFailAt = now;
+        return;
+      }
       const seen = /* @__PURE__ */ new Set();
       const queue = [start];
       for (let i = 0; i < queue.length && i < 9e3; i++) {
@@ -285,6 +294,11 @@
         if (store && router) break;
         if (fiber.child && typeof fiber.child === "object") queue.push(fiber.child);
         if (fiber.sibling && typeof fiber.sibling === "object") queue.push(fiber.sibling);
+      }
+      if (!store || !router) {
+        lastProbeFailAt = now;
+      } else {
+        lastProbeFailAt = 0;
       }
       bindHostSubscriptions();
     }
@@ -539,13 +553,17 @@
   }
   function createPopoverManager(doc, win) {
     let activeEl = null;
+    let activeOnDismiss = null;
     let cleanupFns = [];
     let lastAnchorRect = null;
     function close() {
+      const dismiss = activeOnDismiss;
+      activeOnDismiss = null;
       for (const fn of cleanupFns) fn();
       cleanupFns = [];
       activeEl?.remove();
       activeEl = null;
+      dismiss?.();
     }
     function mountPanel(anchor, panel, onDismiss) {
       close();
@@ -562,12 +580,12 @@
       }
       portal.appendChild(panel);
       activeEl = panel;
+      activeOnDismiss = onDismiss ?? null;
       lastAnchorRect = positionPanel(panel, anchor, win, lastAnchorRect);
       const onKey = (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
           close();
-          onDismiss?.();
         }
       };
       const onPointerDown = (e) => {
@@ -575,7 +593,6 @@
         if (target && panel.contains(target)) return;
         if (target && isAnchorElement(anchor) && anchor.isConnected && anchor.contains(target)) return;
         close();
-        onDismiss?.();
       };
       doc.addEventListener("keydown", onKey, true);
       const tid = setTimeout(() => {
@@ -715,497 +732,6 @@
     };
   }
 
-  // src/ui/components/tooltip.ts
-  var TIP_SELECTOR = "[data-atk-tip]";
-  var OPEN_DELAY_MS = 150;
-  var WARM_DELAY_MS = 40;
-  var WARM_WINDOW_MS = 260;
-  function findTipAnchor(target) {
-    if (!target || typeof target !== "object") return null;
-    const el = target;
-    if (typeof el.closest !== "function") return null;
-    const anchor = el.closest(TIP_SELECTOR);
-    if (!isHtmlElement(anchor)) return null;
-    const tip = anchor.getAttribute("data-atk-tip");
-    return tip && tip.trim().length > 0 ? anchor : null;
-  }
-  function positionTooltip(panel, anchorEl, arrowEl, win) {
-    const rect = anchorEl.getBoundingClientRect();
-    const vw = win.innerWidth || 1280;
-    const vh = win.innerHeight || 800;
-    const pw = panel.offsetWidth || 180;
-    const ph = panel.offsetHeight || 40;
-    const gap = 8;
-    if (rect.width === 0 && rect.height === 0) {
-      panel.setAttribute("data-side", "top");
-      panel.style.left = "16px";
-      panel.style.top = "16px";
-      arrowEl.style.left = "24px";
-      return;
-    }
-    let side = anchorEl.getAttribute("data-atk-tip-pos") === "bottom" ? "bottom" : "top";
-    if (side === "top" && rect.top - ph - gap < 8 && rect.bottom + ph + gap <= vh - 8) {
-      side = "bottom";
-    } else if (side === "bottom" && rect.bottom + ph + gap > vh - 8 && rect.top - ph - gap >= 8) {
-      side = "top";
-    }
-    const rawTop = side === "top" ? rect.top - ph - gap : rect.bottom + gap;
-    const top = Math.min(Math.max(8, rawTop), Math.max(8, vh - ph - 8));
-    const centerX = rect.left + rect.width / 2;
-    const align = anchorEl.getAttribute("data-atk-tip-align");
-    const rawLeft = align === "end" ? rect.right - pw : centerX - pw / 2;
-    const left = Math.min(Math.max(8, rawLeft), Math.max(8, vw - pw - 8));
-    const arrowX = Math.min(Math.max(12, centerX - left), Math.max(12, pw - 12));
-    panel.setAttribute("data-side", side);
-    panel.style.left = `${Math.round(left)}px`;
-    panel.style.top = `${Math.round(top)}px`;
-    arrowEl.style.left = `${Math.round(arrowX)}px`;
-  }
-  function createTooltipController(doc, win) {
-    let activeEl = null;
-    let activeAnchor = null;
-    let pendingAnchor2 = null;
-    let showTimer = null;
-    let lastClosedAt = 0;
-    let recentPointerDown = false;
-    let pointerResetTimer = null;
-    function clearTimer() {
-      if (showTimer !== null) {
-        clearTimeout(showTimer);
-        showTimer = null;
-      }
-      pendingAnchor2 = null;
-    }
-    function hide() {
-      clearTimer();
-      if (activeEl) {
-        activeEl.remove();
-        activeEl = null;
-        lastClosedAt = Date.now();
-      }
-      activeAnchor = null;
-    }
-    function renderFor(anchorEl) {
-      if (!anchorEl.isConnected) {
-        hide();
-        return;
-      }
-      const text = anchorEl.getAttribute("data-atk-tip")?.trim();
-      if (!text) {
-        hide();
-        return;
-      }
-      const portal = ensurePortal(doc);
-      if (!portal) return;
-      clearTimer();
-      activeEl?.remove();
-      activeEl = null;
-      const panel = markOwned(doc.createElement("div"));
-      panel.className = "atk-tooltip";
-      panel.setAttribute("role", "tooltip");
-      const main = doc.createElement("div");
-      main.className = "atk-tooltip-main";
-      main.textContent = text;
-      panel.appendChild(main);
-      const kbdText = anchorEl.getAttribute("data-atk-tip-kbd")?.trim();
-      const subText = anchorEl.getAttribute("data-atk-tip-sub")?.trim();
-      if (kbdText || subText) {
-        const hint = doc.createElement("div");
-        hint.className = "atk-tooltip-hint";
-        if (kbdText) {
-          const kbd = doc.createElement("kbd");
-          kbd.className = "atk-kbd";
-          kbd.textContent = kbdText;
-          hint.appendChild(kbd);
-        }
-        if (subText) {
-          const sub = doc.createElement("span");
-          sub.textContent = subText;
-          hint.appendChild(sub);
-        }
-        panel.appendChild(hint);
-      }
-      const arrow = doc.createElement("span");
-      arrow.className = "atk-tooltip-arrow";
-      arrow.setAttribute("aria-hidden", "true");
-      panel.appendChild(arrow);
-      portal.appendChild(panel);
-      positionTooltip(panel, anchorEl, arrow, win);
-      activeEl = panel;
-      activeAnchor = anchorEl;
-    }
-    function scheduleShow(anchorEl, immediate = false) {
-      if (activeAnchor === anchorEl && activeEl?.isConnected) {
-        renderFor(anchorEl);
-        return;
-      }
-      clearTimer();
-      const warm = Date.now() - lastClosedAt < WARM_WINDOW_MS;
-      const delay = immediate ? 0 : warm ? WARM_DELAY_MS : OPEN_DELAY_MS;
-      if (delay === 0) {
-        renderFor(anchorEl);
-        return;
-      }
-      pendingAnchor2 = anchorEl;
-      showTimer = setTimeout(() => {
-        showTimer = null;
-        const target = pendingAnchor2;
-        pendingAnchor2 = null;
-        if (target) renderFor(target);
-      }, delay);
-    }
-    const onMouseOver = (evt) => {
-      const anchor = findTipAnchor(evt.target);
-      if (!anchor) return;
-      if (anchor === activeAnchor || anchor === pendingAnchor2) return;
-      scheduleShow(anchor, false);
-    };
-    const onMouseOut = (evt) => {
-      const anchor = findTipAnchor(evt.target);
-      if (!anchor) return;
-      const related = evt.relatedTarget;
-      if (related && anchor.contains(related)) return;
-      if (pendingAnchor2 === anchor) {
-        clearTimer();
-      }
-      if (activeAnchor === anchor) {
-        hide();
-      }
-    };
-    const onFocusIn = (evt) => {
-      if (recentPointerDown) return;
-      const anchor = findTipAnchor(evt.target);
-      if (!anchor) return;
-      scheduleShow(anchor, true);
-    };
-    const onFocusOut = (evt) => {
-      const anchor = findTipAnchor(evt.target);
-      if (!anchor) return;
-      const related = evt.relatedTarget;
-      if (related && anchor.contains(related)) return;
-      if (pendingAnchor2 === anchor) clearTimer();
-      if (activeAnchor === anchor) hide();
-    };
-    const onPointerDown = () => {
-      recentPointerDown = true;
-      if (pointerResetTimer !== null) clearTimeout(pointerResetTimer);
-      pointerResetTimer = setTimeout(() => {
-        pointerResetTimer = null;
-        recentPointerDown = false;
-      }, 300);
-      hide();
-    };
-    const onKeyDown = (evt) => {
-      const ke = evt;
-      if (ke.key === "Tab") {
-        recentPointerDown = false;
-      } else if (ke.key === "Escape") {
-        hide();
-      }
-    };
-    const onScrollOrResize = () => {
-      hide();
-    };
-    doc.addEventListener("mouseover", onMouseOver, true);
-    doc.addEventListener("mouseout", onMouseOut, true);
-    doc.addEventListener("focusin", onFocusIn, true);
-    doc.addEventListener("focusout", onFocusOut, true);
-    doc.addEventListener("pointerdown", onPointerDown, true);
-    doc.addEventListener("keydown", onKeyDown, true);
-    doc.addEventListener("scroll", onScrollOrResize, true);
-    win.addEventListener("blur", onScrollOrResize);
-    win.addEventListener("resize", onScrollOrResize);
-    function prune() {
-      if (activeAnchor && !activeAnchor.isConnected) {
-        hide();
-      } else if (pendingAnchor2 && !pendingAnchor2.isConnected) {
-        clearTimer();
-      }
-    }
-    function destroy() {
-      if (pointerResetTimer !== null) {
-        clearTimeout(pointerResetTimer);
-        pointerResetTimer = null;
-      }
-      hide();
-      doc.removeEventListener("mouseover", onMouseOver, true);
-      doc.removeEventListener("mouseout", onMouseOut, true);
-      doc.removeEventListener("focusin", onFocusIn, true);
-      doc.removeEventListener("focusout", onFocusOut, true);
-      doc.removeEventListener("pointerdown", onPointerDown, true);
-      doc.removeEventListener("keydown", onKeyDown, true);
-      doc.removeEventListener("scroll", onScrollOrResize, true);
-      win.removeEventListener("blur", onScrollOrResize);
-      win.removeEventListener("resize", onScrollOrResize);
-    }
-    return { hide, prune, destroy };
-  }
-
-  // src/ui/components/markdown.ts
-  function appendInlineMarkdown(doc, parent, text, opts) {
-    const tokenRe = /(`[^`\n]+`)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(\*\*([^*\n]+)\*\*)|(__([^_\n]+)__)|(~~([^~\n]+)~~)|(\*([^*\n]+)\*)/g;
-    let lastIndex = 0;
-    let match;
-    while ((match = tokenRe.exec(text)) !== null) {
-      if (match.index > lastIndex) {
-        parent.appendChild(doc.createTextNode(text.slice(lastIndex, match.index)));
-      }
-      if (match[1]) {
-        const code = doc.createElement("code");
-        code.className = "atk-md-inline-code";
-        code.textContent = match[1].slice(1, -1);
-        parent.appendChild(code);
-      } else if (match[2]) {
-        const label = match[3] || "";
-        const href = match[4] || "";
-        appendMarkdownLink(doc, parent, label, href, opts);
-      } else if (match[5] || match[7]) {
-        const strong = doc.createElement("strong");
-        appendInlineMarkdown(doc, strong, match[6] ?? match[8] ?? "", opts);
-        parent.appendChild(strong);
-      } else if (match[9]) {
-        const del = doc.createElement("del");
-        appendInlineMarkdown(doc, del, match[10] ?? "", opts);
-        parent.appendChild(del);
-      } else if (match[11]) {
-        const em = doc.createElement("em");
-        appendInlineMarkdown(doc, em, match[12] ?? "", opts);
-        parent.appendChild(em);
-      }
-      lastIndex = tokenRe.lastIndex;
-    }
-    if (lastIndex < text.length) {
-      parent.appendChild(doc.createTextNode(text.slice(lastIndex)));
-    }
-  }
-  function appendMarkdownLink(doc, parent, label, href, opts) {
-    const lower = href.toLowerCase();
-    if (lower.startsWith("conversation://")) {
-      const cid = href.slice("conversation://".length).trim();
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.className = "atk-md-conv-link";
-      btn.textContent = label;
-      btn.title = cid;
-      btn.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        if (cid) opts.onNavigateConversation?.(cid);
-      });
-      parent.appendChild(btn);
-      return;
-    }
-    if (lower.startsWith("file://")) {
-      const pill = doc.createElement("button");
-      pill.type = "button";
-      pill.className = "atk-md-file-pill";
-      pill.textContent = label;
-      const displayPath = href.replace(/^file:\/\/\/?/i, "");
-      pill.title = displayPath;
-      pill.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        opts.onCopyText?.(displayPath, "path");
-      });
-      parent.appendChild(pill);
-      return;
-    }
-    if (lower.startsWith("https://") || lower.startsWith("http://")) {
-      const a = doc.createElement("a");
-      a.className = "atk-md-link";
-      a.href = href;
-      a.target = "_blank";
-      a.rel = "noopener noreferrer";
-      a.textContent = label;
-      parent.appendChild(a);
-      return;
-    }
-    parent.appendChild(doc.createTextNode(label));
-  }
-  function isTableSeparatorLine(line) {
-    const trimmed = line.trim();
-    if (!trimmed.includes("|") || !trimmed.includes("-")) return false;
-    const cells = splitTableRow(trimmed);
-    return cells.length >= 2 && cells.every((c) => /^:?-{3,}:?$/.test(c.trim()));
-  }
-  function splitTableRow(line) {
-    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-    return trimmed.split("|").map((c) => c.trim());
-  }
-  function isBlockStarter(line, nextLine) {
-    const t = line.trim();
-    if (!t) return true;
-    if (/^```/.test(t)) return true;
-    if (/^#{1,6}\s+/.test(t)) return true;
-    if (/^([-*_])\1{2,}\s*$/.test(t)) return true;
-    if (/^>\s?/.test(t)) return true;
-    if (/^[-*+]\s+/.test(t)) return true;
-    if (/^\d+[.)]\s+/.test(t)) return true;
-    if (t.includes("|") && nextLine !== void 0 && isTableSeparatorLine(nextLine)) return true;
-    return false;
-  }
-  function renderMarkdownToFragment(doc, markdown, opts = {}) {
-    const frag = doc.createDocumentFragment();
-    if (!markdown || !markdown.trim()) return frag;
-    const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i];
-      const trimmed = line.trim();
-      if (!trimmed) {
-        i += 1;
-        continue;
-      }
-      const fenceMatch = /^```([^\s`]*)/.exec(trimmed);
-      if (fenceMatch) {
-        const lang = fenceMatch[1] || "";
-        const codeLines = [];
-        i += 1;
-        while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
-          codeLines.push(lines[i]);
-          i += 1;
-        }
-        if (i < lines.length) i += 1;
-        const wrap = doc.createElement("div");
-        wrap.className = "atk-md-code-block";
-        const header = doc.createElement("div");
-        header.className = "atk-md-code-header";
-        const langEl = doc.createElement("span");
-        langEl.className = "atk-md-code-lang";
-        langEl.textContent = lang || "text";
-        header.appendChild(langEl);
-        const codeText = codeLines.join("\n");
-        if (opts.onCopyText) {
-          const copyBtn = doc.createElement("button");
-          copyBtn.type = "button";
-          copyBtn.className = "atk-md-code-copy";
-          copyBtn.textContent = opts.copyLabel || "Copy";
-          copyBtn.addEventListener("click", (evt) => {
-            evt.stopPropagation();
-            opts.onCopyText?.(codeText, "code");
-            const orig = copyBtn.textContent;
-            copyBtn.textContent = opts.copiedLabel || "Copied";
-            setTimeout(() => {
-              if (copyBtn.isConnected) copyBtn.textContent = orig;
-            }, 1400);
-          });
-          header.appendChild(copyBtn);
-        }
-        const pre = doc.createElement("pre");
-        pre.className = "atk-md-pre";
-        const code = doc.createElement("code");
-        code.textContent = codeText;
-        pre.appendChild(code);
-        wrap.append(header, pre);
-        frag.appendChild(wrap);
-        continue;
-      }
-      if (/^([-*_])\1{2,}\s*$/.test(trimmed)) {
-        const hr = doc.createElement("hr");
-        hr.className = "atk-md-hr";
-        frag.appendChild(hr);
-        i += 1;
-        continue;
-      }
-      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-      if (headingMatch) {
-        const level = Math.min(4, headingMatch[1].length);
-        const h = doc.createElement(`h${level}`);
-        h.className = `atk-md-h atk-md-h${level}`;
-        appendInlineMarkdown(doc, h, headingMatch[2].trim(), opts);
-        frag.appendChild(h);
-        i += 1;
-        continue;
-      }
-      if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
-        const headerCells = splitTableRow(trimmed);
-        i += 2;
-        const bodyRows = [];
-        while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
-          bodyRows.push(splitTableRow(lines[i]));
-          i += 1;
-        }
-        const tableWrap = doc.createElement("div");
-        tableWrap.className = "atk-md-table-wrap";
-        const table = doc.createElement("table");
-        table.className = "atk-md-table";
-        const thead = doc.createElement("thead");
-        const headTr = doc.createElement("tr");
-        for (const cell of headerCells) {
-          const th = doc.createElement("th");
-          appendInlineMarkdown(doc, th, cell, opts);
-          headTr.appendChild(th);
-        }
-        thead.appendChild(headTr);
-        table.appendChild(thead);
-        if (bodyRows.length > 0) {
-          const tbody = doc.createElement("tbody");
-          for (const row of bodyRows) {
-            const tr = doc.createElement("tr");
-            for (let c = 0; c < headerCells.length; c++) {
-              const td = doc.createElement("td");
-              appendInlineMarkdown(doc, td, row[c] ?? "", opts);
-              tr.appendChild(td);
-            }
-            tbody.appendChild(tr);
-          }
-          table.appendChild(tbody);
-        }
-        tableWrap.appendChild(table);
-        frag.appendChild(tableWrap);
-        continue;
-      }
-      if (/^>\s?/.test(trimmed)) {
-        const quoteLines = [];
-        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
-          quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
-          i += 1;
-        }
-        const bq = doc.createElement("blockquote");
-        bq.className = "atk-md-quote";
-        bq.appendChild(renderMarkdownToFragment(doc, quoteLines.join("\n"), opts));
-        frag.appendChild(bq);
-        continue;
-      }
-      if (/^[-*+]\s+/.test(trimmed)) {
-        const ul = doc.createElement("ul");
-        ul.className = "atk-md-list";
-        while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
-          const li = doc.createElement("li");
-          appendInlineMarkdown(doc, li, lines[i].trim().replace(/^[-*+]\s+/, ""), opts);
-          ul.appendChild(li);
-          i += 1;
-        }
-        frag.appendChild(ul);
-        continue;
-      }
-      if (/^\d+[.)]\s+/.test(trimmed)) {
-        const ol = doc.createElement("ol");
-        ol.className = "atk-md-list";
-        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
-          const li = doc.createElement("li");
-          appendInlineMarkdown(doc, li, lines[i].trim().replace(/^\d+[.)]\s+/, ""), opts);
-          ol.appendChild(li);
-          i += 1;
-        }
-        frag.appendChild(ol);
-        continue;
-      }
-      const paraLines = [line.trim()];
-      i += 1;
-      while (i < lines.length && !isBlockStarter(lines[i], lines[i + 1])) {
-        paraLines.push(lines[i].trim());
-        i += 1;
-      }
-      const p = doc.createElement("p");
-      p.className = "atk-md-p";
-      for (let k = 0; k < paraLines.length; k++) {
-        if (k > 0) p.appendChild(doc.createElement("br"));
-        appendInlineMarkdown(doc, p, paraLines[k], opts);
-      }
-      frag.appendChild(p);
-    }
-    return frag;
-  }
-
   // src/ui/icons.ts
   var SVG_NS = "http://www.w3.org/2000/svg";
   var ICON_PATHS = {
@@ -1296,390 +822,30 @@
   }
 
   // src/ui/features/branch-history.ts
-  var HISTORY_ROOT_CLASS = "atk-branch-history";
-  var FALLBACK_SCROLLER_CLASS = "atk-branch-history-scroller";
-  var RETRY_COOLDOWN_MS = 5e3;
-  var INITIAL_VISIBLE_TURNS = 4;
-  var LOAD_MORE_BATCH = 6;
-  var SCROLL_TOP_TRIGGER_PX = 180;
-  var SCROLL_LOAD_COOLDOWN_MS = 140;
-  var historyCache = /* @__PURE__ */ new Map();
-  var inFlightKeys = /* @__PURE__ */ new Set();
-  var failedUntil = /* @__PURE__ */ new Map();
-  var collapsedState = /* @__PURE__ */ new Map();
-  var visibleCountMap = /* @__PURE__ */ new Map();
-  var autoScrolledIds = /* @__PURE__ */ new Set();
-  var lastActiveConvId = null;
-  var pendingAnchor = null;
-  var activeScrollCleanup = null;
-  var boundScrollTarget = null;
-  var boundScrollConvId = null;
-  var lastLoadTriggerAt = 0;
-  function detachScrollLoader() {
-    if (activeScrollCleanup) {
-      activeScrollCleanup();
-      activeScrollCleanup = null;
-    }
-    boundScrollTarget = null;
-    boundScrollConvId = null;
-  }
-  function findRealScrollViewport(convView) {
-    const primaryMatches = Array.from(
+  var BANNER_CLASS = "atk-branch-banner";
+  function resolveMountHost(convView) {
+    const vpMatches = Array.from(
       convView.querySelectorAll(
         '[data-testid="autoscroll-viewport"], [data-ag-autoscroll="true"], .agy-scroll-viewport, .conv-scroll'
       )
     );
-    for (const el of primaryMatches) {
+    for (const el of vpMatches) {
       if (!isHtmlElement(el) || isOwnedElement(el)) continue;
       if (el.closest('[data-testid="agent-input-box"], .atk-top-strip')) continue;
-      return el;
-    }
-    const fallbackMatches = Array.from(convView.querySelectorAll(".overflow-y-auto"));
-    for (const el of fallbackMatches) {
-      if (!isHtmlElement(el) || isOwnedElement(el)) continue;
-      if (el.closest('[data-testid="agent-input-box"], .atk-top-strip, [role="dialog"], [role="menu"]')) {
-        continue;
-      }
-      return el;
-    }
-    return null;
-  }
-  function resolveMountTarget(doc, convView) {
-    const vp = findRealScrollViewport(convView);
-    if (vp) {
-      findDirectChildByClass(convView, FALLBACK_SCROLLER_CLASS)?.remove();
-      for (let i = 0; i < vp.children.length; i++) {
-        const child = vp.children[i];
-        if (!isHtmlElement(child) || isOwnedElement(child)) continue;
-        if (child.classList.contains("mx-auto")) {
-          return {
-            host: child,
-            scrollEl: vp,
-            inColumn: true,
-            isFallbackScroller: false
-          };
+      for (let i = 0; i < el.children.length; i++) {
+        const child = el.children[i];
+        if (isHtmlElement(child) && !isOwnedElement(child) && child.classList.contains("mx-auto")) {
+          return { host: child, inColumn: true };
         }
       }
-      return {
-        host: vp,
-        scrollEl: vp,
-        inColumn: vp.classList.contains("conv-scroll"),
-        isFallbackScroller: false
-      };
+      return { host: el, inColumn: el.classList.contains("conv-scroll") };
     }
-    let scroller = findDirectChildByClass(convView, FALLBACK_SCROLLER_CLASS);
-    if (!scroller) {
-      scroller = markOwned(doc.createElement("div"));
-      scroller.className = FALLBACK_SCROLLER_CLASS;
-      const topStrip = findDirectChildByClass(convView, "atk-top-strip");
-      if (topStrip) {
-        topStrip.after(scroller);
-      } else {
-        convView.prepend(scroller);
-      }
-    }
-    return {
-      host: scroller,
-      scrollEl: scroller,
-      inColumn: false,
-      isFallbackScroller: true
-    };
+    return { host: convView, inColumn: false };
   }
-  function clearHistoryFromView(convView) {
-    detachScrollLoader();
-    for (const el of convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
+  function clearBanner(convView) {
+    for (const el of convView.querySelectorAll(`.${BANNER_CLASS}`)) {
       el.remove();
     }
-    for (const scroller of convView.querySelectorAll(`.${FALLBACK_SCROLLER_CLASS}`)) {
-      scroller.remove();
-    }
-  }
-  function copyTextSafe(win, text) {
-    try {
-      const clip = win.navigator?.clipboard;
-      if (clip && typeof clip.writeText === "function") {
-        void clip.writeText(text).catch(() => {
-        });
-      }
-    } catch {
-    }
-  }
-  function resolveDisplayParentTitle(ctx, parentId, fallbackTitle) {
-    const strings = ctx.getStrings();
-    const live = ctx.host.readConversations(strings.untitled).find((c) => c.id === parentId);
-    if (live?.title && live.title !== strings.untitled) return live.title;
-    if (fallbackTitle && fallbackTitle !== "Untitled") return fallbackTitle;
-    return strings.untitled;
-  }
-  function requestLoadMore(ctx, convId, totalTurns, scrollEl, loadAll) {
-    const current = visibleCountMap.get(convId) ?? Math.min(totalTurns, INITIAL_VISIBLE_TURNS);
-    if (current >= totalTurns) return false;
-    const nextCount = loadAll ? totalTurns : Math.min(totalTurns, current + LOAD_MORE_BATCH);
-    if (nextCount <= current) return false;
-    visibleCountMap.set(convId, nextCount);
-    pendingAnchor = {
-      scrollEl,
-      prevHeight: scrollEl.scrollHeight,
-      prevTop: scrollEl.scrollTop
-    };
-    branchHistoryFeature.sync(ctx);
-    return true;
-  }
-  function bindScrollUpLoader(ctx, convId, totalTurns, scrollEl, hasMore) {
-    if (!hasMore) {
-      if (boundScrollConvId === convId) {
-        detachScrollLoader();
-      }
-      return;
-    }
-    if (boundScrollTarget === scrollEl && boundScrollConvId === convId) return;
-    detachScrollLoader();
-    boundScrollTarget = scrollEl;
-    boundScrollConvId = convId;
-    let lastTop = scrollEl.scrollTop;
-    const tryLoad = () => {
-      const now = Date.now();
-      if (now - lastLoadTriggerAt < SCROLL_LOAD_COOLDOWN_MS) return;
-      if (collapsedState.get(convId)) return;
-      lastLoadTriggerAt = now;
-      requestLoadMore(ctx, convId, totalTurns, scrollEl, false);
-    };
-    const onScroll = () => {
-      const curTop = scrollEl.scrollTop;
-      const scrollingUp = curTop < lastTop;
-      lastTop = curTop;
-      if (scrollingUp && curTop <= SCROLL_TOP_TRIGGER_PX) {
-        tryLoad();
-      }
-    };
-    const onWheel = (evt) => {
-      if (evt.deltaY < 0 && scrollEl.scrollTop <= SCROLL_TOP_TRIGGER_PX) {
-        tryLoad();
-      }
-    };
-    scrollEl.addEventListener("scroll", onScroll, { passive: true });
-    scrollEl.addEventListener("wheel", onWheel, { passive: true });
-    activeScrollCleanup = () => {
-      scrollEl.removeEventListener("scroll", onScroll);
-      scrollEl.removeEventListener("wheel", onWheel);
-    };
-  }
-  function scheduleInitialBottomScroll(win, scrollEl) {
-    let userTouched = false;
-    const cancel = () => {
-      userTouched = true;
-      cleanup();
-    };
-    const cleanup = () => {
-      scrollEl.removeEventListener("wheel", cancel);
-      scrollEl.removeEventListener("pointerdown", cancel);
-      scrollEl.removeEventListener("touchstart", cancel);
-    };
-    scrollEl.addEventListener("wheel", cancel, { passive: true, once: true });
-    scrollEl.addEventListener("pointerdown", cancel, { passive: true, once: true });
-    scrollEl.addEventListener("touchstart", cancel, { passive: true, once: true });
-    const pinOnce = () => {
-      if (userTouched || !scrollEl.isConnected) return;
-      if (scrollEl.scrollHeight > scrollEl.clientHeight) {
-        scrollEl.scrollTop = scrollEl.scrollHeight;
-      }
-    };
-    if (typeof win.requestAnimationFrame === "function") {
-      win.requestAnimationFrame(pinOnce);
-    } else {
-      setTimeout(pinOnce, 0);
-    }
-    setTimeout(pinOnce, 90);
-    setTimeout(() => {
-      pinOnce();
-      cleanup();
-    }, 220);
-  }
-  function buildHistoryDom(ctx, payload, visibleCount, collapsed, effectiveHydrated, mount, sig) {
-    const { doc, win } = ctx;
-    const strings = ctx.getStrings();
-    const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle);
-    const total = payload.turns.length;
-    const sliceStart = Math.max(0, total - Math.max(1, visibleCount));
-    const visibleTurns = total > 0 ? payload.turns.slice(sliceStart) : [];
-    const hiddenCount = sliceStart;
-    const root = markOwned(doc.createElement("section"));
-    root.className = HISTORY_ROOT_CLASS;
-    root.setAttribute("data-atk-sig", sig);
-    root.setAttribute("data-atk-in-column", mount.inColumn ? "1" : "0");
-    root.setAttribute("data-collapsed", collapsed ? "true" : "false");
-    root.setAttribute("aria-label", strings.historyBanner(parentTitle, total));
-    const header = markOwned(doc.createElement("div"));
-    header.className = "atk-hist-header";
-    const headerLeft = doc.createElement("div");
-    headerLeft.className = "atk-hist-header-left";
-    const toggleMain = markOwned(doc.createElement("button"));
-    toggleMain.type = "button";
-    toggleMain.className = "atk-hist-toggle-main";
-    toggleMain.setAttribute("aria-expanded", String(!collapsed));
-    const chevWrap = doc.createElement("span");
-    chevWrap.className = "atk-hist-chevron";
-    chevWrap.appendChild(createIcon(doc, "chevronRight", 13));
-    const forkIcon = createIcon(doc, "fork", 13);
-    forkIcon.classList.add("atk-hist-fork-icon");
-    const summary = doc.createElement("span");
-    summary.className = "atk-hist-summary";
-    summary.textContent = strings.historyBanner(parentTitle, total);
-    toggleMain.append(chevWrap, forkIcon, summary);
-    toggleMain.addEventListener("click", (evt) => {
-      evt.stopPropagation();
-      collapsedState.set(payload.conversationId, !collapsed);
-      ctx.syncAll();
-    });
-    headerLeft.appendChild(toggleMain);
-    if (!effectiveHydrated) {
-      const badge = doc.createElement("span");
-      badge.className = "atk-hist-status-pill";
-      badge.textContent = strings.historyPendingHint;
-      headerLeft.appendChild(badge);
-    }
-    const headerActions = doc.createElement("div");
-    headerActions.className = "atk-hist-header-actions";
-    if (payload.parentId) {
-      const sourceBtn = markOwned(doc.createElement("button"));
-      sourceBtn.type = "button";
-      sourceBtn.className = "atk-hist-header-btn";
-      sourceBtn.append(
-        doc.createTextNode(strings.historyOpenSource),
-        createIcon(doc, "externalLink", 11)
-      );
-      sourceBtn.title = `${strings.breadcrumbParentPrefix}: ${parentTitle}`;
-      sourceBtn.addEventListener("click", (evt) => {
-        evt.stopPropagation();
-        ctx.host.navigateToConversation(payload.parentId);
-      });
-      headerActions.appendChild(sourceBtn);
-    }
-    const foldBtn = markOwned(doc.createElement("button"));
-    foldBtn.type = "button";
-    foldBtn.className = "atk-hist-header-btn";
-    foldBtn.textContent = collapsed ? strings.historyExpand : strings.historyCollapse;
-    foldBtn.addEventListener("click", (evt) => {
-      evt.stopPropagation();
-      collapsedState.set(payload.conversationId, !collapsed);
-      ctx.syncAll();
-    });
-    headerActions.appendChild(foldBtn);
-    header.append(headerLeft, headerActions);
-    root.appendChild(header);
-    const body = doc.createElement("div");
-    body.className = "atk-hist-body";
-    body.setAttribute("data-collapsed", collapsed ? "true" : "false");
-    const bodyInner = doc.createElement("div");
-    bodyInner.className = "atk-hist-body-inner";
-    if (visibleTurns.length === 0) {
-      const emptyEl = doc.createElement("div");
-      emptyEl.className = "atk-hist-empty";
-      emptyEl.textContent = strings.historyEmptyNotice;
-      bodyInner.appendChild(emptyEl);
-    } else {
-      if (hiddenCount > 0) {
-        const loadMoreBar = markOwned(doc.createElement("div"));
-        loadMoreBar.className = "atk-hist-load-more";
-        loadMoreBar.setAttribute("data-atk-remaining", String(hiddenCount));
-        const moreBtn = markOwned(doc.createElement("button"));
-        moreBtn.type = "button";
-        moreBtn.className = "atk-hist-load-more-btn";
-        moreBtn.textContent = `\u2191 ${strings.historyLoadEarlier}`;
-        moreBtn.addEventListener("click", (evt) => {
-          evt.stopPropagation();
-          requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, false);
-        });
-        const allBtn = markOwned(doc.createElement("button"));
-        allBtn.type = "button";
-        allBtn.className = "atk-hist-load-all-btn";
-        allBtn.textContent = strings.historyLoadAll;
-        allBtn.addEventListener("click", (evt) => {
-          evt.stopPropagation();
-          requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, true);
-        });
-        loadMoreBar.append(moreBtn, allBtn);
-        bodyInner.appendChild(loadMoreBar);
-      }
-      const sourceIds = new Set(payload.turns.map((t) => t.sourceConversationId).filter(Boolean));
-      const hasMultiSegments = sourceIds.size > 1;
-      let prevSourceId = "";
-      const mdOpts = {
-        onNavigateConversation: (cid) => {
-          ctx.host.navigateToConversation(cid);
-        },
-        onCopyText: (text, kind) => {
-          copyTextSafe(win, text);
-          if (kind === "path") {
-            ctx.toast.show(strings.copiedPathToast, "info");
-          }
-        },
-        copyLabel: strings.copyCode,
-        copiedLabel: strings.copiedCode
-      };
-      for (let i = 0; i < visibleTurns.length; i++) {
-        const turn = visibleTurns[i];
-        if (hasMultiSegments && turn.sourceConversationId && turn.sourceConversationId !== prevSourceId) {
-          prevSourceId = turn.sourceConversationId;
-          const segTitle = resolveDisplayParentTitle(ctx, turn.sourceConversationId, turn.sourceTitle);
-          const seg = doc.createElement("div");
-          seg.className = "atk-hist-segment";
-          const segBtn = markOwned(doc.createElement("button"));
-          segBtn.type = "button";
-          segBtn.className = "atk-hist-segment-btn";
-          segBtn.append(createIcon(doc, "splitElbow", 11), doc.createTextNode(strings.historySegmentFrom(segTitle)));
-          segBtn.addEventListener("click", (evt) => {
-            evt.stopPropagation();
-            ctx.host.navigateToConversation(turn.sourceConversationId);
-          });
-          seg.appendChild(segBtn);
-          bodyInner.appendChild(seg);
-        }
-        const turnEl = doc.createElement("article");
-        turnEl.className = "atk-hist-turn";
-        if (turn.userText) {
-          const userRow = doc.createElement("div");
-          userRow.className = "atk-hist-user-row";
-          const bubble = doc.createElement("div");
-          bubble.className = "atk-hist-user-bubble";
-          bubble.textContent = turn.userText;
-          userRow.appendChild(bubble);
-          turnEl.appendChild(userRow);
-        }
-        if (turn.toolNames.length > 0) {
-          const toolsRow = doc.createElement("div");
-          toolsRow.className = "atk-hist-tools";
-          const preview = turn.toolNames.length > 4 ? `${turn.toolNames.slice(0, 4).join(", ")} +${turn.toolNames.length - 4}` : turn.toolNames.join(", ");
-          toolsRow.textContent = strings.historyToolsUsed(turn.toolNames.length, preview);
-          toolsRow.title = turn.toolNames.join(", ");
-          turnEl.appendChild(toolsRow);
-        }
-        if (turn.assistantText) {
-          const assistantEl = doc.createElement("div");
-          assistantEl.className = "atk-hist-assistant";
-          assistantEl.appendChild(renderMarkdownToFragment(doc, turn.assistantText, mdOpts));
-          turnEl.appendChild(assistantEl);
-        }
-        bodyInner.appendChild(turnEl);
-      }
-    }
-    body.appendChild(bodyInner);
-    root.appendChild(body);
-    const divider = doc.createElement("div");
-    divider.className = "atk-hist-divider";
-    const lineL = doc.createElement("span");
-    lineL.className = "atk-hist-divider-line";
-    const pill = doc.createElement("span");
-    pill.className = "atk-hist-divider-pill";
-    pill.append(
-      createIcon(doc, "splitElbow", 12),
-      doc.createTextNode(strings.historyDivider(parentTitle, payload.forkTurnIndex))
-    );
-    const lineR = doc.createElement("span");
-    lineR.className = "atk-hist-divider-line";
-    divider.append(lineL, pill, lineR);
-    root.appendChild(divider);
-    return root;
   }
   var branchHistoryFeature = {
     id: "branchHistory",
@@ -1687,122 +853,85 @@
       const convView = findPrimaryConversationView(ctx.doc);
       if (!convView) return;
       const activeId = ctx.host.getActiveConversationId();
-      if (activeId !== lastActiveConvId) {
-        if (lastActiveConvId) {
-          autoScrolledIds.delete(lastActiveConvId);
-        }
-        detachScrollLoader();
-        pendingAnchor = null;
-        lastActiveConvId = activeId;
-      }
       if (!activeId) {
-        clearHistoryFromView(convView);
+        clearBanner(convView);
         return;
       }
       const state = ctx.getState();
       const edge = state.lineage[activeId];
       if (!edge || state.detachedIds.includes(activeId)) {
-        clearHistoryFromView(convView);
+        clearBanner(convView);
         return;
       }
-      const cacheKey = `${activeId}:${edge.parentId}:${edge.forkTurnIndex}`;
-      if (!historyCache.has(cacheKey)) {
-        const now = Date.now();
-        const blockedUntil = failedUntil.get(cacheKey) ?? 0;
-        if (!inFlightKeys.has(cacheKey) && now >= blockedUntil) {
-          inFlightKeys.add(cacheKey);
-          void ctx.rpc.call("getInheritedHistory", { conversationId: activeId }).then((res) => {
-            inFlightKeys.delete(cacheKey);
-            if (res.ok) {
-              failedUntil.delete(cacheKey);
-              historyCache.set(cacheKey, res.data ?? null);
-              ctx.syncAll();
-            } else {
-              failedUntil.set(cacheKey, Date.now() + RETRY_COOLDOWN_MS);
-            }
-          }).catch(() => {
-            inFlightKeys.delete(cacheKey);
-            failedUntil.set(cacheKey, Date.now() + RETRY_COOLDOWN_MS);
-          });
-        }
-        return;
-      }
-      const payload = historyCache.get(cacheKey);
-      if (!payload) {
-        clearHistoryFromView(convView);
-        return;
-      }
-      const mount = resolveMountTarget(ctx.doc, convView);
-      const hasNativeTurns = queryAll(convView, HOST_SELECTORS.agentResponse).length > 0 || Boolean(convView.querySelector('[data-testid="user-input-step"], [data-testid="user-message-bubble"]'));
-      const effectiveHydrated = payload.hydrated || hasNativeTurns;
-      const collapsed = collapsedState.get(activeId) ?? false;
-      const total = payload.turns.length;
-      const visibleCount = Math.min(
-        total,
-        visibleCountMap.get(activeId) ?? Math.min(total, INITIAL_VISIBLE_TURNS)
+      const hasNativeTurns = queryAll(convView, HOST_SELECTORS.agentResponse).length > 0 || Boolean(
+        convView.querySelector(
+          '[data-testid="user-input-step"], [data-testid="user-message-bubble"], .user-bubble'
+        )
       );
-      const hasMore = !collapsed && visibleCount < total;
-      bindScrollUpLoader(ctx, activeId, total, mount.scrollEl, hasMore);
+      if (hasNativeTurns) {
+        clearBanner(convView);
+        return;
+      }
       const strings = ctx.getStrings();
-      const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle);
-      const sig = [
-        cacheKey,
-        collapsed ? "1" : "0",
-        effectiveHydrated ? "1" : "0",
-        mount.inColumn ? "1" : "0",
-        String(visibleCount),
-        parentTitle,
-        strings.historyCollapse,
-        String(total),
-        payload.turns.map((t) => `${t.turnIndex}:${t.userText.length}:${t.assistantText.length}`).join(",")
-      ].join("|");
-      const existingAll = Array.from(convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`));
-      const currentEl = findDirectChildByClass(mount.host, HISTORY_ROOT_CLASS);
+      const parentConv = ctx.host.readConversations(strings.untitled).find((c) => c.id === edge.parentId);
+      const parentTitle = parentConv?.title || strings.untitled;
+      const { host, inColumn } = resolveMountHost(convView);
+      const sig = `${activeId}|${edge.parentId}|${parentTitle}|${inColumn ? 1 : 0}|${strings.historyOpenSource}`;
+      const existingAll = Array.from(convView.querySelectorAll(`.${BANNER_CLASS}`));
+      const current = findDirectChildByClass(host, BANNER_CLASS);
       for (const el of existingAll) {
-        if (el !== currentEl) el.remove();
+        if (el !== current) el.remove();
       }
-      if (currentEl && currentEl.getAttribute("data-atk-sig") === sig) {
-        if (mount.host.firstElementChild !== currentEl) {
-          mount.host.prepend(currentEl);
-        }
+      if (current && current.getAttribute("data-atk-sig") === sig) {
         return;
       }
-      const nextEl = buildHistoryDom(ctx, payload, visibleCount, collapsed, effectiveHydrated, mount, sig);
-      if (currentEl) {
-        currentEl.replaceWith(nextEl);
+      const card = markOwned(ctx.doc.createElement("section"));
+      card.className = BANNER_CLASS;
+      card.setAttribute("data-atk-sig", sig);
+      card.setAttribute("data-atk-in-column", inColumn ? "1" : "0");
+      card.setAttribute("aria-label", strings.historyBanner(parentTitle, 0));
+      const main = ctx.doc.createElement("div");
+      main.className = "atk-branch-banner-main";
+      const iconWrap = ctx.doc.createElement("span");
+      iconWrap.className = "atk-branch-banner-icon";
+      iconWrap.appendChild(createIcon(ctx.doc, "fork", 14));
+      const textWrap = ctx.doc.createElement("div");
+      textWrap.className = "atk-branch-banner-text";
+      const titleEl = ctx.doc.createElement("div");
+      titleEl.className = "atk-branch-banner-title";
+      titleEl.textContent = strings.historyBanner(parentTitle, 0);
+      const descEl = ctx.doc.createElement("div");
+      descEl.className = "atk-branch-banner-desc";
+      descEl.textContent = strings.historyReadyDesc;
+      textWrap.append(titleEl, descEl);
+      main.append(iconWrap, textWrap);
+      const sourceBtn = markOwned(ctx.doc.createElement("button"));
+      sourceBtn.type = "button";
+      sourceBtn.className = "atk-branch-banner-btn";
+      sourceBtn.title = `${strings.breadcrumbParentPrefix}: ${parentTitle}`;
+      sourceBtn.append(
+        ctx.doc.createTextNode(strings.historyOpenSource),
+        createIcon(ctx.doc, "externalLink", 12)
+      );
+      sourceBtn.addEventListener("click", (evt) => {
+        evt.stopPropagation();
+        ctx.host.navigateToConversation(edge.parentId);
+      });
+      card.append(main, sourceBtn);
+      if (current) {
+        current.replaceWith(card);
+      } else if (host === convView) {
+        const topStrip = findDirectChildByClass(convView, "atk-top-strip");
+        if (topStrip) topStrip.after(card);
+        else convView.prepend(card);
       } else {
-        mount.host.prepend(nextEl);
-      }
-      if (pendingAnchor && pendingAnchor.scrollEl === mount.scrollEl) {
-        const { prevHeight, prevTop } = pendingAnchor;
-        pendingAnchor = null;
-        const delta = mount.scrollEl.scrollHeight - prevHeight;
-        if (delta > 0) {
-          mount.scrollEl.scrollTop = prevTop + delta;
-        }
-        return;
-      }
-      if (!hasNativeTurns && !collapsed && total > 0 && !autoScrolledIds.has(activeId)) {
-        autoScrolledIds.add(activeId);
-        scheduleInitialBottomScroll(ctx.win, mount.scrollEl);
+        host.prepend(card);
       }
     },
     unmount(ctx) {
-      detachScrollLoader();
-      pendingAnchor = null;
-      for (const el of ctx.doc.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
+      for (const el of ctx.doc.querySelectorAll(`.${BANNER_CLASS}`)) {
         el.remove();
       }
-      for (const scroller of ctx.doc.querySelectorAll(`.${FALLBACK_SCROLLER_CLASS}`)) {
-        scroller.remove();
-      }
-      historyCache.clear();
-      inFlightKeys.clear();
-      failedUntil.clear();
-      collapsedState.clear();
-      visibleCountMap.clear();
-      autoScrolledIds.clear();
-      lastActiveConvId = null;
     }
   };
 
@@ -2429,7 +1558,7 @@
     moreBtn.type = "button";
     moreBtn.className = "atk-tree-icon-btn";
     moreBtn.setAttribute("aria-label", strings.moreActions);
-    moreBtn.setAttribute("data-atk-tip", strings.moreActions);
+    moreBtn.title = strings.moreActions;
     moreBtn.appendChild(createIcon(ctx.doc, "more", 13));
     moreBtn.addEventListener("pointerdown", (evt) => evt.stopPropagation());
     moreBtn.addEventListener("mousedown", (evt) => evt.stopPropagation());
@@ -2565,7 +1694,7 @@
       bulkBtn.className = "atk-tree-icon-btn";
       bulkBtn.setAttribute("data-atk-parent-id", cid);
       bulkBtn.setAttribute("aria-label", strings.archiveChildren);
-      bulkBtn.setAttribute("data-atk-tip", strings.archiveChildren);
+      bulkBtn.title = strings.archiveChildren;
       bulkBtn.appendChild(createIcon(ctx.doc, "archive", 12));
       bulkBtn.addEventListener("pointerdown", (evt) => evt.stopPropagation());
       bulkBtn.addEventListener("mousedown", (evt) => evt.stopPropagation());
@@ -2607,8 +1736,7 @@
       const btn = markOwned(ctx.doc.createElement("button"));
       btn.type = "button";
       btn.className = "atk-tree-tool-btn";
-      btn.setAttribute("data-atk-tip", tip);
-      btn.setAttribute("data-atk-tip-pos", "bottom");
+      btn.title = tip;
       btn.setAttribute("aria-label", tip);
       btn.appendChild(createIcon(ctx.doc, iconName, 12));
       btn.addEventListener("pointerdown", (evt) => evt.stopPropagation());
@@ -2745,11 +1873,13 @@
         }
         const buttons = existingToolbar.querySelectorAll(".atk-tree-tool-btn");
         if (buttons[0]) {
-          buttons[0].setAttribute("data-atk-tip", strings.expandAll);
+          ;
+          buttons[0].title = strings.expandAll;
           buttons[0].setAttribute("aria-label", strings.expandAll);
         }
         if (buttons[1]) {
-          buttons[1].setAttribute("data-atk-tip", strings.collapseAll);
+          ;
+          buttons[1].title = strings.collapseAll;
           buttons[1].setAttribute("aria-label", strings.collapseAll);
         }
         return;
@@ -2917,10 +2047,28 @@
   }
 
   // src/ui/turn-resolver.ts
+  var META_CACHE_MAX = 24;
+  var FAILED_CACHE_MAX = 32;
+  var RETRY_COOLDOWN_MS = 4e3;
+  var MIN_FETCH_INTERVAL_MS = 1500;
+  var SYNC_MEMO_TTL_MS = 30;
   var metaCache = /* @__PURE__ */ new Map();
-  var inFlightKeys2 = /* @__PURE__ */ new Set();
-  var failedUntil2 = /* @__PURE__ */ new Map();
-  var RETRY_COOLDOWN_MS2 = 4e3;
+  var inFlightConvIds = /* @__PURE__ */ new Set();
+  var lastFetchAt = /* @__PURE__ */ new Map();
+  var failedUntil = /* @__PURE__ */ new Map();
+  var syncMemo = null;
+  function setBounded(map, key, val, max) {
+    if (map.has(key)) map.delete(key);
+    else if (map.size >= max) {
+      const oldest = map.keys().next().value;
+      if (oldest !== void 0) map.delete(oldest);
+    }
+    map.set(key, val);
+  }
+  function buildMetaSig(meta) {
+    const last = meta.turns[meta.turns.length - 1];
+    return `${meta.totalTurns}:${last?.turnIndex ?? 0}:${last?.assistantTail.slice(-16) ?? ""}`;
+  }
   function extractCleanResponseText(responseEl) {
     const textRoot = queryOne(responseEl, HOST_SELECTORS.agentResponseText);
     if (textRoot && !isOwnedElement(textRoot)) {
@@ -2953,7 +2101,7 @@
     if (responses.length === 0) return out;
     const userEls = Array.from(
       convView.querySelectorAll('[data-testid="user-input-step"], [data-testid="user-message-bubble"], .user-bubble')
-    ).filter((el) => !isOwnedElement(el) && !el.closest(".atk-branch-history"));
+    ).filter((el) => !isOwnedElement(el) && !el.closest(".atk-branch-banner"));
     if (userEls.length === 0) return out;
     const filteredUsers = userEls.filter(
       (el) => !userEls.some((other) => other !== el && other.contains(el))
@@ -2992,6 +2140,11 @@
   function resolveMountedResponseTurns(ctx, convView, responses) {
     const m = responses.length;
     if (m === 0) return [];
+    const activeId = ctx.host.getActiveConversationId();
+    const now = Date.now();
+    if (syncMemo && syncMemo.convView === convView && syncMemo.activeId === activeId && syncMemo.count === m && syncMemo.firstEl === responses[0] && syncMemo.lastEl === responses[m - 1] && now - syncMemo.at <= SYNC_MEMO_TTL_MS) {
+      return syncMemo.result;
+    }
     const respTexts = responses.map((el) => extractCleanResponseText(el));
     const userTexts = mapPrecedingUserTexts(convView, responses);
     const probes = respTexts.map((txt, idx) => {
@@ -3003,39 +2156,50 @@
         userKey: uht.head
       };
     });
-    const activeId = ctx.host.getActiveConversationId();
+    const lastStreaming = isAgentResponseStreaming(responses[m - 1], true, convView, ctx.doc);
     let meta = null;
     if (activeId) {
+      const stableEndIdx = lastStreaming ? m - 2 : m - 1;
       const firstKey = probes[0]?.tailKey.slice(-16) || "";
-      const lastKey = probes[m - 1]?.tailKey.slice(-16) || "";
-      const domSig = `${m}:${firstKey}:${lastKey}:${respTexts[m - 1]?.length ?? 0}`;
+      const stableLastKey = stableEndIdx >= 0 ? probes[stableEndIdx]?.tailKey.slice(-16) || "" : "";
+      const domSig = `${stableEndIdx + 1}:${firstKey}:${stableLastKey}`;
       const cached = metaCache.get(activeId);
       if (cached) {
         meta = cached.meta;
       }
-      const reqKey = `${activeId}|${domSig}`;
-      const needsFetch = !cached || cached.sig !== domSig;
-      if (needsFetch && !inFlightKeys2.has(reqKey) && Date.now() >= (failedUntil2.get(reqKey) ?? 0)) {
-        inFlightKeys2.add(reqKey);
+      const needsFetch = !cached || !lastStreaming && cached.sig !== domSig;
+      const throttled = now - (lastFetchAt.get(activeId) ?? 0) < MIN_FETCH_INTERVAL_MS;
+      const inCooldown = now < (failedUntil.get(activeId) ?? 0);
+      if (needsFetch && !inFlightConvIds.has(activeId) && !throttled && !inCooldown) {
+        inFlightConvIds.add(activeId);
+        setBounded(lastFetchAt, activeId, now, META_CACHE_MAX);
         void ctx.rpc.call("getConversationTurnsMeta", { conversationId: activeId }).then((res) => {
-          inFlightKeys2.delete(reqKey);
+          inFlightConvIds.delete(activeId);
           if (res.ok && res.data && Array.isArray(res.data.turns)) {
-            failedUntil2.delete(reqKey);
-            metaCache.set(activeId, { sig: domSig, meta: res.data });
-            if (res.data.totalTurns > 0) {
+            failedUntil.delete(activeId);
+            const nextMetaSig = buildMetaSig(res.data);
+            const prevMetaSig = metaCache.get(activeId)?.metaSig;
+            setBounded(
+              metaCache,
+              activeId,
+              { sig: domSig, metaSig: nextMetaSig, meta: res.data },
+              META_CACHE_MAX
+            );
+            if (res.data.totalTurns > 0 && nextMetaSig !== prevMetaSig) {
+              syncMemo = null;
               ctx.syncAll();
             }
           } else {
-            failedUntil2.set(reqKey, Date.now() + RETRY_COOLDOWN_MS2);
+            setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX);
           }
         }).catch(() => {
-          inFlightKeys2.delete(reqKey);
-          failedUntil2.set(reqKey, Date.now() + RETRY_COOLDOWN_MS2);
+          inFlightConvIds.delete(activeId);
+          setBounded(failedUntil, activeId, Date.now() + RETRY_COOLDOWN_MS, FAILED_CACHE_MAX);
         });
       }
     }
     const matchedTurns = meta && meta.turns.length > 0 ? matchMountedResponsesToTurns(probes, meta) : responses.map((_, idx) => idx + 1);
-    return responses.map((el, idx) => {
+    const result = responses.map((el, idx) => {
       const turnIndex = matchedTurns[idx] ?? idx + 1;
       el.setAttribute("data-atk-resolved-turn", String(turnIndex));
       const respText = respTexts[idx] || "";
@@ -3046,11 +2210,23 @@
         userHint: (userTexts[idx] || "").slice(0, 180)
       };
     });
+    syncMemo = {
+      convView,
+      activeId,
+      count: m,
+      firstEl: responses[0],
+      lastEl: responses[m - 1],
+      at: now,
+      result
+    };
+    return result;
   }
   function resetTurnResolverCache() {
     metaCache.clear();
-    inFlightKeys2.clear();
-    failedUntil2.clear();
+    inFlightConvIds.clear();
+    lastFetchAt.clear();
+    failedUntil.clear();
+    syncMemo = null;
   }
 
   // src/ui/features/turn-bookmarks.ts
@@ -3060,18 +2236,47 @@
     const textRoot = queryOne(responseEl, HOST_SELECTORS.agentResponseText) ?? responseEl;
     return (textRoot.textContent || "").replace(/\s+/g, " ").trim().slice(0, 120);
   }
-  function scrollToTurn(doc, convView, turnIndex) {
-    const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
-    const target = responses.find((el) => Number(el.getAttribute("data-atk-resolved-turn")) === turnIndex) ?? responses[turnIndex - 1];
-    if (!isHtmlElement(target)) return;
-    if (typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
+  function tryNativeNavigatorJump(convView, turnIndex) {
+    const navDots = Array.from(
+      convView.querySelectorAll('[data-testid="conversation-navigator-turn"]')
+    );
+    if (navDots.length === 0) return false;
+    for (const dot of navDots) {
+      const rawIdx = dot.getAttribute("data-turn-index") ?? dot.getAttribute("data-index");
+      if (rawIdx !== null && Number(rawIdx) === turnIndex - 1 && isHtmlElement(dot)) {
+        dot.click();
+        return true;
+      }
+      const aria = dot.getAttribute("aria-label") || "";
+      const m = /(\d+)\s*(?:of|\/)\s*(\d+)/i.exec(aria);
+      if (m && Number(m[1]) === turnIndex && isHtmlElement(dot)) {
+        dot.click();
+        return true;
+      }
     }
-    target.classList.remove("atk-turn-flash");
-    void target.offsetWidth;
-    target.classList.add("atk-turn-flash");
-    setTimeout(() => target.classList.remove("atk-turn-flash"), 1400);
-    void doc;
+    return false;
+  }
+  function scrollToTurn(ctx, convView, turnIndex) {
+    const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
+    const byResolved = responses.find(
+      (el) => Number(el.getAttribute("data-atk-resolved-turn")) === turnIndex
+    );
+    const firstResolved = Number(responses[0]?.getAttribute("data-atk-resolved-turn") || "0");
+    const target = byResolved ?? (firstResolved <= 1 ? responses[turnIndex - 1] : void 0);
+    if (isHtmlElement(target)) {
+      if (typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      target.classList.remove("atk-turn-flash");
+      void target.offsetWidth;
+      target.classList.add("atk-turn-flash");
+      setTimeout(() => target.classList.remove("atk-turn-flash"), 1400);
+      return;
+    }
+    if (tryNativeNavigatorJump(convView, turnIndex)) {
+      return;
+    }
+    ctx.toast.show(ctx.getStrings().bookmarkUnloadedHint, "info");
   }
   async function handleBookmarkToggle(ctx, btn, responseEl, turnIndex, askLabel) {
     const activeId = ctx.host.getActiveConversationId();
@@ -3135,7 +2340,7 @@
           close();
           const liveConvView = findPrimaryConversationView(ctx.doc);
           if (liveConvView) {
-            scrollToTurn(ctx.doc, liveConvView, bm.turnIndex);
+            scrollToTurn(ctx, liveConvView, bm.turnIndex);
           }
         });
         const forkBtn = ctx.doc.createElement("button");
@@ -3230,15 +2435,12 @@
         }
         const bm = bookmarkedTurns.get(turnIndex);
         const isSaved = Boolean(bm);
-        const tip = isSaved && bm ? `${bm.label} \xB7 ${strings.bookmarkRemove}` : strings.bookmarkTooltip;
+        const tip = `${isSaved && bm ? `${bm.label} \xB7 ${strings.bookmarkRemove}` : strings.bookmarkTooltip} (Shift ${strings.bookmarkTipSub})`;
         btn.setAttribute("data-atk-turn", String(turnIndex));
         btn.classList.toggle("is-active", isSaved);
         btn.setAttribute("aria-pressed", String(isSaved));
-        btn.setAttribute("data-atk-tip", tip);
-        btn.setAttribute("data-atk-tip-kbd", "Shift");
-        btn.setAttribute("data-atk-tip-sub", strings.bookmarkTipSub);
-        btn.setAttribute("aria-label", `${tip} (${strings.bookmarkTipSub})`);
-        btn.removeAttribute("title");
+        btn.setAttribute("aria-label", tip);
+        btn.title = tip;
         const curKind = btn.getAttribute("data-atk-icon");
         const wantKind = isSaved ? "bookmarkFilled" : "bookmark";
         if (curKind !== wantKind) {
@@ -3442,13 +2644,10 @@
         if (trackLabel && trackLabel.textContent !== wantTrackHint) {
           trackLabel.textContent = wantTrackHint;
         }
-        const tip = strings.forkTip(turnIndex);
+        const tip = `${strings.forkTip(turnIndex)} (Shift ${strings.forkTipSub})`;
         btn.setAttribute("data-atk-turn", String(turnIndex));
-        btn.setAttribute("data-atk-tip", tip);
-        btn.setAttribute("data-atk-tip-kbd", "Shift");
-        btn.setAttribute("data-atk-tip-sub", strings.forkTipSub);
-        btn.setAttribute("aria-label", `${tip} (${strings.forkTipSub})`);
-        btn.removeAttribute("title");
+        btn.setAttribute("aria-label", tip);
+        btn.title = tip;
         const labelSpan = btn.querySelector(".atk-fork-btn-label");
         if (labelSpan && labelSpan.textContent !== strings.forkBtn) {
           labelSpan.textContent = strings.forkBtn;
@@ -3498,6 +2697,7 @@
     bookmarkFork: "\u5206\u53C9",
     bookmarkRemoveBtn: "\u79FB\u9664",
     bookmarkEmpty: "\u6682\u65E0\u4E66\u7B7E",
+    bookmarkUnloadedHint: "\u8BE5\u8F6E\u6B21\u4F4D\u4E8E\u66F4\u65E9\u5386\u53F2\u4E2D\uFF0C\u8BF7\u5411\u4E0A\u6EDA\u52A8\u52A0\u8F7D\u540E\u518D\u5B9A\u4F4D",
     breadcrumbRoot: "\u4E3B\u7EBF",
     breadcrumbParentPrefix: "\u7236\u5BF9\u8BDD",
     branchCountTitle: (count) => `\u5305\u542B ${count} \u4E2A\u5206\u652F`,
@@ -3522,20 +2722,9 @@
     deleteFailed: (err) => `\u5220\u9664\u5206\u652F\u5931\u8D25\uFF1A${err}`,
     expandAll: "\u5C55\u5F00\u5168\u90E8\u5206\u652F",
     collapseAll: "\u6536\u8D77\u5168\u90E8\u5206\u652F",
-    historyBanner: (parentTitle) => `\u7EE7\u627F\u81EA\u300C${parentTitle}\u300D\u7684\u5386\u53F2\u5BF9\u8BDD`,
-    historyPendingHint: "\u9996\u6761\u6D88\u606F\u81EA\u52A8\u6CE8\u5165\u4E0A\u4E0B\u6587",
-    historyOpenSource: "\u539F\u5BF9\u8BDD",
-    historyCollapse: "\u6536\u8D77\u5386\u53F2",
-    historyExpand: "\u5C55\u5F00\u5386\u53F2",
-    historyDivider: (parentTitle) => `\u5206\u53C9\u81EA\u300C${parentTitle}\u300D\xB7 \u4EE5\u4E0B\u4E3A\u672C\u5206\u652F\u65B0\u5BF9\u8BDD`,
-    historySegmentFrom: (title) => `\u7EE7\u627F\u81EA\u300C${title}\u300D`,
-    historyToolsUsed: (count, preview) => `\u8C03\u7528\u4E86 ${count} \u4E2A\u5DE5\u5177\uFF1A${preview}`,
-    historyLoadEarlier: "\u5411\u4E0A\u6EDA\u52A8\u6216\u70B9\u51FB\u52A0\u8F7D\u66F4\u65E9\u5386\u53F2",
-    historyLoadAll: "\u5168\u90E8\u52A0\u8F7D",
-    historyEmptyNotice: "\u6682\u65E0\u53EF\u56DE\u653E\u7684\u5386\u53F2\u8F6E\u6B21\uFF0C\u53D1\u9001\u6D88\u606F\u5373\u53EF\u5728\u672C\u5206\u652F\u7EE7\u7EED\u5BF9\u8BDD\u3002",
-    copyCode: "\u590D\u5236",
-    copiedCode: "\u5DF2\u590D\u5236",
-    copiedPathToast: "\u5DF2\u590D\u5236\u8DEF\u5F84\u5230\u526A\u8D34\u677F",
+    historyBanner: (parentTitle) => `\u5206\u53C9\u81EA\u300C${parentTitle}\u300D`,
+    historyReadyDesc: "\u5DF2\u51C6\u5907\u597D\u6B64\u524D\u4E0A\u4E0B\u6587\uFF0C\u53D1\u9001\u9996\u6761\u6D88\u606F\u65F6\u81EA\u52A8\u6CE8\u5165\u7ED9\u6A21\u578B\uFF1B\u5B8C\u6574\u5386\u53F2\u8BF7\u70B9\u53F3\u4FA7\u67E5\u770B\u539F\u5BF9\u8BDD\u3002",
+    historyOpenSource: "\u67E5\u770B\u539F\u5BF9\u8BDD",
     untitled: "\u672A\u547D\u540D\u4F1A\u8BDD"
   };
   var EN_STRINGS = {
@@ -3561,6 +2750,7 @@
     bookmarkFork: "Fork",
     bookmarkRemoveBtn: "Remove",
     bookmarkEmpty: "No bookmarks yet",
+    bookmarkUnloadedHint: "This turn is in earlier lazy-loaded history; scroll up to load it first.",
     breadcrumbRoot: "Root",
     breadcrumbParentPrefix: "Parent",
     branchCountTitle: (count) => `${count} nested branch(es)`,
@@ -3585,20 +2775,9 @@
     deleteFailed: (err) => `Failed to delete branch: ${err}`,
     expandAll: "Expand all branches",
     collapseAll: "Collapse all branches",
-    historyBanner: (parentTitle) => `Inherited history from "${parentTitle}"`,
-    historyPendingHint: "Context injects on first message",
-    historyOpenSource: "Source",
-    historyCollapse: "Collapse",
-    historyExpand: "Expand",
-    historyDivider: (parentTitle) => `Forked from "${parentTitle}" \xB7 New branch messages below`,
-    historySegmentFrom: (title) => `From "${title}"`,
-    historyToolsUsed: (count, preview) => `Used ${count} tool${count > 1 ? "s" : ""}: ${preview}`,
-    historyLoadEarlier: "Scroll up or click to load earlier history",
-    historyLoadAll: "Load all",
-    historyEmptyNotice: "No prior transcript turns available to preview; send a message to continue in this branch.",
-    copyCode: "Copy",
-    copiedCode: "Copied",
-    copiedPathToast: "Path copied to clipboard",
+    historyBanner: (parentTitle) => `Forked from "${parentTitle}"`,
+    historyReadyDesc: "Prior context is ready and will inject automatically on your first message. Open the source thread to view native history.",
+    historyOpenSource: "Open source",
     untitled: "Untitled"
   };
   function resolveUiLocale(settingLang, doc) {
@@ -3681,108 +2860,6 @@
   display: inline-block;
   flex-shrink: 0;
   vertical-align: middle;
-}
-
-/* \u2500\u2500 0. \u5168\u5C40 Portal \u60AC\u6D6E\u63D0\u793A\uFF08\u7EDD\u4E0D\u88AB\u6EDA\u52A8\u5BB9\u5668\u88C1\u5207\uFF0C\u652F\u6301\u952E\u5E3D\u63D0\u793A\u4E0E obsidian-prism \u53D8\u91CF\u81EA\u9002\u5E94\uFF09 \u2500\u2500 */
-.atk-tooltip {
-  --atk-tip-bg: var(--ag-cs-popover-bg, color-mix(in srgb, var(--card, #181c24) 95%, var(--background, #0f1116)));
-  --atk-tip-border: var(--ag-cs-border-2, color-mix(in srgb, var(--border, rgba(148, 163, 184, 0.24)) 130%, transparent));
-  position: fixed;
-  pointer-events: none;
-  z-index: 2147483642;
-  max-width: 260px;
-  padding: 6px 10px;
-  border-radius: var(--ag-cs-r-md, 9px);
-  background: var(--atk-tip-bg);
-  color: var(--foreground, #eef2f7);
-  border: 1px solid var(--atk-tip-border);
-  box-shadow: var(
-    --ag-cs-surface-sh,
-    0 10px 26px color-mix(in srgb, #000000 22%, transparent),
-    0 1px 2px color-mix(in srgb, #000000 12%, transparent)
-  );
-  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  font-size: 11.5px;
-  line-height: 1.35;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  animation: atk-tip-in 120ms cubic-bezier(0.22, 1, 0.36, 1);
-  transform-origin: center bottom;
-}
-
-html[data-ag-cs-style]:not([data-ag-cs-perf-mode="performance"]):not([data-ag-cs-motion="off"]) .atk-tooltip {
-  backdrop-filter: blur(14px) saturate(135%);
-}
-
-.atk-tooltip[data-side="bottom"] {
-  transform-origin: center top;
-}
-
-@keyframes atk-tip-in {
-  from {
-    opacity: 0;
-    transform: translateY(3px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.atk-tooltip-main {
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.atk-tooltip-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-  color: var(--muted-foreground, #94a3b8);
-  white-space: nowrap;
-}
-
-.atk-tooltip kbd.atk-kbd,
-html[data-ag-cs-style] .atk-tooltip kbd.atk-kbd {
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  min-width: auto !important;
-  height: 16px !important;
-  padding: 0 5px !important;
-  border-radius: 4px !important;
-  border: 1px solid var(--ag-cs-border-2, color-mix(in srgb, var(--foreground, #e5e7eb) 18%, transparent)) !important;
-  border-bottom-width: 1.5px !important;
-  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent)) !important;
-  color: var(--foreground, #eef2f7) !important;
-  box-shadow: none !important;
-  font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif) !important;
-  font-size: 10px !important;
-  font-weight: 600 !important;
-  line-height: 1 !important;
-  letter-spacing: 0.01em !important;
-}
-
-.atk-tooltip-arrow {
-  position: absolute;
-  width: 7px;
-  height: 7px;
-  background: var(--atk-tip-bg);
-  border-right: 1px solid var(--atk-tip-border);
-  border-bottom: 1px solid var(--atk-tip-border);
-  transform: translateX(-50%) rotate(45deg);
-  pointer-events: none;
-}
-
-.atk-tooltip[data-side="top"] .atk-tooltip-arrow {
-  bottom: -4px;
-}
-
-.atk-tooltip[data-side="bottom"] .atk-tooltip-arrow {
-  top: -4px;
-  transform: translateX(-50%) rotate(225deg);
 }
 
 /* \u2500\u2500 1. \u6BCF\u8F6E AI \u56DE\u590D\u672B\u5C3E\u64CD\u4F5C\u680F & \u96F6\u4F4D\u79FB\u5206\u53C9\u60AC\u505C\u9884\u89C8 \u2500\u2500 */
@@ -4772,524 +3849,107 @@ html[data-ag-cs-style] .atk-menu .atk-menu-item.is-danger[role="menuitem"]:hover
   flex-shrink: 0;
 }
 
-/* \u2500\u2500 5. \u5206\u652F\u7EE7\u627F\u5386\u53F2\u56DE\u653E\u6D41\uFF08\u539F\u751F & Obsidian Prism \u65E0\u75D5\u878D\u5408\uFF09 \u2500\u2500 */
-.atk-branch-history-scroller {
-  flex: 1 1 0;
-  min-height: 0;
-  width: 100%;
-  overflow-y: auto;
-}
-
-.atk-branch-history {
+/* \u2500\u2500 5. \u6781\u7B80\u7A7A\u5206\u652F\u5F15\u5BFC\u5361\uFF08\u539F\u751F & Obsidian Prism \u65E0\u75D5\u878D\u5408\uFF09 \u2500\u2500 */
+.atk-branch-banner {
   width: 100%;
   box-sizing: border-box;
   display: flex;
-  flex-direction: column;
-  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--ag-cs-r-md, 10px);
+  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.2)));
+  background: color-mix(in srgb, var(--primary, #4f7df3) 5%, var(--card, rgba(255, 255, 255, 0.03)));
   font-family: var(--font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   color: var(--foreground, #eef2f7);
 }
 
-.atk-branch-history[data-atk-in-column="0"] {
-  max-width: 780px;
-  margin: 0 auto;
-  padding: 16px 24px 8px;
+.atk-branch-banner[data-atk-in-column="0"] {
+  max-width: 760px;
+  margin: 18px auto 8px;
 }
 
-.atk-branch-history[data-atk-in-column="1"] {
-  padding: 14px 0 6px;
+.atk-branch-banner[data-atk-in-column="1"] {
+  margin: 16px 0 8px;
 }
 
-.atk-hist-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 7px 11px;
-  border-radius: var(--ag-cs-r-md, 10px);
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.2)));
-  background: color-mix(in srgb, var(--primary, #4f7df3) 5%, var(--card, rgba(255, 255, 255, 0.03)));
-  font-size: 12px;
-}
-
-html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-header {
-  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #2563eb)) 4.5%, var(--_k0, rgba(255, 255, 255, 0.78)));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 12px -8px rgba(15, 23, 42, 0.14);
-}
-
-.atk-hist-header-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
-  flex-wrap: wrap;
-}
-
-.atk-hist-toggle-main {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  margin: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--foreground, #eef2f7);
-  font: inherit;
-  font-weight: 500;
-  cursor: pointer;
-  text-align: left;
-}
-
-.atk-hist-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  color: var(--muted-foreground, #94a3b8);
-  transform: rotate(90deg);
-  transition: transform 150ms ease, color 120ms ease;
-  flex-shrink: 0;
-}
-
-.atk-branch-history[data-collapsed="true"] .atk-hist-chevron {
-  transform: rotate(0deg);
-}
-
-.atk-hist-fork-icon {
-  color: var(--ag-cs-accent, var(--primary, #4f7df3));
-  flex-shrink: 0;
-}
-
-.atk-hist-summary {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.atk-hist-status-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  color: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 88%, var(--foreground, #eef2f7));
-  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 11%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 22%, transparent);
-  white-space: nowrap;
-}
-
-.atk-hist-header-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.atk-hist-header-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--ag-cs-r-sm, 6px);
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted-foreground, #94a3b8);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.atk-hist-header-btn:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent));
-  border-color: var(--ag-cs-border-1, transparent);
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-hist-body {
-  display: grid;
-  grid-template-rows: 1fr;
-  opacity: 1;
-  transition: grid-template-rows 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease;
-}
-
-.atk-hist-body[data-collapsed="true"] {
-  grid-template-rows: 0fr;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.atk-hist-body-inner {
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
-.atk-hist-empty {
-  padding: 12px 14px;
-  border-radius: var(--ag-cs-r-md, 10px);
-  border: 1px dashed var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.24)));
-  color: var(--muted-foreground, #94a3b8);
-  font-size: 12.5px;
-  text-align: center;
-}
-
-.atk-hist-load-more {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 4px 0 2px;
-}
-
-.atk-hist-load-more-btn,
-.atk-hist-load-all-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 26px;
-  padding: 0 11px;
-  border-radius: 999px;
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
-  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 4.5%, transparent));
-  color: var(--muted-foreground, #94a3b8);
-  font: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
-}
-
-.atk-hist-load-more-btn:hover,
-.atk-hist-load-all-btn:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--primary, #4f7df3) 10%, transparent));
-  border-color: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 32%, transparent);
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-hist-segment {
-  display: flex;
-  align-items: center;
-}
-
-.atk-hist-segment-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.2)));
-  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 4%, transparent));
-  color: var(--muted-foreground, #94a3b8);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-
-.atk-hist-segment-btn:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent));
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-hist-turn {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  opacity: 0.94;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 180px;
-  transition: opacity 140ms ease;
-}
-
-.atk-hist-turn:hover {
-  opacity: 1;
-}
-
-.atk-hist-user-row {
-  display: flex;
-  justify-content: flex-end;
-  width: 100%;
-}
-
-.atk-hist-user-bubble {
-  max-width: 82%;
-  padding: 10px 15px;
-  border-radius: 16px;
-  border: 1px solid var(--_kb, var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22))));
-  background-color: var(--_k0, var(--card, color-mix(in srgb, var(--foreground, #e5e7eb) 6%, var(--background, #0f1116))));
-  color: var(--foreground, #eef2f7);
-  font-size: 14px;
-  line-height: 1.58;
-  white-space: pre-wrap;
-  word-break: break-word;
-  box-shadow: 0 2px 10px -6px color-mix(in srgb, #000000 18%, transparent);
-}
-
-html[data-ag-cs-style] .atk-hist-user-bubble {
-  background-image: linear-gradient(rgba(255, 255, 255, 0.025), transparent 55%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 6px 20px -10px rgba(0, 0, 0, 0.44);
-}
-
-html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-user-bubble {
-  background-image: none;
+html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-branch-banner {
+  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #2563eb)) 4.5%, var(--_k0, rgba(255, 255, 255, 0.82)));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 4px 14px -8px rgba(15, 23, 42, 0.14);
 }
 
-.atk-hist-tools {
+.atk-branch-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.atk-branch-banner-icon {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
-  max-width: 100%;
-  padding: 2px 8px;
-  border-radius: var(--ag-cs-r-sm, 6px);
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 12%, transparent);
+  color: var(--ag-cs-accent, var(--primary, #4f7df3));
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.atk-branch-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.atk-branch-banner-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--foreground, #eef2f7);
+}
+
+.atk-branch-banner-desc {
   font-size: 12px;
   line-height: 1.45;
   color: var(--muted-foreground, #94a3b8);
-  background: color-mix(in srgb, var(--foreground, #e5e7eb) 3.5%, transparent);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.atk-hist-assistant {
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--foreground, #eef2f7);
-  word-break: break-word;
-}
-
-.atk-hist-assistant > :first-child {
-  margin-top: 0;
-}
-
-.atk-hist-assistant > :last-child {
-  margin-bottom: 0;
-}
-
-.atk-md-p {
-  margin: 0 0 10px;
-}
-
-.atk-md-h {
-  margin: 14px 0 8px;
-  font-weight: 600;
-  line-height: 1.38;
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-md-h1 {
-  font-size: 17px;
-}
-
-.atk-md-h2 {
-  font-size: 15.5px;
-}
-
-.atk-md-h3,
-.atk-md-h4 {
-  font-size: 14px;
-}
-
-.atk-md-list {
-  margin: 0 0 10px;
-  padding-left: 20px;
-}
-
-.atk-md-list li {
-  margin: 4px 0;
-}
-
-.atk-md-quote {
-  margin: 8px 0 10px;
-  padding: 4px 0 4px 12px;
-  border-left: 2.5px solid var(--ag-cs-border-2, var(--border, rgba(148, 163, 184, 0.35)));
-  color: var(--secondary-foreground, var(--muted-foreground, #94a3b8));
-}
-
-.atk-md-hr {
-  border: 0;
-  border-top: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.2)));
-  margin: 12px 0;
-}
-
-.atk-md-inline-code {
-  font-family: var(--ag-cs-mono-stack, var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace));
-  font-size: 12.5px;
-  padding: 1px 5px;
-  border-radius: var(--ag-cs-r-sm, 5px);
-  background: color-mix(in srgb, var(--foreground, #e5e7eb) 7%, transparent);
-  border: 1px solid var(--ag-cs-border-1, transparent);
-}
-
-.atk-md-file-pill,
-.atk-md-conv-link {
+.atk-branch-banner-btn {
   appearance: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  margin: 0 1px;
-  border-radius: var(--ag-cs-r-sm, 5px);
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.24)));
-  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 6%, transparent));
-  color: var(--link, var(--primary, #4f7df3));
-  font-family: var(--ag-cs-mono-stack, var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace));
-  font-size: 12.5px;
-  line-height: 1.5;
-  cursor: pointer;
-  vertical-align: baseline;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.atk-md-conv-link {
-  font-family: inherit;
-  font-weight: 500;
-}
-
-.atk-md-file-pill:hover,
-.atk-md-conv-link:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--primary, #4f7df3) 12%, transparent));
-  border-color: color-mix(in srgb, var(--primary, #4f7df3) 40%, transparent);
-}
-
-.atk-md-link {
-  color: var(--link, var(--primary, #4f7df3));
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-.atk-md-code-block {
-  margin: 10px 0;
-  border-radius: var(--ag-cs-r-md, 9px);
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
-  background: var(--_cw, color-mix(in srgb, var(--card, #181c24) 85%, var(--background, #0f1116)));
-  box-shadow: var(--_bs, none);
-  overflow: hidden;
-}
-
-.atk-md-code-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.16)));
-  font-size: 11px;
-  color: var(--muted-foreground, #94a3b8);
-}
-
-.atk-md-code-lang {
-  font-family: var(--ag-cs-mono-stack, var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace));
-  text-transform: lowercase;
-}
-
-.atk-md-code-copy {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--muted-foreground, #94a3b8);
-  font: inherit;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
-.atk-md-code-copy:hover {
-  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--foreground, #e5e7eb) 8%, transparent));
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-md-pre {
-  margin: 0;
-  padding: 10px 12px;
-  overflow-x: auto;
-  font-family: var(--ag-cs-mono-stack, var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace));
-  font-size: 12.5px;
-  line-height: 1.55;
-  color: var(--foreground, #eef2f7);
-}
-
-.atk-md-table-wrap {
-  margin: 10px 0;
-  overflow-x: auto;
-  border-radius: var(--ag-cs-r-md, 9px);
-  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
-}
-
-.atk-md-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-
-.atk-md-table th,
-.atk-md-table td {
-  padding: 6px 10px;
-  text-align: left;
-  border-bottom: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.15)));
-}
-
-.atk-md-table th {
-  font-weight: 600;
-  background: color-mix(in srgb, var(--foreground, #e5e7eb) 4%, transparent);
-}
-
-.atk-md-table tbody tr:last-child td {
-  border-bottom: 0;
-}
-
-.atk-hist-divider {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin: 6px 0 8px;
-}
-
-.atk-hist-divider-line {
-  flex: 1 1 auto;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 28%, var(--border, rgba(148, 163, 184, 0.25))),
-    transparent
-  );
-}
-
-.atk-hist-divider-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 24%, var(--border, rgba(148, 163, 184, 0.2)));
-  background: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 7%, var(--background, transparent));
-  color: var(--muted-foreground, #94a3b8);
-  font-size: 11.5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--ag-cs-r-sm, 7px);
+  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.24)));
+  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 5%, transparent));
+  color: var(--foreground, #eef2f7);
+  font: inherit;
+  font-size: 12px;
   font-weight: 500;
-  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.atk-branch-banner-btn:hover {
+  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--primary, #4f7df3) 12%, transparent));
+  border-color: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 36%, transparent);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .atk-tooltip,
   .atk-fork-track,
   .atk-turn-bar,
   .atk-tree-children,
   .atk-tree-chevron,
-  .atk-hist-body,
-  .atk-hist-chevron,
   .atk-running-dot,
   .atk-turn-flash {
     animation: none !important;
@@ -5344,7 +4004,6 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-user-bubble {
     const host = createHostBridge(doc, win);
     const rpc = createRpcClient(win);
     const toast = createToastController(doc);
-    const tooltips = createTooltipController(doc, win);
     const popovers = createPopoverManager(doc, win);
     const ctx = {
       doc,
@@ -5387,7 +4046,6 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-user-bubble {
       ensureStylesInjected();
       ensureBodyObserver();
       host.probe();
-      tooltips.prune();
       const flags = state.settings.features;
       for (const mod of FEATURES) {
         const enabled = flags[mod.id] !== false;
@@ -5461,7 +4119,6 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-user-bubble {
       }
       mountedFeatures.clear();
       resetTurnResolverCache();
-      tooltips.destroy();
       popovers.destroy();
       toast.destroy();
       rpc.destroy();

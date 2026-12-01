@@ -201,13 +201,10 @@ export const turnForkFeature: FeatureModule = {
         trackLabel.textContent = wantTrackHint
       }
 
-      const tip = strings.forkTip(turnIndex)
+      const tip = `${strings.forkTip(turnIndex)} (Shift ${strings.forkTipSub})`
       btn.setAttribute('data-atk-turn', String(turnIndex))
-      btn.setAttribute('data-atk-tip', tip)
-      btn.setAttribute('data-atk-tip-kbd', 'Shift')
-      btn.setAttribute('data-atk-tip-sub', strings.forkTipSub)
-      btn.setAttribute('aria-label', `${tip} (${strings.forkTipSub})`)
-      btn.removeAttribute('title')
+      btn.setAttribute('aria-label', tip)
+      btn.title = tip
 
       const labelSpan = btn.querySelector('.atk-fork-btn-label')
       if (labelSpan && labelSpan.textContent !== strings.forkBtn) {

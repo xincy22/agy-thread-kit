@@ -184,6 +184,8 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
   const listeners = new Set<() => void>()
   let storeUnsub: (() => void) | null = null
   let routerUnsub: (() => void) | null = null
+  let lastProbeFailAt = 0
+  const PROBE_COOLDOWN_MS = 2000
 
   function notifyListeners(): void {
     for (const cb of listeners) {
@@ -239,8 +241,15 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       bindHostSubscriptions()
       return
     }
+    const now = Date.now()
+    if (lastProbeFailAt > 0 && now - lastProbeFailAt < PROBE_COOLDOWN_MS) {
+      return
+    }
     const start = findFiberRoot(doc)
-    if (!start) return
+    if (!start) {
+      lastProbeFailAt = now
+      return
+    }
 
     const seen = new Set<object>()
     const queue: Array<Record<string, unknown>> = [start]
@@ -269,6 +278,11 @@ export function createHostBridge(doc: Document, win: Window): HostBridge {
       if (store && router) break
       if (fiber.child && typeof fiber.child === 'object') queue.push(fiber.child as Record<string, unknown>)
       if (fiber.sibling && typeof fiber.sibling === 'object') queue.push(fiber.sibling as Record<string, unknown>)
+    }
+    if (!store || !router) {
+      lastProbeFailAt = now
+    } else {
+      lastProbeFailAt = 0
     }
     bindHostSubscriptions()
   }

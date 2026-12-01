@@ -80,8 +80,9 @@ function buildPreviewHtml(targetFile) {
   const templatePath = path.join(rootDir, 'preview-template.html')
   const uiBundlePath = path.join(rootDir, 'scripts', 'ui-bundle.js')
   const template = fs.readFileSync(templatePath, 'utf8')
-  const uiBundle = fs.readFileSync(uiBundlePath, 'utf8').replaceAll('</script>', '<\\/script>')
-  const html = template.replace('<!-- __ATK_UI_BUNDLE__ -->', `<script>\n${uiBundle}\n</script>`)
+  const uiBundle = fs.readFileSync(uiBundlePath, 'utf8').replace(/<\/script/gi, '<\\/script')
+  // 使用函数式替换，避免 bundle 中的 $& / $' / $` 被 String.prototype.replace 误展开损坏代码
+  const html = template.replace('<!-- __ATK_UI_BUNDLE__ -->', () => `<script>\n${uiBundle}\n</script>`)
   const resolved = path.resolve(rootDir, targetFile)
   fs.mkdirSync(path.dirname(resolved), { recursive: true })
   fs.writeFileSync(resolved, html, 'utf8')

@@ -101,14 +101,19 @@ function positionPanel(
 
 export function createPopoverManager(doc: Document, win: Window): PopoverManager {
   let activeEl: HTMLElement | null = null
+  let activeOnDismiss: (() => void) | null = null
   let cleanupFns: Array<() => void> = []
   let lastAnchorRect: { left: number; top: number; bottom: number; width: number; height: number } | null = null
 
   function close(): void {
+    const dismiss = activeOnDismiss
+    activeOnDismiss = null
     for (const fn of cleanupFns) fn()
     cleanupFns = []
     activeEl?.remove()
     activeEl = null
+    // 保证外部调用 close()/destroy() 时挂起的 openPrompt/openConfirm Promise 也能安全 settle
+    dismiss?.()
   }
 
   function mountPanel(anchor: PopoverAnchor, panel: HTMLElement, onDismiss?: () => void): void {
@@ -126,13 +131,13 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
     }
     portal.appendChild(panel)
     activeEl = panel
+    activeOnDismiss = onDismiss ?? null
     lastAnchorRect = positionPanel(panel, anchor, win, lastAnchorRect)
 
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         e.preventDefault()
         close()
-        onDismiss?.()
       }
     }
     const onPointerDown = (e: Event): void => {
@@ -140,7 +145,6 @@ export function createPopoverManager(doc: Document, win: Window): PopoverManager
       if (target && panel.contains(target)) return
       if (target && isAnchorElement(anchor) && anchor.isConnected && anchor.contains(target)) return
       close()
-      onDismiss?.()
     }
     doc.addEventListener('keydown', onKey, true)
     // 延后一帧绑定外部点击，避免触发弹窗的当前点击事件直接关闭它

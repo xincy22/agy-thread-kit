@@ -5,7 +5,7 @@ import {
   extractHeadTailKey,
   extractInheritedForkContext,
   matchMountedResponsesToTurns,
-  parseHydrationSystemMessageTurns,
+  parseTranscriptBundle,
   parseTranscriptTurns,
   parseTranscriptTurnsMeta,
   resolveTurnIndexFromHints,
@@ -90,8 +90,8 @@ describe('core/transcript', () => {
     expect(hydration.systemMessage).toContain('Step one prompt')
     expect(hydration.systemMessage).toContain('Answer 1: all good.')
     expect(hydration.systemMessage).not.toContain('Step two prompt')
-    expect(hydration.userMarkdown).toContain('conversation://parent-1')
-    expect(hydration.userMarkdown).toContain('Turn #1')
+    expect(hydration.systemMessage).toContain('parent-1')
+    expect(hydration.systemMessage).toContain('Turn #1')
   })
 
   it('gracefully handles empty transcript and budget truncation across many turns', () => {
@@ -173,51 +173,36 @@ describe('core/transcript', () => {
     expect(emptyChildFork.systemMessage).not.toContain('No earlier transcript turns')
   })
 
-  it('reconstructs structured turns from hydration systemMessage as a fallback', () => {
-    const hydration = buildForkHydrationPayload('child-fb', {
-      sourceConversationId: 'parent-fb',
-      sourceTitle: 'Design Review',
-      turns: [
-        {
-          turnIndex: 1,
-          userStepIndex: 0,
-          assistantStepIndex: 2,
-          userText: 'Audit the layout',
-          assistantText: 'Found 2 issues in header.',
-          toolNames: ['read_file', 'run_command'],
-        },
-        {
-          turnIndex: 2,
-          userStepIndex: 3,
-          assistantStepIndex: 3,
-          userText: 'Fix them right now',
-          assistantText: '',
-          toolNames: ['edit_file'],
-        },
-      ],
-      forkTurnIndex: 2,
-    })
+  it('extracts inherited fork context from real Antigravity PreInvocation SYSTEM_MESSAGE wrappers, extracts lastModel in single pass, and respects turnIndexHint on duplicate short replies', () => {
+    const realWrapper = [
+      JSON.stringify({
+        step_index: 0,
+        type: 'SYSTEM_MESSAGE',
+        content:
+          'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nThis conversation was forked from conversation root-99 right after Turn #3 (title: "Core Plan").\n\n### Turn 1\nReal ancestor discussion.\n</SYSTEM_MESSAGE>',
+      }),
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\nFix A\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', content: '好的，已完成修复，测试全部通过。' }),
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '<USER_REQUEST>\nFix B\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 4, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', content: '好的，已完成修复，测试全部通过。' }),
+    ].join('\n')
 
-    const recovered = parseHydrationSystemMessageTurns(
-      hydration.systemMessage,
-      'parent-fb',
-      'Design Review',
+    const extracted = extractInheritedForkContext(realWrapper)
+    expect(extracted).toContain('This conversation was forked from conversation root-99')
+    expect(extracted).toContain('Real ancestor discussion.')
+
+    const bundle = parseTranscriptBundle('conv-real', realWrapper)
+    expect(bundle.turns).toHaveLength(2)
+    expect(bundle.lastModel).toBe('gemini-4-neon-xhigh')
+
+    // Duplicate short reply: when frontend hint=1 matches Turn #1, backend MUST keep Turn #1 instead of jumping to Turn #2
+    const keepHint = resolveTurnIndexFromHints(
+      bundle.meta,
+      1,
+      '好的，已完成修复，测试全部通过。',
+      '好的，已完成修复，测试全部通过。',
     )
-    expect(recovered).toHaveLength(2)
-    expect(recovered[0]).toMatchObject({
-      sourceConversationId: 'parent-fb',
-      sourceTitle: 'Design Review',
-      turnIndex: 1,
-      userText: 'Audit the layout',
-      assistantText: 'Found 2 issues in header.',
-      toolNames: ['read_file', 'run_command'],
-    })
-    expect(recovered[1]).toMatchObject({
-      turnIndex: 2,
-      userText: 'Fix them right now',
-      assistantText: '',
-      toolNames: ['edit_file'],
-    })
+    expect(keepHint).toBe(1)
   })
 
   it('aligns lazy-loaded tail DOM responses in a 38-turn conversation to exact transcript turn numbers', () => {

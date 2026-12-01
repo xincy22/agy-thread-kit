@@ -26,20 +26,54 @@ function extractTurnExcerpt(responseEl: Element): string {
   return (textRoot.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120)
 }
 
-function scrollToTurn(doc: Document, convView: HTMLElement, turnIndex: number): void {
-  const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
-  const target =
-    responses.find((el) => Number(el.getAttribute('data-atk-resolved-turn')) === turnIndex) ??
-    responses[turnIndex - 1]
-  if (!isHtmlElement(target)) return
-  if (typeof target.scrollIntoView === 'function') {
-    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+function tryNativeNavigatorJump(convView: HTMLElement, turnIndex: number): boolean {
+  const navDots = Array.from(
+    convView.querySelectorAll('[data-testid="conversation-navigator-turn"]'),
+  )
+  if (navDots.length === 0) return false
+  for (const dot of navDots) {
+    const rawIdx = dot.getAttribute('data-turn-index') ?? dot.getAttribute('data-index')
+    if (rawIdx !== null && Number(rawIdx) === turnIndex - 1 && isHtmlElement(dot)) {
+      dot.click()
+      return true
+    }
+    const aria = dot.getAttribute('aria-label') || ''
+    const m = /(\d+)\s*(?:of|\/)\s*(\d+)/i.exec(aria)
+    if (m && Number(m[1]) === turnIndex && isHtmlElement(dot)) {
+      dot.click()
+      return true
+    }
   }
-  target.classList.remove('atk-turn-flash')
-  void target.offsetWidth
-  target.classList.add('atk-turn-flash')
-  setTimeout(() => target.classList.remove('atk-turn-flash'), 1400)
-  void doc
+  return false
+}
+
+function scrollToTurn(ctx: UiContext, convView: HTMLElement, turnIndex: number): void {
+  const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
+  const byResolved = responses.find(
+    (el) => Number(el.getAttribute('data-atk-resolved-turn')) === turnIndex,
+  )
+  const firstResolved = Number(responses[0]?.getAttribute('data-atk-resolved-turn') || '0')
+  // 若视口仅懒加载了末尾轮次（firstResolved > 1），绝不用 responses[turnIndex - 1] 错闪无关轮次
+  const target =
+    byResolved ??
+    (firstResolved <= 1 ? responses[turnIndex - 1] : undefined)
+
+  if (isHtmlElement(target)) {
+    if (typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    target.classList.remove('atk-turn-flash')
+    void target.offsetWidth
+    target.classList.add('atk-turn-flash')
+    setTimeout(() => target.classList.remove('atk-turn-flash'), 1400)
+    return
+  }
+
+  // 目标轮次尚未懒加载挂载到 DOM 时，优先复用宿主原生 conversation-navigator 导航点跳转
+  if (tryNativeNavigatorJump(convView, turnIndex)) {
+    return
+  }
+  ctx.toast.show(ctx.getStrings().bookmarkUnloadedHint, 'info')
 }
 
 async function handleBookmarkToggle(
@@ -122,7 +156,7 @@ function openBookmarksDropdown(
         close()
         const liveConvView = findPrimaryConversationView(ctx.doc)
         if (liveConvView) {
-          scrollToTurn(ctx.doc, liveConvView, bm.turnIndex)
+          scrollToTurn(ctx, liveConvView, bm.turnIndex)
         }
       })
 
@@ -231,15 +265,12 @@ export const turnBookmarksFeature: FeatureModule = {
 
       const bm = bookmarkedTurns.get(turnIndex)
       const isSaved = Boolean(bm)
-      const tip = isSaved && bm ? `${bm.label} · ${strings.bookmarkRemove}` : strings.bookmarkTooltip
+      const tip = `${isSaved && bm ? `${bm.label} · ${strings.bookmarkRemove}` : strings.bookmarkTooltip} (Shift ${strings.bookmarkTipSub})`
       btn.setAttribute('data-atk-turn', String(turnIndex))
       btn.classList.toggle('is-active', isSaved)
       btn.setAttribute('aria-pressed', String(isSaved))
-      btn.setAttribute('data-atk-tip', tip)
-      btn.setAttribute('data-atk-tip-kbd', 'Shift')
-      btn.setAttribute('data-atk-tip-sub', strings.bookmarkTipSub)
-      btn.setAttribute('aria-label', `${tip} (${strings.bookmarkTipSub})`)
-      btn.removeAttribute('title')
+      btn.setAttribute('aria-label', tip)
+      btn.title = tip
 
       const curKind = btn.getAttribute('data-atk-icon')
       const wantKind = isSaved ? 'bookmarkFilled' : 'bookmark'

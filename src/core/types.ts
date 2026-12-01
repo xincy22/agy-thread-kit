@@ -2,6 +2,17 @@
  * L0 共享类型契约：核心域、守护进程、Hook 与渲染层共用的纯 TypeScript 类型。
  */
 
+const FORBIDDEN_ID_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/** 严格校验会话 ID 字符集（防路径穿越与原型污染，供 RPC / Store / ForkService / Hook 共用）。 */
+export function isSafeConversationId(id: unknown): id is string {
+  if (typeof id !== 'string') return false
+  const trimmed = id.trim()
+  if (!trimmed || trimmed.length > 128) return false
+  if (FORBIDDEN_ID_KEYS.has(trimmed) || trimmed.includes('..')) return false
+  return /^[A-Za-z0-9._-]+$/.test(trimmed)
+}
+
 /** 可独立开关的 UI 功能模块标识（新增或下线某个小功能仅需操作对应开关与单文件模块）。 */
 export type FeatureId =
   | 'turnFork'
@@ -112,29 +123,8 @@ export interface PendingHydration {
   readonly sourceTitle: string
   readonly forkTurnIndex: number
   readonly systemMessage: string
-  readonly userMarkdown: string
+  readonly userMarkdown?: string
   readonly createdAt: number
-}
-
-/** 单条继承的历史对话轮次（供分支对话区可视化还原父/祖先历史）。 */
-export interface InheritedHistoryTurn {
-  readonly sourceConversationId: string
-  readonly sourceTitle: string
-  readonly turnIndex: number
-  readonly userText: string
-  readonly assistantText: string
-  readonly toolNames: readonly string[]
-  readonly createdAt?: string
-}
-
-/** 某条分叉子分支的完整继承历史快照（按时间升序，支持多级祖先拼接）。 */
-export interface InheritedHistoryPayload {
-  readonly conversationId: string
-  readonly parentId: string
-  readonly parentTitle: string
-  readonly forkTurnIndex: number
-  readonly hydrated: boolean
-  readonly turns: readonly InheritedHistoryTurn[]
 }
 
 /** 单轮对话的轻量正文指纹（用于将虚拟化/懒加载的 DOM 回复精准映射到真实 1-based 轮次）。 */
@@ -149,7 +139,7 @@ export interface ConversationTurnMeta {
   readonly stepTails: readonly string[]
 }
 
-/** 某条对话的权威轮次元数据（来自本地 `transcript.jsonl`）。 */
+/** 某条对话的权威轮次元数据（来自本地 `transcript_full.jsonl` / `transcript.jsonl`）。 */
 export interface ConversationTurnsMeta {
   readonly conversationId: string
   readonly totalTurns: number
@@ -167,7 +157,6 @@ export interface ClientStateSnapshot {
 
 export type RpcAction =
   | 'getState'
-  | 'getInheritedHistory'
   | 'getConversationTurnsMeta'
   | 'forkAtTurn'
   | 'toggleCollapse'

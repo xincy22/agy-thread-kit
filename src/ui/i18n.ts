@@ -2,11 +2,11 @@ export type UiLocale = 'zh-CN' | 'en'
 
 export interface UiStrings {
   readonly forkBtn: string
-  readonly forkTip: (turn: number) => string
+  readonly forkTip: (turn?: number) => string
   readonly forkTipSub: string
-  readonly forkTrackHint: (turn: number) => string
+  readonly forkTrackHint: (turn?: number) => string
   readonly forking: string
-  readonly forkSuccess: (title: string, turn: number) => string
+  readonly forkSuccess: (title: string, turn?: number) => string
   readonly forkFailed: (err: string) => string
   readonly customForkTitle: string
   readonly customForkPlaceholder: string
@@ -23,6 +23,7 @@ export interface UiStrings {
   readonly bookmarkFork: string
   readonly bookmarkRemoveBtn: string
   readonly bookmarkEmpty: string
+  readonly bookmarkUnloadedHint: string
   readonly breadcrumbRoot: string
   readonly breadcrumbParentPrefix: string
   readonly branchCountTitle: (count: number) => string
@@ -47,20 +48,9 @@ export interface UiStrings {
   readonly deleteFailed: (err: string) => string
   readonly expandAll: string
   readonly collapseAll: string
-  readonly historyBanner: (parentTitle: string, count: number) => string
-  readonly historyPendingHint: string
+  readonly historyBanner: (parentTitle: string, count?: number) => string
+  readonly historyReadyDesc: string
   readonly historyOpenSource: string
-  readonly historyCollapse: string
-  readonly historyExpand: string
-  readonly historyDivider: (parentTitle: string, turn: number) => string
-  readonly historySegmentFrom: (title: string) => string
-  readonly historyToolsUsed: (count: number, preview: string) => string
-  readonly historyLoadEarlier: string
-  readonly historyLoadAll: string
-  readonly historyEmptyNotice: string
-  readonly copyCode: string
-  readonly copiedCode: string
-  readonly copiedPathToast: string
   readonly untitled: string
 }
 
@@ -87,6 +77,7 @@ const ZH_STRINGS: UiStrings = {
   bookmarkFork: '分叉',
   bookmarkRemoveBtn: '移除',
   bookmarkEmpty: '暂无书签',
+  bookmarkUnloadedHint: '该轮次位于更早历史中，请向上滚动加载后再定位',
   breadcrumbRoot: '主线',
   breadcrumbParentPrefix: '父对话',
   branchCountTitle: (count) => `包含 ${count} 个分支`,
@@ -114,20 +105,9 @@ const ZH_STRINGS: UiStrings = {
   deleteFailed: (err) => `删除分支失败：${err}`,
   expandAll: '展开全部分支',
   collapseAll: '收起全部分支',
-  historyBanner: (parentTitle) => `继承自「${parentTitle}」的历史对话`,
-  historyPendingHint: '首条消息自动注入上下文',
-  historyOpenSource: '原对话',
-  historyCollapse: '收起历史',
-  historyExpand: '展开历史',
-  historyDivider: (parentTitle) => `分叉自「${parentTitle}」· 以下为本分支新对话`,
-  historySegmentFrom: (title) => `继承自「${title}」`,
-  historyToolsUsed: (count, preview) => `调用了 ${count} 个工具：${preview}`,
-  historyLoadEarlier: '向上滚动或点击加载更早历史',
-  historyLoadAll: '全部加载',
-  historyEmptyNotice: '暂无可回放的历史轮次，发送消息即可在本分支继续对话。',
-  copyCode: '复制',
-  copiedCode: '已复制',
-  copiedPathToast: '已复制路径到剪贴板',
+  historyBanner: (parentTitle) => `分叉自「${parentTitle}」`,
+  historyReadyDesc: '已准备好此前上下文，发送首条消息时自动注入给模型；完整历史请点右侧查看原对话。',
+  historyOpenSource: '查看原对话',
   untitled: '未命名会话',
 }
 
@@ -154,6 +134,7 @@ const EN_STRINGS: UiStrings = {
   bookmarkFork: 'Fork',
   bookmarkRemoveBtn: 'Remove',
   bookmarkEmpty: 'No bookmarks yet',
+  bookmarkUnloadedHint: 'This turn is in earlier lazy-loaded history; scroll up to load it first.',
   breadcrumbRoot: 'Root',
   breadcrumbParentPrefix: 'Parent',
   branchCountTitle: (count) => `${count} nested branch(es)`,
@@ -181,20 +162,9 @@ const EN_STRINGS: UiStrings = {
   deleteFailed: (err) => `Failed to delete branch: ${err}`,
   expandAll: 'Expand all branches',
   collapseAll: 'Collapse all branches',
-  historyBanner: (parentTitle) => `Inherited history from "${parentTitle}"`,
-  historyPendingHint: 'Context injects on first message',
-  historyOpenSource: 'Source',
-  historyCollapse: 'Collapse',
-  historyExpand: 'Expand',
-  historyDivider: (parentTitle) => `Forked from "${parentTitle}" · New branch messages below`,
-  historySegmentFrom: (title) => `From "${title}"`,
-  historyToolsUsed: (count, preview) => `Used ${count} tool${count > 1 ? 's' : ''}: ${preview}`,
-  historyLoadEarlier: 'Scroll up or click to load earlier history',
-  historyLoadAll: 'Load all',
-  historyEmptyNotice: 'No prior transcript turns available to preview; send a message to continue in this branch.',
-  copyCode: 'Copy',
-  copiedCode: 'Copied',
-  copiedPathToast: 'Path copied to clipboard',
+  historyBanner: (parentTitle) => `Forked from "${parentTitle}"`,
+  historyReadyDesc: 'Prior context is ready and will inject automatically on your first message. Open the source thread to view native history.',
+  historyOpenSource: 'Open source',
   untitled: 'Untitled',
 }
 

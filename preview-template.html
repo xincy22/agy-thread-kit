@@ -190,7 +190,7 @@
       <label class="sim-pill"><input type="checkbox" data-flag="turnFork" checked /> 每轮 Fork</label>
       <label class="sim-pill"><input type="checkbox" data-flag="sidebarTree" checked /> 左侧分支树</label>
       <label class="sim-pill"><input type="checkbox" data-flag="breadcrumbBar" checked /> 顶栏快切条</label>
-      <label class="sim-pill"><input type="checkbox" data-flag="branchHistory" checked /> 分支历史回放</label>
+      <label class="sim-pill"><input type="checkbox" data-flag="branchHistory" checked /> 空分支引导卡</label>
       <label class="sim-pill"><input type="checkbox" data-flag="turnBookmarks" checked /> 轮次书签</label>
       <label class="sim-pill"><input type="checkbox" data-flag="treeBulkActions" checked /> 批量操作</label>
       <button type="button" id="sim-theme-btn" class="sim-pill">切换浅色/深色</button>
@@ -277,12 +277,20 @@
         },
       }
 
+      function escHtml(str) {
+        return String(str ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+      }
+
       function renderHost() {
         const sb = document.getElementById('sim-sidebar')
         sb.innerHTML = Object.values(convs)
           .map((c) => `
-            <div data-testid="conversation-row-sidebar" data-cascade-id="${c.id}" data-selected="${c.id === activeId}" ${c.running ? 'data-running="true"' : ''}>
-              <span class="truncate">${c.title}</span>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="${escHtml(c.id)}" data-selected="${c.id === activeId}" ${c.running ? 'data-running="true"' : ''}>
+              <span class="truncate">${escHtml(c.title)}</span>
               ${c.running ? '<span data-testid="status-loading-spinner" class="atk-running-dot"></span>' : ''}
             </div>`)
           .join('')
@@ -299,9 +307,9 @@
         const turnsEl = document.getElementById('sim-turns')
         turnsEl.innerHTML = cur.turns
           .map((t) => `
-            <div class="user-bubble">${t.user}</div>
+            <div class="user-bubble">${escHtml(t.user)}</div>
             <div data-testid="agent-response">
-              <div data-testid="planner-response-text">${t.ai}</div>
+              <div data-testid="planner-response-text">${escHtml(t.ai)}</div>
             </div>`)
           .join('')
         try { window.history.replaceState({}, '', '/c/' + activeId) } catch {}
@@ -317,46 +325,6 @@
           }
         })
         rt.setTransport(async (action, params = {}) => {
-          if (action === 'getInheritedHistory') {
-            const cid = params.conversationId
-            const edge = state.lineage[cid]
-            if (!edge || state.detachedIds.includes(cid)) return { ok: true, data: null, state }
-            const chain = []
-            let cur = edge
-            while (cur && chain.length < 8) {
-              chain.push(cur)
-              cur = state.lineage[cur.parentId]
-            }
-            chain.reverse()
-            const turns = []
-            for (const item of chain) {
-              const src = convs[item.parentId]
-              if (!src) continue
-              src.turns.slice(0, item.forkTurnIndex).forEach((t, idx) => {
-                turns.push({
-                  sourceConversationId: src.id,
-                  sourceTitle: src.title,
-                  turnIndex: idx + 1,
-                  userText: t.user,
-                  assistantText: t.ai,
-                  toolNames: idx === 0 ? ['read_file', 'run_command'] : [],
-                })
-              })
-            }
-            const directParent = convs[edge.parentId]
-            return {
-              ok: true,
-              data: {
-                conversationId: cid,
-                parentId: edge.parentId,
-                parentTitle: directParent?.title || 'Untitled',
-                forkTurnIndex: edge.forkTurnIndex,
-                hydrated: (convs[cid]?.turns?.length || 0) > 0,
-                turns,
-              },
-              state,
-            }
-          }
           if (action === 'forkAtTurn') {
             const src = convs[params.sourceConversationId]
             const turnIdx = Number(params.turnIndex) || 1

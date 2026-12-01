@@ -7,6 +7,7 @@ import {
   readDevToolsPort,
   resolveCandidateDataDirs,
   resolveDevToolsPortCandidates,
+  resolvePluginDirName,
 } from '../src/daemon/platform.ts'
 import { ThreadKitStore } from '../src/daemon/store.ts'
 
@@ -62,6 +63,13 @@ describe('daemon/platform & store', () => {
 
     fs.writeFileSync(cfg, JSON.stringify({ plugins: { 'thread-kit': { enabled: true } } }), 'utf8')
     expect(isPluginEnabledInConfig(cfg, 'thread-kit')).toBe(true)
+
+    // Dynamic PLUGIN_ROOT directory name (e.g., marketplace ID or custom folder name)
+    expect(resolvePluginDirName({ PLUGIN_ROOT: '/home/demo/.gemini/config/plugins/custom-tk-dir' })).toBe('custom-tk-dir')
+    fs.writeFileSync(cfg, JSON.stringify({ plugins: { 'custom-tk-dir': { enabled: false } } }), 'utf8')
+    expect(isPluginEnabledInConfig(cfg, 'custom-tk-dir')).toBe(false)
+    const customCands = resolveCandidateDataDirs({ PLUGIN_ROOT: '/home/demo/.gemini/config/plugins/custom-tk-dir' }, dir)
+    expect(customCands.some((p) => p.includes('custom-tk-dir'))).toBe(true)
   })
 
   it('resolves candidate data dirs deduplicated and persists store mutations atomically', () => {

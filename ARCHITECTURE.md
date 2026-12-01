@@ -1,6 +1,6 @@
 # Architecture Guide (`agy-thread-kit`)
 
-本插件采用 **严格单向分层 + 功能模块零横向耦合** 架构，任何新开发者可在 5 分钟内看懂全局、并随时单独开关或彻底删除任意小功能。
+本插件采用 **严格单向分层 + 功能模块零横向耦合 + 最大限度复用宿主原语** 架构，任何开发者可在 5 分钟内理清全貌，并随时单独开关或裁撤任意功能模块。
 
 ## 分层依赖规则（严格单向，禁止回流）
 
@@ -8,45 +8,44 @@
 L0  src/core/          纯 TypeScript 领域逻辑（零 DOM、零文件系统、零网络）
       ▲
       │
-L1  src/hook/          Antigravity SessionStart / PreInvocation 一次性上下文注入
+L1  src/hook/          Antigravity SessionStart / PreInvocation 一次性上下文注入（原子锁 + 轨迹确认幂等）
 L1  src/daemon/        跨平台 Sidecar 守护进程（Windows / macOS / Linux）
       ▲
-      │  (仅通过 __agyThreadKitCall JSON-RPC 通信)
-L2  src/ui/            注入到桌面端渲染进程的前端 UI
+      │  (仅通过顶层主 frame Fail-Closed 校验的 __agyThreadKitCall JSON-RPC 通信)
+L2  src/ui/            注入到桌面端渲染进程的轻量前端 UI
 ```
 
 ## 目录速览
 
 | 目录 / 文件 | 职责 |
 | :--- | :--- |
-| `src/core/types.ts` | 跨层唯一类型契约（`FeatureFlags`、`LineageEdge`、`TurnBookmark`、`TreeNode`、`RpcRequest`） |
+| `src/core/types.ts` | 跨层唯一类型契约与会话 ID 安全校验 `isSafeConversationId` |
 | `src/core/settings.ts` | 特性开关与配置默认值校验 |
 | `src/core/lineage-tree.ts` | 纯内存森林构建、防环、缺失父节点兜底、折叠/运行态透传、面包屑祖先/兄弟查询 |
-| `src/core/transcript.ts` | 解析 `transcript.jsonl` 为逻辑轮次、去噪并构造分叉上下文注入文本 |
-| `src/hook/main.ts` | 消费 `pending-hydration/<id>.json`（幂等 `.done` 保护，只注入一次不破坏缓存） |
-| `src/daemon/platform.ts` | Windows / macOS / Linux `DevToolsActivePort`、数据目录定位、原子写入 |
-| `src/daemon/store.ts` | 原子读写 `${PLUGIN_DATA}/state.json` |
-| `src/daemon/conversation-api.ts` | 官方 `product.v1.ConversationService` HTTP+JSON 客户端 |
-| `src/daemon/fork-service.ts` | 分叉、重命名、脱离父节点、批量归档子分支业务编排 |
-| `src/daemon/cdp-client.ts` | 零依赖 Node 原生 WebSocket CDP 传输层与页面目标安全过滤 |
-| `src/daemon/rpc-router.ts` | 渲染层 RPC 分发器 |
-| `src/daemon/main.ts` | 守护进程主循环（端口发现、主 frame 校验绑定、禁用自动卸载） |
+| `src/core/transcript.ts` | 单遍解析 `transcript_full.jsonl`/`transcript.jsonl`、轮次指纹对齐、模型提取与 32K 预算上下文打包 |
+| `src/hook/main.ts` | 消费 `pending-hydration/<id>.json`（纯 `systemMessage`、原子文件锁、`transcriptPath` 落盘确认防静默丢失与重复注入） |
+| `src/daemon/platform.ts` | 动态推导 `PLUGIN_ROOT` 安装目录名、`DevToolsActivePort` 发现、跨平台数据目录与安全覆盖写入 |
+| `src/daemon/store.ts` | 原子读写 `${PLUGIN_DATA}/state.json` 与 `pending-hydration/`，支持官方 `tags` 血缘合并自愈 |
+| `src/daemon/conversation-api.ts` | 官方 `product.v1.ConversationService` HTTP+JSON 客户端（含 `tags` 过滤分页与 `model` 透传） |
+| `src/daemon/fork-service.ts` | 分叉、轮次指纹查询、重命名、脱离、归档/删除、官方标签同步与并发 404 清理编排 |
+| `src/daemon/cdp-client.ts` | 零依赖 Node 原生 WebSocket CDP 客户端、严格目标页过滤与关闭期在途调用清理 |
+| `src/daemon/rpc-router.ts` | 渲染层 RPC 强校验分发器（统一防路径穿越） |
+| `src/daemon/main.ts` | 守护进程主循环（Fail-Closed 主 frame 校验、串行化热更新、`ui-bundle.js` 自动热重载与非阻塞后台同步） |
 | `src/ui/selectors.ts` | **集中式弹性宿主选择器表**（宿主 DOM 改版只需改这一处） |
-| `src/ui/host-bridge.ts` | 只读适配 React Fiber Store / Router 与 `markOwned` 共存隔离标记 |
-| `src/ui/components/` | `slots.ts`（共享插槽）、`toast.ts`、`tooltip.ts`、`popover.ts` |
-| `src/ui/features/` | **独立功能模块（彼此零导入）** |
+| `src/ui/host-bridge.ts` | 只读适配 React Fiber Store / Router（带失败探测冷却）与 `markOwned` 共存隔离标记 |
+| `src/ui/turn-resolver.ts` | 懒加载长对话权威轮次对齐器（按会话去重节流、跳过流式帧、单 tick 共享缓存） |
+| `src/ui/components/` | `slots.ts`（共享插槽）、`toast.ts`、`popover.ts` |
+| `src/ui/features/` | **独立功能模块（彼此零横向导入）** |
 
-## 如何随时开关或删掉某个功能
+## 功能模块与开关清单
 
-所有 UI 功能均实现统一接口 `FeatureModule` (`{ id, mount?, sync, unmount }`)，且**彼此之间没有任何直接 import**：
+所有 UI 功能均实现统一接口 `FeatureModule` (`{ id, mount?, sync, unmount }`)，且**彼此之间无横向 import**：
 
 | 功能 | 开关 ID (`settings.features`) | 模块文件 |
 | :--- | :--- | :--- |
-| 每轮 AI 回复末尾 Fork 按钮 + 悬停分割线 | `turnFork` | `src/ui/features/turn-fork.ts` |
+| 每轮 AI 回复末尾 Fork 按钮 + 零位移悬停引导线 | `turnFork` | `src/ui/features/turn-fork.ts` |
 | 左侧多级可折叠分支目录树 | `sidebarTree` | `src/ui/features/sidebar-tree.ts` |
 | 树批量展开/收起 & 归档全部子分支 | `treeBulkActions` | 嵌入 `src/ui/features/sidebar-tree.ts` 内受控判断 |
 | 分支顶部面包屑 + 兄弟分支快切条 | `breadcrumbBar` | `src/ui/features/breadcrumb-bar.ts` |
-| 轮次书签 + 顶栏快跳/分叉菜单 | `turnBookmarks` | `src/ui/features/turn-bookmarks.ts` |
-
-- **软关闭**：在 `state.json` 的 `settings.features` 中将对应布尔值改为 `false` 即可实时 `unmount` 并清理该功能 DOM。
-- **物理删除**：删掉 `src/ui/features/<name>.ts`，并从 `src/ui/entry.ts` 的 `FEATURES` 数组移除该条目即可，不影响其余任何功能编译与运行。
+| 空分支来源引导卡（发消息后自动隐去，零手搓聊天流） | `branchHistory` | `src/ui/features/branch-history.ts` |
+| 轮次书签 + 原生导航条复用跳转 | `turnBookmarks` | `src/ui/features/turn-bookmarks.ts` |

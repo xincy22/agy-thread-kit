@@ -37,15 +37,18 @@ export function isEligibleTarget(target: Partial<CdpTargetInfo> | null | undefin
     return true
   }
   if (lowUrl.startsWith('file://')) {
-    return /workbench|antigravity/i.test(lowUrl) || /\bantigravity\b/i.test(title)
+    if (/preview(?:-template)?\.html(?:[?#]|$)/i.test(lowUrl)) return false
+    return /workbench|antigravity/i.test(lowUrl) && !/\.md(?:[?#]|$)/i.test(lowUrl)
   }
 
   const m = /^(https?):\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/[^?#]*)?(?:[?#]|$)/i.exec(url)
   if (!m) return false
   const pathname = (m[3] || '/').toLowerCase()
-  if (/^\/(?:viewer|sandbox|stream|api)(?:\/|$)/.test(pathname)) return false
-  if (/\bantigravity\b/i.test(title)) return true
-  if (m[1].toLowerCase() === 'https' && (!title || /^127\.0\.0\.1(?::\d+)?/.test(title))) return true
+  if (/^\/(?:viewer|sandbox|stream|api|docs)(?:\/|$)/.test(pathname)) return false
+  if (/preview(?:-template)?\.html$/i.test(pathname)) return false
+  if (/^antigravity(?:\s|$|[-–—|·/])/i.test(title) || /\bantigravity\s+(?:desktop|app|workbench|ide)\b/i.test(title)) {
+    return true
+  }
   return false
 }
 
@@ -71,6 +74,17 @@ export class CdpConnection {
   private readonly pending = new Map<number, PendingCall>()
   private readonly listeners = new Map<string, Set<(params: Record<string, unknown>) => void>>()
   public onClose: ((reason: string) => void) | null = null
+
+  private markClosed(reason: string): void {
+    if (this.closed) return
+    this.closed = true
+    for (const call of this.pending.values()) {
+      clearTimeout(call.timer)
+      call.reject(new Error(reason))
+    }
+    this.pending.clear()
+    this.onClose?.(reason)
+  }
 
   private constructor(ws: WebSocket) {
     this.ws = ws
@@ -107,19 +121,12 @@ export class CdpConnection {
       }
     })
 
-    const markClosed = (reason: string): void => {
-      if (this.closed) return
-      this.closed = true
-      for (const call of this.pending.values()) {
-        clearTimeout(call.timer)
-        call.reject(new Error(reason))
-      }
-      this.pending.clear()
-      this.onClose?.(reason)
-    }
+    ws.addEventListener('close', () => this.markClosed('CDP socket closed'))
+    ws.addEventListener('error', () => this.markClosed('CDP socket error'))
+  }
 
-    ws.addEventListener('close', () => markClosed('CDP socket closed'))
-    ws.addEventListener('error', () => markClosed('CDP socket error'))
+  public static fromWebSocket(ws: WebSocket): CdpConnection {
+    return new CdpConnection(ws)
   }
 
   public static connect(wsUrl: string, timeoutMs = 4000): Promise<CdpConnection> {
@@ -220,8 +227,7 @@ export class CdpConnection {
   }
 
   public close(): void {
-    if (this.closed) return
-    this.closed = true
+    this.markClosed('CDP connection closed')
     try {
       this.ws.close()
     } catch {

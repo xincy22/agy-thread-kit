@@ -2,12 +2,35 @@
 import fs2 from "node:fs";
 import path2 from "node:path";
 
+// src/core/transcript.ts
+var FORK_CONTEXT_MARKER = "This conversation was forked from ";
+
+// src/core/types.ts
+var FORBIDDEN_ID_KEYS = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function isSafeConversationId(id) {
+  if (typeof id !== "string") return false;
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.length > 128) return false;
+  if (FORBIDDEN_ID_KEYS.has(trimmed) || trimmed.includes("..")) return false;
+  return /^[A-Za-z0-9._-]+$/.test(trimmed);
+}
+
 // src/daemon/platform.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var PLUGIN_DIR_NAME = "thread-kit";
+function resolvePluginDirName(env = process.env) {
+  const root = env.PLUGIN_ROOT?.trim();
+  if (root) {
+    const base = path.basename(path.resolve(root));
+    if (base && base !== "." && base !== "..") {
+      return base;
+    }
+  }
+  return PLUGIN_DIR_NAME;
+}
 function dedupePaths(items) {
   const out = [];
   const seen = /* @__PURE__ */ new Set();
@@ -23,18 +46,22 @@ function dedupePaths(items) {
   }
   return out;
 }
-function canonicalPluginDataDir(homeDir = os.homedir()) {
-  return path.join(homeDir, ".gemini", "config", "plugin-data", PLUGIN_DIR_NAME);
+function canonicalPluginDataDir(homeDir = os.homedir(), pluginDirName = PLUGIN_DIR_NAME) {
+  return path.join(homeDir, ".gemini", "config", "plugin-data", pluginDirName);
 }
 function resolveCandidateDataDirs(env = process.env, homeDir = os.homedir()) {
+  const dirName = resolvePluginDirName(env);
+  const dirNames = dirName === PLUGIN_DIR_NAME ? [dirName] : [dirName, PLUGIN_DIR_NAME];
   const appDirs = resolveCandidateAppDataDirs(env, homeDir);
-  return dedupePaths([
-    env.THREAD_KIT_DATA_DIR,
-    env.PLUGIN_DATA,
-    canonicalPluginDataDir(homeDir),
-    ...appDirs.map((base) => path.join(base, "plugin_data", PLUGIN_DIR_NAME)),
-    ...appDirs.map((base) => path.join(base, "sidecar_data", PLUGIN_DIR_NAME, "daemon", "data"))
-  ]);
+  const out = [env.THREAD_KIT_DATA_DIR, env.PLUGIN_DATA];
+  for (const name of dirNames) {
+    out.push(canonicalPluginDataDir(homeDir, name));
+    for (const base of appDirs) {
+      out.push(path.join(base, "plugin_data", name));
+      out.push(path.join(base, "sidecar_data", name, "daemon", "data"));
+    }
+  }
+  return dedupePaths(out);
 }
 function resolveCandidateAppDataDirs(env = process.env, homeDir = os.homedir()) {
   return dedupePaths([
@@ -57,11 +84,7 @@ function writeFileAtomicSync(filePath, content) {
     try {
       fs.renameSync(tmpPath, resolved);
     } catch {
-      try {
-        fs.rmSync(resolved, { force: true });
-      } catch {
-      }
-      fs.renameSync(tmpPath, resolved);
+      fs.copyFileSync(tmpPath, resolved);
     }
   } finally {
     try {
@@ -72,80 +95,201 @@ function writeFileAtomicSync(filePath, content) {
 }
 
 // src/hook/main.ts
-var STALE_MARKER_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1e3;
+var STALE_DONE_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1e3;
+var STALE_LOCK_MAX_AGE_MS = 15 * 1e3;
+var STALE_CLAIM_MAX_AGE_MS = 24 * 60 * 60 * 1e3;
 function resolveHookEvent(cliArg, payloadEvent) {
   const raw = (payloadEvent ?? cliArg ?? "").trim().toLowerCase();
   if (raw === "sessionstart" || raw === "session-start") return "SessionStart";
   if (raw === "preinvocation" || raw === "pre-invocation") return "PreInvocation";
   return void 0;
 }
-function isSafeConversationId(id) {
-  return typeof id === "string" && /^[A-Za-z0-9_-]{4,128}$/.test(id.trim());
-}
 function pruneStaleMarkers(dataDir, now) {
-  for (const sub of ["pending-hydration", "hydrated"]) {
-    const dir = path2.join(dataDir, sub);
-    try {
-      if (!fs2.existsSync(dir)) continue;
-      for (const entry of fs2.readdirSync(dir)) {
-        const full = path2.join(dir, entry);
+  const hydratedDir = path2.join(dataDir, "hydrated");
+  try {
+    if (fs2.existsSync(hydratedDir)) {
+      for (const entry of fs2.readdirSync(hydratedDir)) {
+        const full = path2.join(hydratedDir, entry);
         try {
           const stat = fs2.statSync(full);
-          if (stat.isFile() && now - stat.mtimeMs > STALE_MARKER_MAX_AGE_MS) {
+          if (stat.isFile() && now - stat.mtimeMs > STALE_DONE_MAX_AGE_MS) {
             fs2.rmSync(full, { force: true });
           }
         } catch {
         }
       }
-    } catch {
+    }
+  } catch {
+  }
+  const pendingDir = path2.join(dataDir, "pending-hydration");
+  try {
+    if (fs2.existsSync(pendingDir)) {
+      for (const entry of fs2.readdirSync(pendingDir)) {
+        if (!entry.endsWith(".lock") && !entry.endsWith(".claim.json")) continue;
+        const full = path2.join(pendingDir, entry);
+        try {
+          const stat = fs2.statSync(full);
+          const limit = entry.endsWith(".lock") ? STALE_LOCK_MAX_AGE_MS : STALE_CLAIM_MAX_AGE_MS;
+          if (stat.isFile() && now - stat.mtimeMs > limit) {
+            fs2.rmSync(full, { force: true });
+          }
+        } catch {
+        }
+      }
+    }
+  } catch {
+  }
+}
+function acquireFileLock(lockPath, now) {
+  fs2.mkdirSync(path2.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs2.openSync(lockPath, "wx", 384);
+      try {
+        fs2.writeSync(fd, `${process.pid}:${now}
+`);
+      } finally {
+        fs2.closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      const code = err?.code;
+      if (code !== "EEXIST") return false;
+      try {
+        const stat = fs2.statSync(lockPath);
+        if (now - stat.mtimeMs > STALE_LOCK_MAX_AGE_MS) {
+          fs2.rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+function releaseFileLock(lockPath) {
+  try {
+    fs2.rmSync(lockPath, { force: true });
+  } catch {
+  }
+}
+function readClaim(claimPath) {
+  try {
+    if (!fs2.existsSync(claimPath)) return null;
+    const parsed = JSON.parse(fs2.readFileSync(claimPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function cleanupPendingAcrossDirs(conversationId, candidateDirs) {
+  for (const d of candidateDirs) {
+    for (const rel of [
+      path2.join("pending-hydration", `${conversationId}.json`),
+      path2.join("pending-hydration", `${conversationId}.claim.json`)
+    ]) {
+      try {
+        fs2.rmSync(path2.join(d, rel), { force: true });
+      } catch {
+      }
     }
   }
 }
-function tryConsumePendingHydration(conversationId, candidateDirs, now) {
-  for (const dir of candidateDirs) {
-    const donePath = path2.join(dir, "hydrated", `${conversationId}.done`);
-    if (fs2.existsSync(donePath)) {
-      for (const d of candidateDirs) {
-        try {
-          fs2.rmSync(path2.join(d, "pending-hydration", `${conversationId}.json`), { force: true });
-        } catch {
-        }
-      }
-      return null;
+function transcriptAlreadyContainsForkContext(conversationId, explicitTranscriptPath, allowDefaultAppScan = true) {
+  const candidates = [];
+  if (explicitTranscriptPath && explicitTranscriptPath.trim()) {
+    const resolved = path2.resolve(explicitTranscriptPath.trim());
+    candidates.push(resolved);
+    if (path2.basename(resolved) === "transcript.jsonl") {
+      candidates.push(path2.join(path2.dirname(resolved), "transcript_full.jsonl"));
     }
   }
+  if (allowDefaultAppScan) {
+    for (const base of resolveCandidateAppDataDirs()) {
+      const logsDir = path2.join(base, "brain", conversationId, ".system_generated", "logs");
+      candidates.push(path2.join(logsDir, "transcript.jsonl"));
+      candidates.push(path2.join(logsDir, "transcript_full.jsonl"));
+    }
+  }
+  for (const filePath of candidates) {
+    try {
+      if (!fs2.existsSync(filePath)) continue;
+      const text = fs2.readFileSync(filePath, "utf8");
+      if (text.includes(FORK_CONTEXT_MARKER)) {
+        return true;
+      }
+    } catch {
+    }
+  }
+  return false;
+}
+function findPendingFile(conversationId, candidateDirs) {
   for (const dir of candidateDirs) {
     const pendingPath = path2.join(dir, "pending-hydration", `${conversationId}.json`);
-    if (!fs2.existsSync(pendingPath)) continue;
-    try {
-      const raw = JSON.parse(fs2.readFileSync(pendingPath, "utf8"));
-      if (typeof raw?.systemMessage !== "string" || !raw.systemMessage.trim()) {
-        fs2.rmSync(pendingPath, { force: true });
-        return null;
-      }
-      const donePath = path2.join(dir, "hydrated", `${conversationId}.done`);
-      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
-`);
-      for (const d of candidateDirs) {
-        try {
-          fs2.rmSync(path2.join(d, "pending-hydration", `${conversationId}.json`), { force: true });
-        } catch {
-        }
-      }
-      return {
-        conversationId,
-        sourceConversationId: String(raw.sourceConversationId || ""),
-        sourceTitle: String(raw.sourceTitle || "Untitled"),
-        forkTurnIndex: typeof raw.forkTurnIndex === "number" ? raw.forkTurnIndex : 1,
-        systemMessage: raw.systemMessage,
-        userMarkdown: typeof raw.userMarkdown === "string" ? raw.userMarkdown : "",
-        createdAt: typeof raw.createdAt === "number" ? raw.createdAt : now
-      };
-    } catch {
-      return null;
+    if (fs2.existsSync(pendingPath)) {
+      return { dir, pendingPath };
     }
   }
   return null;
+}
+function tryConsumePendingHydration(event, conversationId, candidateDirs, now, explicitTranscriptPath, allowDefaultAppScan = true) {
+  const found = findPendingFile(conversationId, candidateDirs);
+  if (!found) return null;
+  const { dir, pendingPath } = found;
+  const lockPath = path2.join(dir, "pending-hydration", `${conversationId}.lock`);
+  const claimPath = path2.join(dir, "pending-hydration", `${conversationId}.claim.json`);
+  const donePath = path2.join(dir, "hydrated", `${conversationId}.done`);
+  if (!acquireFileLock(lockPath, now)) {
+    return null;
+  }
+  try {
+    for (const d of candidateDirs) {
+      if (fs2.existsSync(path2.join(d, "hydrated", `${conversationId}.done`))) {
+        cleanupPendingAcrossDirs(conversationId, candidateDirs);
+        return null;
+      }
+    }
+    if (!fs2.existsSync(pendingPath)) return null;
+    if (transcriptAlreadyContainsForkContext(conversationId, explicitTranscriptPath, allowDefaultAppScan)) {
+      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
+`);
+      cleanupPendingAcrossDirs(conversationId, candidateDirs);
+      return null;
+    }
+    const raw = JSON.parse(fs2.readFileSync(pendingPath, "utf8"));
+    if (typeof raw?.systemMessage !== "string" || !raw.systemMessage.trim()) {
+      cleanupPendingAcrossDirs(conversationId, candidateDirs);
+      return null;
+    }
+    const claim = readClaim(claimPath);
+    if (event === "SessionStart") {
+      if (claim?.triedSessionStart) return null;
+      writeFileAtomicSync(
+        claimPath,
+        `${JSON.stringify({ triedSessionStart: true, triedPreInvocation: false, at: now })}
+`
+      );
+    } else {
+      if (claim?.triedPreInvocation) return null;
+      writeFileAtomicSync(donePath, `${new Date(now).toISOString()}
+`);
+      cleanupPendingAcrossDirs(conversationId, candidateDirs);
+    }
+    return {
+      conversationId,
+      sourceConversationId: String(raw.sourceConversationId || ""),
+      sourceTitle: String(raw.sourceTitle || "Untitled"),
+      forkTurnIndex: typeof raw.forkTurnIndex === "number" ? raw.forkTurnIndex : 1,
+      systemMessage: raw.systemMessage,
+      createdAt: typeof raw.createdAt === "number" ? raw.createdAt : now
+    };
+  } catch {
+    return null;
+  } finally {
+    releaseFileLock(lockPath);
+  }
 }
 function handleHookEvent(event, payload, options = {}) {
   if (!event) return {};
@@ -159,14 +303,21 @@ function handleHookEvent(event, payload, options = {}) {
       pruneStaleMarkers(dir, now);
     }
   }
-  const pending = tryConsumePendingHydration(conversationId, candidateDirs, now);
+  const transcriptPath = payload.transcriptPath ?? payload.transcript_path;
+  const pending = tryConsumePendingHydration(
+    event,
+    conversationId,
+    candidateDirs,
+    now,
+    transcriptPath,
+    !options.dataDir
+  );
   if (!pending) return {};
   return {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: pending.systemMessage,
-          ...pending.userMarkdown ? { metadata: { user_markdown: pending.userMarkdown } } : {}
+          systemMessage: pending.systemMessage
         }
       }
     ]

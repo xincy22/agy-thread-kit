@@ -5,6 +5,20 @@ import path from 'node:path'
 
 export const PLUGIN_DIR_NAME = 'thread-kit'
 
+/**
+ * 优先从宿主注入的 `PLUGIN_ROOT` 推导实际插件安装目录名（兼容非 `thread-kit` 目录名或 Marketplace 安装）。
+ */
+export function resolvePluginDirName(env: NodeJS.ProcessEnv = process.env): string {
+  const root = env.PLUGIN_ROOT?.trim()
+  if (root) {
+    const base = path.basename(path.resolve(root))
+    if (base && base !== '.' && base !== '..') {
+      return base
+    }
+  }
+  return PLUGIN_DIR_NAME
+}
+
 function dedupePaths(items: ReadonlyArray<string | undefined>): string[] {
   const out: string[] = []
   const seen = new Set<string>()
@@ -22,8 +36,11 @@ function dedupePaths(items: ReadonlyArray<string | undefined>): string[] {
 }
 
 /** 插件默认共享数据目录（保证 Sidecar 守护进程与 Hook 进程始终定位到同一基路径）。 */
-export function canonicalPluginDataDir(homeDir: string = os.homedir()): string {
-  return path.join(homeDir, '.gemini', 'config', 'plugin-data', PLUGIN_DIR_NAME)
+export function canonicalPluginDataDir(
+  homeDir: string = os.homedir(),
+  pluginDirName: string = PLUGIN_DIR_NAME,
+): string {
+  return path.join(homeDir, '.gemini', 'config', 'plugin-data', pluginDirName)
 }
 
 /** 守护进程使用的持久化数据目录。 */
@@ -32,7 +49,7 @@ export function resolveDaemonDataDir(
   homeDir: string = os.homedir(),
 ): string {
   const explicit = env.THREAD_KIT_DATA_DIR?.trim() || env.PLUGIN_DATA?.trim()
-  return explicit ? path.resolve(explicit) : canonicalPluginDataDir(homeDir)
+  return explicit ? path.resolve(explicit) : canonicalPluginDataDir(homeDir, resolvePluginDirName(env))
 }
 
 /** Hook 检索 `pending-hydration` 时的候选目录列表（按优先级去重，兼容 Sidecar 与 Hook 的不同 PLUGIN_DATA 基路径）。 */
@@ -40,14 +57,18 @@ export function resolveCandidateDataDirs(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
 ): string[] {
+  const dirName = resolvePluginDirName(env)
+  const dirNames = dirName === PLUGIN_DIR_NAME ? [dirName] : [dirName, PLUGIN_DIR_NAME]
   const appDirs = resolveCandidateAppDataDirs(env, homeDir)
-  return dedupePaths([
-    env.THREAD_KIT_DATA_DIR,
-    env.PLUGIN_DATA,
-    canonicalPluginDataDir(homeDir),
-    ...appDirs.map((base) => path.join(base, 'plugin_data', PLUGIN_DIR_NAME)),
-    ...appDirs.map((base) => path.join(base, 'sidecar_data', PLUGIN_DIR_NAME, 'daemon', 'data')),
-  ])
+  const out: Array<string | undefined> = [env.THREAD_KIT_DATA_DIR, env.PLUGIN_DATA]
+  for (const name of dirNames) {
+    out.push(canonicalPluginDataDir(homeDir, name))
+    for (const base of appDirs) {
+      out.push(path.join(base, 'plugin_data', name))
+      out.push(path.join(base, 'sidecar_data', name, 'daemon', 'data'))
+    }
+  }
+  return dedupePaths(out)
 }
 
 /** 解析 Antigravity 应用数据目录（存放 `brain/<conversationId>/.system_generated/logs/transcript.jsonl`）。 */
@@ -139,14 +160,14 @@ export function discoverDevToolsPort(
 /** 检查全局 `config.json` 中插件是否处于启用状态（未显式禁用即视为启用）。 */
 export function isPluginEnabledInConfig(
   configPath: string,
-  pluginDirName: string = PLUGIN_DIR_NAME,
+  pluginDirName: string = resolvePluginDirName(),
 ): boolean {
   try {
     if (!fs.existsSync(configPath)) return true
     const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
       plugins?: Record<string, { enabled?: unknown }>
     }
-    const entry = parsed?.plugins?.[pluginDirName]
+    const entry = parsed?.plugins?.[pluginDirName] ?? parsed?.plugins?.[PLUGIN_DIR_NAME]
     if (entry && entry.enabled === false) return false
     return true
   } catch {
@@ -155,7 +176,7 @@ export function isPluginEnabledInConfig(
 }
 
 /**
- * 同目录临时文件原子写入（`0o600` 权限），兼容 Windows 重命名覆盖语义。
+ * 同目录临时文件原子写入（`0o600` 权限），Windows 目标被占用时用 `copyFileSync` 覆盖避免先删后写产生空文件窗口。
  */
 export function writeFileAtomicSync(filePath: string, content: string): void {
   const resolved = path.resolve(filePath)
@@ -170,13 +191,8 @@ export function writeFileAtomicSync(filePath: string, content: string): void {
     try {
       fs.renameSync(tmpPath, resolved)
     } catch {
-      // Windows 偶发目标占用时先移除旧文件再重试
-      try {
-        fs.rmSync(resolved, { force: true })
-      } catch {
-        // ignore
-      }
-      fs.renameSync(tmpPath, resolved)
+      // Windows 偶发目标文件被只读句柄占用时，直接覆盖复制而非先 rmSync 留出无文件窗口
+      fs.copyFileSync(tmpPath, resolved)
     }
   } finally {
     try {

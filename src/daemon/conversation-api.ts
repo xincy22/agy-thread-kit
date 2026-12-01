@@ -141,15 +141,36 @@ export class ConversationServiceClient {
     return res as ConversationRecord
   }
 
+  public async listConversationsPage(
+    params: {
+      pageSize?: number
+      pageToken?: string
+      projectId?: string
+      tags?: readonly string[]
+      includeArchived?: boolean
+    } = {},
+  ): Promise<{ conversations: ConversationRecord[]; nextPageToken?: string }> {
+    const res = await this.call<{ conversations?: ConversationRecord[]; nextPageToken?: string }>(
+      'ListConversations',
+      {
+        pageSize: params.pageSize ?? 50,
+        includeArchived: Boolean(params.includeArchived),
+        ...(params.pageToken ? { pageToken: params.pageToken } : {}),
+        ...(params.projectId ? { projectId: params.projectId } : {}),
+        ...(params.tags && params.tags.length > 0 ? { tags: params.tags } : {}),
+      },
+    )
+    return {
+      conversations: Array.isArray(res.conversations) ? res.conversations : [],
+      nextPageToken: typeof res.nextPageToken === 'string' && res.nextPageToken ? res.nextPageToken : undefined,
+    }
+  }
+
   public async listConversations(
-    params: { pageSize?: number; projectId?: string; includeArchived?: boolean } = {},
+    params: { pageSize?: number; projectId?: string; tags?: readonly string[]; includeArchived?: boolean } = {},
   ): Promise<ConversationRecord[]> {
-    const res = await this.call<{ conversations?: ConversationRecord[] }>('ListConversations', {
-      pageSize: params.pageSize ?? 50,
-      includeArchived: Boolean(params.includeArchived),
-      ...(params.projectId ? { projectId: params.projectId } : {}),
-    })
-    return Array.isArray(res.conversations) ? res.conversations : []
+    const page = await this.listConversationsPage(params)
+    return page.conversations
   }
 
   public async createConversation(input: CreateConversationInput): Promise<ConversationRecord> {

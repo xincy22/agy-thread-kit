@@ -357,7 +357,7 @@ function buildBranchRowElement(
   moreBtn.type = 'button'
   moreBtn.className = 'atk-tree-icon-btn'
   moreBtn.setAttribute('aria-label', strings.moreActions)
-  moreBtn.setAttribute('data-atk-tip', strings.moreActions)
+  moreBtn.title = strings.moreActions
   moreBtn.appendChild(createIcon(ctx.doc, 'more', 13))
   moreBtn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
   moreBtn.addEventListener('mousedown', (evt) => evt.stopPropagation())
@@ -520,7 +520,7 @@ function attachChevronAndMetaToNativeRow(
     bulkBtn.className = 'atk-tree-icon-btn'
     bulkBtn.setAttribute('data-atk-parent-id', cid)
     bulkBtn.setAttribute('aria-label', strings.archiveChildren)
-    bulkBtn.setAttribute('data-atk-tip', strings.archiveChildren)
+    bulkBtn.title = strings.archiveChildren
     bulkBtn.appendChild(createIcon(ctx.doc, 'archive', 12))
     bulkBtn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
     bulkBtn.addEventListener('mousedown', (evt) => evt.stopPropagation())
@@ -569,8 +569,7 @@ function createBulkToolbar(ctx: UiContext): HTMLElement {
     const btn = markOwned(ctx.doc.createElement('button'))
     btn.type = 'button'
     btn.className = 'atk-tree-tool-btn'
-    btn.setAttribute('data-atk-tip', tip)
-    btn.setAttribute('data-atk-tip-pos', 'bottom')
+    btn.title = tip
     btn.setAttribute('aria-label', tip)
     btn.appendChild(createIcon(ctx.doc, iconName, 12))
     btn.addEventListener('pointerdown', (evt) => evt.stopPropagation())
@@ -740,11 +739,11 @@ export const sidebarTreeFeature: FeatureModule = {
       }
       const buttons = existingToolbar.querySelectorAll('.atk-tree-tool-btn')
       if (buttons[0]) {
-        buttons[0].setAttribute('data-atk-tip', strings.expandAll)
+        ;(buttons[0] as HTMLElement).title = strings.expandAll
         buttons[0].setAttribute('aria-label', strings.expandAll)
       }
       if (buttons[1]) {
-        buttons[1].setAttribute('data-atk-tip', strings.collapseAll)
+        ;(buttons[1] as HTMLElement).title = strings.collapseAll
         buttons[1].setAttribute('aria-label', strings.collapseAll)
       }
       return

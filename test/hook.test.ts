@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { FORK_CONTEXT_MARKER } from '../src/core/transcript.ts'
 import { handleHookEvent, resolveHookEvent } from '../src/hook/main.ts'
 
 const tempDirs: string[] = []
@@ -12,6 +13,25 @@ function makeTempDir(): string {
   return dir
 }
 
+function writePending(dir: string, convId: string, systemMessage: string, createdAt = 1000): string {
+  const pendingDir = path.join(dir, 'pending-hydration')
+  fs.mkdirSync(pendingDir, { recursive: true })
+  const full = path.join(pendingDir, `${convId}.json`)
+  fs.writeFileSync(
+    full,
+    JSON.stringify({
+      conversationId: convId,
+      sourceConversationId: 'parent-1',
+      sourceTitle: 'Root',
+      forkTurnIndex: 2,
+      systemMessage,
+      createdAt,
+    }),
+    'utf8',
+  )
+  return full
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true })
@@ -19,38 +39,101 @@ afterEach(() => {
 })
 
 describe('hook/main', () => {
-  it('consumes pending hydration once and remains idempotent across subsequent turns', () => {
+  it('emits pure systemMessage (no metadata.user_markdown), confirms SessionStart via transcript, and never double-injects', () => {
     const dir = makeTempDir()
     const convId = 'child-conv-123'
-    const pendingDir = path.join(dir, 'pending-hydration')
-    fs.mkdirSync(pendingDir, { recursive: true })
-    fs.writeFileSync(
-      path.join(pendingDir, `${convId}.json`),
-      JSON.stringify({
-        conversationId: convId,
-        sourceConversationId: 'parent-1',
-        sourceTitle: 'Root',
-        forkTurnIndex: 2,
-        systemMessage: 'Inherited context up to turn 2',
-        userMarkdown: '> Forked from Root',
-        createdAt: 1000,
-      }),
-      'utf8',
-    )
+    const msg = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #2.`
+    const pendingPath = writePending(dir, convId, msg)
+    const transcriptPath = path.join(dir, 'transcript.jsonl')
 
     expect(resolveHookEvent('session-start', undefined)).toBe('SessionStart')
     expect(resolveHookEvent(undefined, 'PreInvocation')).toBe('PreInvocation')
 
-    const first = handleHookEvent('SessionStart', { conversationId: convId }, { dataDir: dir, now: 2000 })
+    // 1. SessionStart emits pure systemMessage without metadata.user_markdown and keeps pending until confirmed
+    const first = handleHookEvent(
+      'SessionStart',
+      { conversationId: convId, transcriptPath },
+      { dataDir: dir, now: 2000 },
+    )
     expect(first.injectSteps).toHaveLength(1)
-    expect(first.injectSteps?.[0].systemMessage.systemMessage).toBe('Inherited context up to turn 2')
-    expect(first.injectSteps?.[0].systemMessage.metadata?.user_markdown).toBe('> Forked from Root')
+    expect(first.injectSteps?.[0].systemMessage.systemMessage).toBe(msg)
+    expect('metadata' in (first.injectSteps?.[0].systemMessage ?? {})).toBe(false)
+    expect(fs.existsSync(pendingPath)).toBe(true)
 
-    // Second invocation (PreInvocation) must not re-inject
-    const second = handleHookEvent('PreInvocation', { conversationId: convId }, { dataDir: dir, now: 3000 })
+    // 2. Host writes the SessionStart step into transcript.jsonl -> PreInvocation confirms and seals .done cleanly
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 0, type: 'SYSTEM_MESSAGE', content: `<SYSTEM_MESSAGE>\n${msg}\n</SYSTEM_MESSAGE>` })}\n`,
+      'utf8',
+    )
+    const second = handleHookEvent(
+      'PreInvocation',
+      { conversationId: convId, transcriptPath },
+      { dataDir: dir, now: 3000 },
+    )
     expect(second).toEqual({})
-    expect(fs.existsSync(path.join(dir, 'pending-hydration', `${convId}.json`))).toBe(false)
+    expect(fs.existsSync(pendingPath)).toBe(false)
     expect(fs.existsSync(path.join(dir, 'hydrated', `${convId}.done`))).toBe(true)
+  })
+
+  it('rescues silently dropped SessionStart injections on PreInvocation and stays idempotent afterwards', () => {
+    const dir = makeTempDir()
+    const convId = 'child-conv-rescue'
+    const msg = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #4.`
+    const pendingPath = writePending(dir, convId, msg)
+    const transcriptPath = path.join(dir, 'transcript.jsonl')
+    // Transcript only has USER_INPUT (simulating Antigravity silently dropping SessionStart)
+    fs.writeFileSync(
+      transcriptPath,
+      `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nHello\n</USER_REQUEST>' })}\n`,
+      'utf8',
+    )
+
+    const s1 = handleHookEvent('SessionStart', { conversationId: convId, transcriptPath }, { dataDir: dir, now: 1000 })
+    expect(s1.injectSteps).toHaveLength(1)
+    expect(fs.existsSync(pendingPath)).toBe(true)
+
+    // PreInvocation detects marker missing in transcript -> rescues injection once & seals .done
+    const p1 = handleHookEvent('PreInvocation', { conversationId: convId, transcriptPath }, { dataDir: dir, now: 2000 })
+    expect(p1.injectSteps).toHaveLength(1)
+    expect(p1.injectSteps?.[0].systemMessage.systemMessage).toBe(msg)
+    expect(fs.existsSync(pendingPath)).toBe(false)
+    expect(fs.existsSync(path.join(dir, 'hydrated', `${convId}.done`))).toBe(true)
+
+    // Subsequent PreInvocation returns {}
+    const p2 = handleHookEvent('PreInvocation', { conversationId: convId, transcriptPath }, { dataDir: dir, now: 3000 })
+    expect(p2).toEqual({})
+  })
+
+  it('respects atomic lockfile under concurrent invocation and preserves unconsumed pending files beyond 30 days', () => {
+    const dir = makeTempDir()
+    const convId = 'child-conv-lock'
+    const msg = `${FORK_CONTEXT_MARKER}conversation parent-1 right after Turn #1.`
+    const pendingPath = writePending(dir, convId, msg)
+
+    // Active lock blocks concurrent consumption
+    const lockPath = path.join(dir, 'pending-hydration', `${convId}.lock`)
+    fs.writeFileSync(lockPath, '99999:5000\n', 'utf8')
+    const blocked = handleHookEvent('PreInvocation', { conversationId: convId }, { dataDir: dir, now: Date.now() })
+    expect(blocked).toEqual({})
+    expect(fs.existsSync(pendingPath)).toBe(true)
+    fs.rmSync(lockPath, { force: true })
+
+    // Even 45 days later, SessionStart pruning must NOT delete unconsumed pending-hydration files
+    const oldPending = writePending(dir, 'dormant-branch', msg)
+    const oldDoneDir = path.join(dir, 'hydrated')
+    fs.mkdirSync(oldDoneDir, { recursive: true })
+    const oldDone = path.join(oldDoneDir, 'ancient.done')
+    fs.writeFileSync(oldDone, 'done\n', 'utf8')
+    const fortyFiveDaysMs = 45 * 24 * 60 * 60 * 1000
+    const hundredDaysMs = 100 * 24 * 60 * 60 * 1000
+    const now = Date.now()
+    fs.utimesSync(oldPending, new Date(now - fortyFiveDaysMs), new Date(now - fortyFiveDaysMs))
+    fs.utimesSync(oldDone, new Date(now - hundredDaysMs), new Date(now - hundredDaysMs))
+
+    handleHookEvent('SessionStart', { conversationId: 'unrelated-conv' }, { dataDir: dir, now })
+    expect(fs.existsSync(oldPending)).toBe(true)
+    expect(fs.existsSync(oldDone)).toBe(false)
   })
 
   it('fails open on invalid conversation IDs or missing pending files', () => {

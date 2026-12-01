@@ -1,7 +1,6 @@
 import type {
   ConversationTurnMeta,
   ConversationTurnsMeta,
-  InheritedHistoryTurn,
   LogicalTurn,
   PendingHydration,
 } from './types.ts'
@@ -12,8 +11,17 @@ interface RawTranscriptStep {
   readonly status?: unknown
   readonly created_at?: unknown
   readonly content?: unknown
+  readonly model?: unknown
   readonly tool_calls?: ReadonlyArray<{ readonly name?: unknown }>
 }
+
+export interface ParsedTranscriptData {
+  readonly turns: readonly LogicalTurn[]
+  readonly meta: ConversationTurnsMeta
+  readonly lastModel?: string
+}
+
+export const FORK_CONTEXT_MARKER = 'This conversation was forked from '
 
 const DEFAULT_MAX_HYDRATION_CHARS = 32_000
 const MAX_SINGLE_TEXT_CHARS = 4_000
@@ -42,7 +50,29 @@ function truncateText(text: string, limit: number): string {
 }
 
 /**
- * 从子分支的 `transcript.jsonl` 中提取此前由 Thread Kit 注入的祖先分叉上下文（用于多级分叉透传）。
+ * 将 Markdown 原文与渲染后的 DOM 文本归一为跨格式一致的匹配指纹（去链接 URL、标点与空白，仅留字母/数字/CJK）。
+ */
+export function normalizeMatchKey(raw: string): string {
+  if (!raw || typeof raw !== 'string') return ''
+  const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
+  return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
+}
+
+export function extractHeadTailKey(
+  raw: string,
+  sliceLen = 72,
+): { readonly fullKey: string; readonly head: string; readonly tail: string } {
+  const fullKey = normalizeMatchKey(raw)
+  return {
+    fullKey,
+    head: fullKey.slice(0, sliceLen),
+    tail: fullKey.length > sliceLen ? fullKey.slice(-sliceLen) : fullKey,
+  }
+}
+
+/**
+ * 从子分支的 `transcript.jsonl` / `transcript_full.jsonl` 中提取此前由 Thread Kit 注入的祖先分叉上下文（用于多级分叉透传）。
+ * 兼容 Antigravity 运行时包裹的 `<SYSTEM_MESSAGE>` 标签与 `The following system message was injected by a ... hook:` 前缀。
  */
 export function extractInheritedForkContext(jsonlText: string): string | undefined {
   if (!jsonlText || typeof jsonlText !== 'string') return undefined
@@ -60,12 +90,16 @@ export function extractInheritedForkContext(jsonlText: string): string | undefin
     if (!content) continue
     if (
       (stepType === 'SYSTEM_MESSAGE' || stepType === 'GENERIC' || stepType === '') &&
-      content.includes('This conversation was forked from "')
+      content.includes(FORK_CONTEXT_MARKER)
     ) {
       const innerMatch = /<SYSTEM_MESSAGE>\s*([\s\S]*)\s*<\/SYSTEM_MESSAGE>/i.exec(content)
-      const clean = (innerMatch ? innerMatch[1] : content).trim()
-      if (clean.startsWith('This conversation was forked from "')) {
-        return clean
+      let clean = (innerMatch ? innerMatch[1] : content).trim()
+      clean = clean
+        .replace(/^The following system message was injected by a [A-Za-z0-9_-]+ hook:\s*/i, '')
+        .trim()
+      const markerIdx = clean.indexOf(FORK_CONTEXT_MARKER)
+      if (markerIdx >= 0) {
+        return clean.slice(markerIdx).trim()
       }
     }
   }
@@ -73,13 +107,23 @@ export function extractInheritedForkContext(jsonlText: string): string | undefin
 }
 
 /**
- * 将 Antigravity `transcript.jsonl` 解析为按时间顺序排列的 1-based 逻辑对话轮次。
- * 忽略损坏行与无关中间心跳，绝不抛出解析异常。
+ * 单遍解析 Antigravity `transcript_full.jsonl` / `transcript.jsonl`，一次产出：
+ * - 按时间顺序排列的 1-based 逻辑对话轮次；
+ * - 供前端懒加载视口精准对齐真实轮次的轻量指纹元数据；
+ * - 父会话最近一次模型回复所使用的 `model` 标识（用于分叉时透传模型，避免落回默认 `flash` 缓存池）。
  */
-export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
-  if (!jsonlText || typeof jsonlText !== 'string') return []
-  const lines = jsonlText.split(/\r?\n/)
-  const turns: Array<{
+export function parseTranscriptBundle(
+  conversationId: string,
+  jsonlText: string,
+): ParsedTranscriptData {
+  if (!jsonlText || typeof jsonlText !== 'string') {
+    return {
+      turns: [],
+      meta: { conversationId, totalTurns: 0, turns: [] },
+    }
+  }
+
+  const acc: Array<{
     turnIndex: number
     userStepIndex: number
     assistantStepIndex: number
@@ -89,9 +133,10 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
     createdAt?: string
   }> = []
 
-  let active: (typeof turns)[number] | null = null
+  let active: (typeof acc)[number] | null = null
+  let lastModel: string | undefined
 
-  for (const rawLine of lines) {
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (!line) continue
     let step: RawTranscriptStep
@@ -107,21 +152,23 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
 
     if (stepType === 'USER_INPUT') {
       active = {
-        turnIndex: turns.length + 1,
-        userStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
-        assistantStepIndex: stepIndex >= 0 ? stepIndex : turns.length,
+        turnIndex: acc.length + 1,
+        userStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
+        assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
         userText: cleanUserContent(content),
         assistantParts: [],
         toolNames: new Set<string>(),
         createdAt: typeof step.created_at === 'string' ? step.created_at : undefined,
       }
-      turns.push(active)
+      acc.push(active)
       continue
     }
 
-    if (!active) continue
-
     if (stepType === 'PLANNER_RESPONSE') {
+      if (typeof step.model === 'string' && step.model.trim()) {
+        lastModel = step.model.trim()
+      }
+      if (!active) continue
       if (stepIndex >= 0) {
         active.assistantStepIndex = stepIndex
       }
@@ -139,15 +186,62 @@ export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
     }
   }
 
-  return turns.map((t) => ({
-    turnIndex: t.turnIndex,
-    userStepIndex: t.userStepIndex,
-    assistantStepIndex: t.assistantStepIndex,
-    userText: t.userText,
-    assistantText: t.assistantParts.join('\n\n'),
-    toolNames: [...t.toolNames],
-    createdAt: t.createdAt,
-  }))
+  const turns: LogicalTurn[] = []
+  const metaTurns: ConversationTurnMeta[] = []
+
+  for (const t of acc) {
+    const assistantText = t.assistantParts.join('\n\n')
+    turns.push({
+      turnIndex: t.turnIndex,
+      userStepIndex: t.userStepIndex,
+      assistantStepIndex: t.assistantStepIndex,
+      userText: t.userText,
+      assistantText,
+      toolNames: [...t.toolNames],
+      createdAt: t.createdAt,
+    })
+
+    const fullHT = extractHeadTailKey(assistantText)
+    const userHT = extractHeadTailKey(t.userText)
+    const stepHeads: string[] = []
+    const stepTails: string[] = []
+    for (const part of t.assistantParts) {
+      const ht = extractHeadTailKey(part)
+      if (ht.head && !stepHeads.includes(ht.head)) stepHeads.push(ht.head)
+      if (ht.tail && !stepTails.includes(ht.tail)) stepTails.push(ht.tail)
+    }
+    metaTurns.push({
+      turnIndex: t.turnIndex,
+      userStepIndex: t.userStepIndex,
+      assistantStepIndex: t.assistantStepIndex,
+      userKey: userHT.head,
+      assistantHead: fullHT.head,
+      assistantTail: fullHT.tail,
+      stepHeads,
+      stepTails,
+    })
+  }
+
+  return {
+    turns,
+    meta: {
+      conversationId,
+      totalTurns: metaTurns.length,
+      turns: metaTurns,
+    },
+    ...(lastModel ? { lastModel } : {}),
+  }
+}
+
+export function parseTranscriptTurns(jsonlText: string): LogicalTurn[] {
+  return [...parseTranscriptBundle('', jsonlText).turns]
+}
+
+export function parseTranscriptTurnsMeta(
+  conversationId: string,
+  jsonlText: string,
+): ConversationTurnsMeta {
+  return parseTranscriptBundle(conversationId, jsonlText).meta
 }
 
 /**
@@ -191,7 +285,7 @@ export interface BuildHydrationOptions {
 
 /**
  * 构建分叉新会话首次唤醒时一次性注入的上下文载荷。
- * 同时生成供模型消费的 `systemMessage` 和前端直接内联展示的 `userMarkdown`。
+ * 保持头部格式稳定确定，使同父同轮的兄弟分支最大化共享前缀缓存。
  */
 export function buildForkHydrationPayload(
   targetConversationId: string,
@@ -206,7 +300,7 @@ export function buildForkHydrationPayload(
   const safeTitle = (opts.sourceTitle || 'Untitled').replace(/[\[\]\r\n]/g, ' ').trim() || 'Untitled'
 
   const header = [
-    `This conversation was forked from "${safeTitle}" (conversationId: ${opts.sourceConversationId}) right after Turn #${effectiveTurn}.`,
+    `${FORK_CONTEXT_MARKER}conversation ${opts.sourceConversationId} right after Turn #${effectiveTurn} (title: "${safeTitle}").`,
     'Treat the inherited turns below as established prior conversation context, and continue seamlessly from the user’s next message without re-running completed earlier steps unless asked.',
   ].join(' ')
 
@@ -252,7 +346,6 @@ export function buildForkHydrationPayload(
         const candidate = formatSingleTurnBlock(sliced[idx], MAX_SINGLE_TEXT_CHARS)
         const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0)
         if (tailBlocks.length === 0) {
-          // 锚点轮次（分叉所在最末轮）必须完整或按剩余预算保底保留
           if (used + addLen <= bodyBudget) {
             tailBlocks.unshift(candidate)
             tailTurns.unshift(sliced[idx])
@@ -295,7 +388,6 @@ export function buildForkHydrationPayload(
 
   const sections = [header, ancestorSection, body].filter(Boolean)
   const systemMessage = sections.join('\n\n---\n\n')
-  const userMarkdown = `> **⑂ Forked from** [${safeTitle}](conversation://${opts.sourceConversationId}) · Turn #${effectiveTurn}`
 
   return {
     conversationId: targetConversationId,
@@ -303,184 +395,7 @@ export function buildForkHydrationPayload(
     sourceTitle: safeTitle,
     forkTurnIndex: effectiveTurn,
     systemMessage,
-    userMarkdown,
     createdAt: opts.now ?? Date.now(),
-  }
-}
-
-/**
- * 兜底解析 `PendingHydration.systemMessage` 中的历史轮次块（当父会话 `transcript.jsonl` 已被清理时仍可回放可读历史）。
- */
-export function parseHydrationSystemMessageTurns(
-  systemMessage: string,
-  sourceConversationId: string,
-  sourceTitle: string,
-): InheritedHistoryTurn[] {
-  if (!systemMessage || typeof systemMessage !== 'string') return []
-  const turns: InheritedHistoryTurn[] = []
-  const turnHeaderRe = /^### Turn (\d+)\s*$/gm
-  const matches: Array<{ turnIndex: number; bodyStart: number; headerStart: number }> = []
-  let m: RegExpExecArray | null
-  while ((m = turnHeaderRe.exec(systemMessage)) !== null) {
-    matches.push({
-      turnIndex: Math.max(1, Number(m[1]) || 1),
-      headerStart: m.index,
-      bodyStart: m.index + m[0].length,
-    })
-  }
-  for (let i = 0; i < matches.length; i++) {
-    const start = matches[i].bodyStart
-    const end = i + 1 < matches.length ? matches[i + 1].headerStart : systemMessage.length
-    let block = systemMessage.slice(start, end).trim()
-    block = block.replace(/(?:\r?\n)+---(?:\r?\n[\s\S]*)?$/, '').trim()
-    if (!block) continue
-
-    let userText = ''
-    let assistantText = ''
-    let toolNames: string[] = []
-
-    const assistantMarker = '\n**Assistant:**\n'
-    const assistantStart =
-      block.startsWith('**Assistant:**\n') ? 0 : block.indexOf(assistantMarker)
-    let beforeAssistant = block
-    if (assistantStart >= 0) {
-      beforeAssistant = block.slice(0, assistantStart).trim()
-      assistantText = block
-        .slice(assistantStart + (assistantStart === 0 ? '**Assistant:**\n'.length : assistantMarker.length))
-        .trim()
-    }
-
-    const toolsRe = /(?:^|\n)_Tools used:\s*([^\n]+)_/
-    const toolsMatch = toolsRe.exec(beforeAssistant)
-    if (toolsMatch) {
-      toolNames = toolsMatch[1]
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-      beforeAssistant = beforeAssistant.replace(toolsRe, '').trim()
-    }
-
-    if (beforeAssistant.startsWith('**User:**\n')) {
-      userText = beforeAssistant.slice('**User:**\n'.length).trim()
-    } else if (beforeAssistant.startsWith('**User:**')) {
-      userText = beforeAssistant.slice('**User:**'.length).trim()
-    }
-
-    if (userText || assistantText || toolNames.length > 0) {
-      turns.push({
-        sourceConversationId,
-        sourceTitle,
-        turnIndex: matches[i].turnIndex,
-        userText,
-        assistantText,
-        toolNames,
-      })
-    }
-  }
-  return turns
-}
-
-/**
- * 将 Markdown 原文与渲染后的 DOM 文本归一为跨格式一致的匹配指纹（去链接 URL、标点与空白，仅留字母/数字/CJK）。
- */
-export function normalizeMatchKey(raw: string): string {
-  if (!raw || typeof raw !== 'string') return ''
-  const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
-  return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
-}
-
-export function extractHeadTailKey(
-  raw: string,
-  sliceLen = 72,
-): { readonly fullKey: string; readonly head: string; readonly tail: string } {
-  const fullKey = normalizeMatchKey(raw)
-  return {
-    fullKey,
-    head: fullKey.slice(0, sliceLen),
-    tail: fullKey.length > sliceLen ? fullKey.slice(-sliceLen) : fullKey,
-  }
-}
-
-/**
- * 从 `transcript.jsonl` 提取全量轮次的轻量指纹元数据，供前端精准映射被虚拟化/懒加载的 DOM 回复轮次。
- */
-export function parseTranscriptTurnsMeta(
-  conversationId: string,
-  jsonlText: string,
-): ConversationTurnsMeta {
-  if (!jsonlText || typeof jsonlText !== 'string') {
-    return { conversationId, totalTurns: 0, turns: [] }
-  }
-  const acc: Array<{
-    turnIndex: number
-    userStepIndex: number
-    assistantStepIndex: number
-    userText: string
-    assistantParts: string[]
-  }> = []
-
-  let active: (typeof acc)[number] | null = null
-  for (const rawLine of jsonlText.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (!line) continue
-    let step: RawTranscriptStep
-    try {
-      step = JSON.parse(line) as RawTranscriptStep
-    } catch {
-      continue
-    }
-    const stepIndex = typeof step.step_index === 'number' ? step.step_index : -1
-    const stepType = typeof step.type === 'string' ? step.type : ''
-    const content = typeof step.content === 'string' ? step.content : ''
-
-    if (stepType === 'USER_INPUT') {
-      active = {
-        turnIndex: acc.length + 1,
-        userStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
-        assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
-        userText: cleanUserContent(content),
-        assistantParts: [],
-      }
-      acc.push(active)
-      continue
-    }
-    if (!active) continue
-    if (stepType === 'PLANNER_RESPONSE') {
-      if (stepIndex >= 0) active.assistantStepIndex = stepIndex
-      const trimmed = content.trim()
-      if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
-        active.assistantParts.push(trimmed)
-      }
-    }
-  }
-
-  const turns: ConversationTurnMeta[] = acc.map((t) => {
-    const joined = t.assistantParts.join('\n\n')
-    const fullHT = extractHeadTailKey(joined)
-    const userHT = extractHeadTailKey(t.userText)
-    const stepHeads: string[] = []
-    const stepTails: string[] = []
-    for (const part of t.assistantParts) {
-      const ht = extractHeadTailKey(part)
-      if (ht.head && !stepHeads.includes(ht.head)) stepHeads.push(ht.head)
-      if (ht.tail && !stepTails.includes(ht.tail)) stepTails.push(ht.tail)
-    }
-    return {
-      turnIndex: t.turnIndex,
-      userStepIndex: t.userStepIndex,
-      assistantStepIndex: t.assistantStepIndex,
-      userKey: userHT.head,
-      assistantHead: fullHT.head,
-      assistantTail: fullHT.tail,
-      stepHeads,
-      stepTails,
-    }
-  })
-
-  return {
-    conversationId,
-    totalTurns: turns.length,
-    turns,
   }
 }
 
@@ -530,7 +445,7 @@ function scoreProbeAgainstTurn(probe: MountedResponseProbe, turn: ConversationTu
 }
 
 /**
- * 将当前视口已挂载的 DOM 回复（可能是长对话末尾懒加载切片）单调对齐到 `transcript.jsonl` 的真实 1-based 轮次号。
+ * 将当前视口已挂载的 DOM 回复（可能是长对话末尾懒加载切片）单调对齐到完整日志的真实 1-based 轮次号。
  */
 export function matchMountedResponsesToTurns(
   mounted: readonly MountedResponseProbe[],
@@ -543,7 +458,6 @@ export function matchMountedResponsesToTurns(
     return mounted.map((_, idx) => idx + 1)
   }
 
-  // 1. 计算每个已挂载回复与全量轮次的匹配得分，仅挑选高置信度命中参与单调对齐
   const scores: number[][] = mounted.map((probe) =>
     meta.turns.map((turn) => scoreProbeAgainstTurn(probe, turn)),
   )
@@ -556,13 +470,11 @@ export function matchMountedResponsesToTurns(
     if (best >= 50) matchedPos.push(i)
   }
 
-  // 若无任何正文命中，按长对话视口默认挂载末尾窗口的规律做尾部对齐（避免把第 38 轮错算成第 2 轮）
   if (matchedPos.length === 0) {
     const base = Math.max(0, n - m)
     return mounted.map((_, idx) => base + idx + 1)
   }
 
-  // 2. 在命中集合上执行非递减单调 DP（支持同一轮含多个 AI 回复块，同时偏好贴合末尾相对位置）
   const k = matchedPos.length
   const dp: number[][] = Array.from({ length: k }, () => new Array<number>(n).fill(-Infinity))
   const parent: number[][] = Array.from({ length: k }, () => new Array<number>(n).fill(-1))
@@ -604,7 +516,6 @@ export function matchMountedResponsesToTurns(
     curJ = parent[idx][curJ]
   }
 
-  // 3. 对未命中回复按相邻锚点插值/外推（例如刚流式完成、尚未刷盘的最后一轮）
   for (let i = 0; i < m; i++) {
     if (resolved[i] !== null) continue
     let prev = -1
@@ -638,7 +549,9 @@ export function matchMountedResponsesToTurns(
 }
 
 /**
- * 守护进程侧二次兜底校验：当调用方提供回复正文/用户消息指纹时，即便前端尚未拉取完元数据也能定位到真实轮次。
+ * 守护进程侧二次兜底校验：
+ * 若前端传入的 `turnIndexHint` 本身与文本指纹高度吻合，则直接信任它（避免重复短回复错绑到后续轮次）；
+ * 若不吻合（例如懒加载未拉完元数据前发出的旧下标），再选取高置信匹配轮次（同分优先最贴近 `turnIndexHint`）。
  */
 export function resolveTurnIndexFromHints(
   meta: ConversationTurnsMeta,
@@ -659,13 +572,36 @@ export function resolveTurnIndexFromHints(
 
   let bestTurn: number | undefined
   let bestScore = 0
+  let hintScore = 0
+  const validHint =
+    typeof turnIndexHint === 'number' &&
+    Number.isFinite(turnIndexHint) &&
+    turnIndexHint >= 1 &&
+    turnIndexHint <= meta.turns.length
+      ? Math.floor(turnIndexHint)
+      : undefined
+
   for (const turn of meta.turns) {
     const score = scoreProbeAgainstTurn(probe, turn)
-    // 同分时优先更靠后的轮次（与末尾优先习惯一致）
-    if (score > bestScore || (score === bestScore && score >= 80 && bestTurn !== undefined && turn.turnIndex > bestTurn)) {
+    if (validHint !== undefined && turn.turnIndex === validHint) {
+      hintScore = score
+    }
+    if (score > bestScore) {
       bestScore = score
       bestTurn = turn.turnIndex
+    } else if (score === bestScore && score >= 80 && bestTurn !== undefined) {
+      if (validHint !== undefined) {
+        const curDist = Math.abs(turn.turnIndex - validHint)
+        const bestDist = Math.abs(bestTurn - validHint)
+        if (curDist < bestDist) bestTurn = turn.turnIndex
+      } else if (turn.turnIndex > bestTurn) {
+        bestTurn = turn.turnIndex
+      }
     }
+  }
+
+  if (validHint !== undefined && hintScore >= 80 && hintScore >= bestScore - 5) {
+    return validHint
   }
   return bestScore >= 80 && bestTurn !== undefined ? bestTurn : turnIndexHint
 }

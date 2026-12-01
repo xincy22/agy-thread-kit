@@ -3,19 +3,16 @@ import path from 'node:path'
 import {
   buildForkHydrationPayload,
   extractInheritedForkContext,
-  parseHydrationSystemMessageTurns,
-  parseTranscriptTurns,
-  parseTranscriptTurnsMeta,
+  parseTranscriptBundle,
   resolveTurnIndexFromHints,
   sliceTurnsUpTo,
+  type ParsedTranscriptData,
 } from '../core/transcript.ts'
-import type {
-  ClientStateSnapshot,
-  ConversationTurnsMeta,
-  InheritedHistoryPayload,
-  InheritedHistoryTurn,
-  LineageEdge,
-  LogicalTurn,
+import {
+  isSafeConversationId,
+  type ClientStateSnapshot,
+  type ConversationTurnsMeta,
+  type LineageEdge,
 } from '../core/types.ts'
 import {
   ConversationServiceError,
@@ -49,23 +46,30 @@ export interface ArchiveBranchesResult {
   readonly state: ClientStateSnapshot
 }
 
-interface ParsedTranscriptBundle {
+interface CachedTranscriptBundle extends ParsedTranscriptData {
   readonly sig: string
   readonly raw: string
-  readonly turns: readonly LogicalTurn[]
-  readonly meta: ConversationTurnsMeta
 }
 
 const TRANSCRIPT_CACHE_MAX = 16
+const TITLE_CACHE_MAX = 200
+const PRUNE_CONCURRENCY = 4
 
 function resolveTranscriptFile(
   appDataDirs: readonly string[],
   conversationId: string,
 ): { filePath: string; sig: string } | null {
+  if (!isSafeConversationId(conversationId)) return null
+  const safeId = conversationId.trim()
   // 优先读取完整无截断的 transcript_full.jsonl，不存在时再回退到紧凑版 transcript.jsonl
   const fileNames = ['transcript_full.jsonl', 'transcript.jsonl']
   for (const baseDir of appDataDirs) {
-    const logsDir = path.join(baseDir, 'brain', conversationId, '.system_generated', 'logs')
+    const brainRoot = path.resolve(baseDir, 'brain')
+    const logsDir = path.resolve(brainRoot, safeId, '.system_generated', 'logs')
+    const relLogs = path.relative(brainRoot, logsDir)
+    if (!relLogs || relLogs.startsWith('..') || path.isAbsolute(relLogs)) {
+      continue
+    }
     for (const fileName of fileNames) {
       const candidate = path.join(logsDir, fileName)
       try {
@@ -96,6 +100,34 @@ function buildDefaultBranchTitle(
   return isZh ? `${stripped} · 分支 ${siblingOrdinal}` : `${stripped} (${siblingOrdinal})`
 }
 
+function parseForkTagsFromRecord(record: ConversationRecord): LineageEdge | null {
+  if (!isSafeConversationId(record.id)) return null
+  const allTags = [
+    ...(record.metadata?.tags ?? []),
+    ...(record.annotations?.tags ?? []),
+  ]
+  if (!allTags.includes('thread-kit:fork')) return null
+  let parentId = ''
+  let forkTurnIndex = 1
+  for (const tag of allTags) {
+    if (tag.startsWith('fork-parent:')) {
+      const candidate = tag.slice('fork-parent:'.length).trim()
+      if (isSafeConversationId(candidate)) parentId = candidate
+    } else if (tag.startsWith('fork-turn:')) {
+      const num = Number(tag.slice('fork-turn:'.length).trim())
+      if (Number.isFinite(num) && num >= 1) forkTurnIndex = Math.floor(num)
+    }
+  }
+  if (!parentId || parentId === record.id) return null
+  const createdMs = record.metadata?.createTime ? Date.parse(record.metadata.createTime) : NaN
+  return {
+    childId: record.id.trim(),
+    parentId,
+    forkTurnIndex,
+    createdAt: Number.isFinite(createdMs) && createdMs > 0 ? createdMs : Date.now(),
+  }
+}
+
 /**
  * 对话分叉与分支管理编排服务（纯业务逻辑，不绑定 CDP 传输层）。
  */
@@ -104,7 +136,7 @@ export class ForkService {
   private readonly api: ConversationServiceClient
   private readonly appDataDirs: readonly string[]
   private readonly titleCache = new Map<string, string>()
-  private readonly transcriptCache = new Map<string, ParsedTranscriptBundle>()
+  private readonly transcriptCache = new Map<string, CachedTranscriptBundle>()
 
   constructor(options: {
     store: ThreadKitStore
@@ -114,11 +146,32 @@ export class ForkService {
   }) {
     this.store = options.store
     this.api = options.api
-    const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir]
+    const rawDirs =
+      options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir]
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))]
   }
 
-  private loadTranscriptBundle(conversationId: string): ParsedTranscriptBundle {
+  private setCachedTitle(conversationId: string, title: string): void {
+    const clean = title.trim()
+    if (!clean || clean === 'Untitled') return
+    if (this.titleCache.has(conversationId)) {
+      this.titleCache.delete(conversationId)
+    } else if (this.titleCache.size >= TITLE_CACHE_MAX) {
+      const oldest = this.titleCache.keys().next().value
+      if (oldest) this.titleCache.delete(oldest)
+    }
+    this.titleCache.set(conversationId, clean)
+  }
+
+  private loadTranscriptBundle(conversationId: string): CachedTranscriptBundle {
+    if (!isSafeConversationId(conversationId)) {
+      return {
+        sig: '',
+        raw: '',
+        turns: [],
+        meta: { conversationId: '', totalTurns: 0, turns: [] },
+      }
+    }
     const found = resolveTranscriptFile(this.appDataDirs, conversationId)
     if (!found) {
       this.transcriptCache.delete(conversationId)
@@ -131,6 +184,9 @@ export class ForkService {
     }
     const cached = this.transcriptCache.get(conversationId)
     if (cached && cached.sig === found.sig) {
+      // LRU：命中刷新顺序
+      this.transcriptCache.delete(conversationId)
+      this.transcriptCache.set(conversationId, cached)
       return cached
     }
     let raw = ''
@@ -139,11 +195,11 @@ export class ForkService {
     } catch {
       raw = ''
     }
-    const bundle: ParsedTranscriptBundle = {
+    const parsed = parseTranscriptBundle(conversationId, raw)
+    const bundle: CachedTranscriptBundle = {
       sig: found.sig,
       raw,
-      turns: parseTranscriptTurns(raw),
-      meta: parseTranscriptTurnsMeta(conversationId, raw),
+      ...parsed,
     }
     if (this.transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
       const oldest = this.transcriptCache.keys().next().value
@@ -156,17 +212,17 @@ export class ForkService {
   private async resolveConversationTitle(conversationId: string, hint?: string): Promise<string> {
     const cleanHint = hint?.trim()
     if (cleanHint && cleanHint !== 'Untitled') {
-      this.titleCache.set(conversationId, cleanHint)
+      this.setCachedTitle(conversationId, cleanHint)
       return cleanHint
     }
     const cached = this.titleCache.get(conversationId)
     if (cached) return cached
-    if (this.api.isConfigured()) {
+    if (this.api.isConfigured() && isSafeConversationId(conversationId)) {
       try {
         const record = await this.api.getConversation(conversationId)
         const resolved = record?.annotations?.title?.trim() || record?.state?.summary?.trim()
         if (resolved) {
-          this.titleCache.set(conversationId, resolved)
+          this.setCachedTitle(conversationId, resolved)
           return resolved
         }
       } catch {
@@ -176,12 +232,12 @@ export class ForkService {
     return cleanHint || 'Untitled'
   }
 
-  private resolveInheritedContext(
+  private async resolveInheritedContext(
     sourceId: string,
     rawTranscript: string,
     depth = 0,
     visited: Set<string> = new Set(),
-  ): string | undefined {
+  ): Promise<string | undefined> {
     if (depth > 3 || visited.has(sourceId)) return undefined
     visited.add(sourceId)
 
@@ -191,31 +247,37 @@ export class ForkService {
       return pending.systemMessage.trim()
     }
 
-    // 2. 若源子分支已运行过，优先从其 transcript.jsonl 提取已注入的祖先分叉上下文
+    // 2. 若源子分支已运行过，优先从其日志提取已注入的祖先分叉上下文（兼容宿主 hook 包装前缀）
     const fromTranscript = extractInheritedForkContext(rawTranscript)
     if (fromTranscript) return fromTranscript
 
-    // 3. 兜底：若血缘表中存在父会话，回溯重建父会话截断至分叉轮次的上下文
+    // 3. 兜底：若血缘表中存在父会话，回溯重建父会话截断至分叉轮次的上下文（使用真实父标题而非 UUID）
     const edge = this.store.getState().lineage[sourceId]
     if (!edge?.parentId || visited.has(edge.parentId)) return undefined
     const parentBundle = this.loadTranscriptBundle(edge.parentId)
-    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentBundle.raw, depth + 1, visited)
+    const grandparentCtx = await this.resolveInheritedContext(
+      edge.parentId,
+      parentBundle.raw,
+      depth + 1,
+      visited,
+    )
     if (parentBundle.turns.length === 0 && !grandparentCtx) return undefined
+    const parentTitle = await this.resolveConversationTitle(edge.parentId)
     const reconstructed = buildForkHydrationPayload(sourceId, {
       sourceConversationId: edge.parentId,
-      sourceTitle: edge.parentId,
+      sourceTitle: parentTitle,
       turns: parentBundle.turns,
       forkTurnIndex: edge.forkTurnIndex,
       inheritedContext: grandparentCtx,
-      maxChars: 12_000,
+      maxChars: 24_000,
     })
     return reconstructed.systemMessage
   }
 
   public async forkAtTurn(params: ForkAtTurnParams): Promise<ForkAtTurnResult> {
     const sourceId = params.sourceConversationId?.trim()
-    if (!sourceId) {
-      throw new Error('sourceConversationId is required')
+    if (!isSafeConversationId(sourceId)) {
+      throw new Error('Valid sourceConversationId is required')
     }
 
     let sourceRecord: ConversationRecord | null = null
@@ -237,6 +299,7 @@ export class ForkService {
         ? sourceRecord.metadata.environmentId.trim()
         : undefined
 
+    // 先在 CreateConversation 之前完成全部日志解析、轮次校验与祖先上下文准备，消除 SessionStart 写入竞态窗口
     const sourceBundle = this.loadTranscriptBundle(sourceId)
     const turns = sourceBundle.turns
     const resolvedTurnHint = resolveTurnIndexFromHints(
@@ -246,7 +309,7 @@ export class ForkService {
       params.responseTailHint,
       params.userHint,
     )
-    const inheritedContext = this.resolveInheritedContext(sourceId, sourceBundle.raw)
+    const inheritedContext = await this.resolveInheritedContext(sourceId, sourceBundle.raw)
     const sliced = sliceTurnsUpTo(turns, resolvedTurnHint)
     const effectiveTurn =
       sliced.length > 0
@@ -260,13 +323,16 @@ export class ForkService {
       ? params.customTitle.trim().slice(0, 120)
       : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language)
 
+    // 透传父会话最近使用的 model，避免新分支默认回落 flash 引发模型缓存池错配与 USER_SETTINGS_CHANGE 污染
     const created = await this.api.createConversation({
       projectId,
       environmentId,
       title,
+      ...(sourceBundle.lastModel ? { model: sourceBundle.lastModel } : {}),
       tags: ['thread-kit:fork', `fork-parent:${sourceId}`, `fork-turn:${effectiveTurn}`],
     })
 
+    // CreateConversation 返回后零 await 间隔立刻同步落盘 pending-hydration 与血缘，避免 SessionStart 扑空
     const hydration = buildForkHydrationPayload(created.id, {
       sourceConversationId: sourceId,
       sourceTitle,
@@ -274,38 +340,7 @@ export class ForkService {
       forkTurnIndex: effectiveTurn,
       inheritedContext,
     })
-
-    this.titleCache.set(sourceId, sourceTitle)
-    this.titleCache.set(created.id, title)
-
-    // 同步落盘一份结构化继承历史快照，确保即便父会话后续被删除，子分支仍能完整展示历史对话
-    const ancestorHistory = await this.getInheritedHistory(sourceId).catch(() => null)
-    const snapshotTurns: InheritedHistoryTurn[] = [
-      ...(ancestorHistory?.turns ?? []),
-      ...sliced.map((t) => ({
-        sourceConversationId: sourceId,
-        sourceTitle,
-        turnIndex: t.turnIndex,
-        userText: t.userText,
-        assistantText: t.assistantText,
-        toolNames: [...t.toolNames],
-        ...(t.createdAt ? { createdAt: t.createdAt } : {}),
-      })),
-    ]
-
     this.store.writePendingHydration(hydration)
-    try {
-      this.store.writeHistorySnapshot({
-        conversationId: created.id,
-        parentId: sourceId,
-        parentTitle: sourceTitle,
-        forkTurnIndex: effectiveTurn,
-        hydrated: false,
-        turns: snapshotTurns,
-      })
-    } catch {
-      // 快照写入失败不影响核心分叉流程
-    }
     this.store.recordLineage({
       childId: created.id,
       parentId: sourceId,
@@ -314,6 +349,9 @@ export class ForkService {
       ordinal,
       createdAt: Date.now(),
     })
+
+    this.setCachedTitle(sourceId, sourceTitle)
+    this.setCachedTitle(created.id, title)
 
     return {
       conversationId: created.id,
@@ -330,110 +368,29 @@ export class ForkService {
    */
   public getConversationTurnsMeta(conversationId: string): ConversationTurnsMeta {
     const cid = conversationId?.trim()
-    if (!cid) return { conversationId: '', totalTurns: 0, turns: [] }
+    if (!isSafeConversationId(cid)) {
+      return { conversationId: '', totalTurns: 0, turns: [] }
+    }
     return this.loadTranscriptBundle(cid).meta
-  }
-
-  /**
-   * 按祖先链从根到父的时间顺序收集某条分支继承的历史对话轮次，供对话区可视化回放。
-   */
-  public async getInheritedHistory(conversationId: string): Promise<InheritedHistoryPayload | null> {
-    const cid = conversationId?.trim()
-    if (!cid) return null
-    const state = this.store.getState()
-    if (state.detachedIds.includes(cid)) return null
-    const directEdge = state.lineage[cid]
-    if (!directEdge) return null
-
-    // 向上回溯祖先链（防环、最多 8 层），反转为从根到当前分支的顺序
-    const chain: LineageEdge[] = []
-    const visited = new Set<string>([cid])
-    let cursor: LineageEdge | undefined = directEdge
-    while (cursor && chain.length < 8) {
-      chain.push(cursor)
-      if (visited.has(cursor.parentId)) break
-      visited.add(cursor.parentId)
-      if (state.detachedIds.includes(cursor.parentId)) break
-      cursor = state.lineage[cursor.parentId]
-    }
-    chain.reverse()
-
-    const pendingDirect = this.store.readPendingHydration(cid)
-    const directSnapshot = this.store.readHistorySnapshot(cid)
-    const hydrated = this.store.isHydrated(cid) || !pendingDirect
-
-    const collected: InheritedHistoryTurn[] = []
-    let directParentTitle = 'Untitled'
-
-    for (const edge of chain) {
-      const edgePending =
-        edge.childId === cid ? pendingDirect : this.store.readPendingHydration(edge.childId)
-      const edgeSnapshot =
-        edge.childId === cid ? directSnapshot : this.store.readHistorySnapshot(edge.childId)
-      const titleHint =
-        edgePending?.sourceTitle ||
-        (edgeSnapshot?.parentId === edge.parentId ? edgeSnapshot.parentTitle : undefined)
-      const segTitle = await this.resolveConversationTitle(edge.parentId, titleHint)
-      if (edge.childId === cid) {
-        directParentTitle = segTitle
-      }
-
-      const segBundle = this.loadTranscriptBundle(edge.parentId)
-      const sliced = sliceTurnsUpTo(segBundle.turns, edge.forkTurnIndex)
-
-      if (sliced.length > 0) {
-        for (const t of sliced) {
-          collected.push({
-            sourceConversationId: edge.parentId,
-            sourceTitle: segTitle,
-            turnIndex: t.turnIndex,
-            userText: t.userText,
-            assistantText: t.assistantText,
-            toolNames: [...t.toolNames],
-            ...(t.createdAt ? { createdAt: t.createdAt } : {}),
-          })
-        }
-        continue
-      }
-
-      // 父会话 transcript 缺失（例如父会话已删除或尚未落盘）时，回退至本地快照或待注入载荷
-      const snapMatched = (edgeSnapshot?.turns ?? []).filter(
-        (t) => t.sourceConversationId === edge.parentId,
-      )
-      if (snapMatched.length > 0) {
-        collected.push(...snapMatched)
-      } else if (collected.length === 0 && edgePending?.systemMessage) {
-        collected.push(
-          ...parseHydrationSystemMessageTurns(edgePending.systemMessage, edge.parentId, segTitle),
-        )
-      }
-    }
-
-    const finalTurns =
-      collected.length > 0 ? collected : [...(directSnapshot?.turns ?? [])]
-
-    return {
-      conversationId: cid,
-      parentId: directEdge.parentId,
-      parentTitle: directParentTitle,
-      forkTurnIndex: directEdge.forkTurnIndex,
-      hydrated,
-      turns: finalTurns,
-    }
   }
 
   public async renameConversation(conversationId: string, title: string): Promise<ClientStateSnapshot> {
     const cleanId = conversationId?.trim()
     const cleanTitle = title?.trim()
-    if (!cleanId || !cleanTitle) {
-      throw new Error('conversationId and non-empty title are required')
+    if (!isSafeConversationId(cleanId) || !cleanTitle) {
+      throw new Error('Valid conversationId and non-empty title are required')
     }
-    await this.api.updateConversation(cleanId, { title: cleanTitle.slice(0, 120) })
+    const finalTitle = cleanTitle.slice(0, 120)
+    await this.api.updateConversation(cleanId, { title: finalTitle })
+    this.setCachedTitle(cleanId, finalTitle)
     return this.store.getClientState()
   }
 
   public detachBranch(conversationId: string): ClientStateSnapshot {
-    this.store.detachConversation(conversationId)
+    if (!isSafeConversationId(conversationId)) {
+      throw new Error('Valid conversationId is required')
+    }
+    this.store.detachConversation(conversationId.trim())
     return this.store.getClientState()
   }
 
@@ -446,7 +403,7 @@ export class ForkService {
     const seen = new Set<string>()
     for (const rawId of conversationIds) {
       const id = rawId?.trim()
-      if (!id || seen.has(id)) continue
+      if (!isSafeConversationId(id) || seen.has(id)) continue
       seen.add(id)
       try {
         if (mode === 'delete') {
@@ -456,7 +413,6 @@ export class ForkService {
         }
         processedIds.push(id)
       } catch (err: unknown) {
-        // 删除目标若已 404 不存在，仍按已清理处理以便移除本地幽灵血缘
         if (mode === 'delete' && err instanceof ConversationServiceError && err.status === 404) {
           processedIds.push(id)
         } else {
@@ -464,8 +420,13 @@ export class ForkService {
         }
       }
     }
-    if (processedIds.length > 0) {
+    // 仅永久删除时清理血缘与书签；归档时保留本地血缘/书签，用户日后在宿主中取消归档可完整恢复分支层级
+    if (mode === 'delete' && processedIds.length > 0) {
       this.store.removeConversations(processedIds)
+      for (const id of processedIds) {
+        this.titleCache.delete(id)
+        this.transcriptCache.delete(id)
+      }
     }
     return {
       processedIds,
@@ -475,24 +436,67 @@ export class ForkService {
   }
 
   /**
-   * 通过官方 GetConversation 核验本地跟踪的会话 ID，仅对明确返回 HTTP 404 的已删会话清理幽灵状态。
+   * 复用官方 `ConversationService.ListConversations(tags: ['thread-kit:fork'])` 自动回读并补全缺失的父子血缘边，
+   * 使宿主自身元数据成为血缘权威源（即便清理本地 `state.json` 也能自动自愈分支树）。
+   */
+  public async syncLineageFromHost(): Promise<number> {
+    if (!this.api.isConfigured()) return 0
+    const discovered: LineageEdge[] = []
+    let pageToken: string | undefined
+    for (let page = 0; page < 5; page++) {
+      const res = await this.api.listConversationsPage({
+        tags: ['thread-kit:fork'],
+        pageSize: 100,
+        includeArchived: false,
+        pageToken,
+      })
+      for (const rec of res.conversations) {
+        const edge = parseForkTagsFromRecord(rec)
+        if (edge) discovered.push(edge)
+        const title = rec.annotations?.title?.trim() || rec.state?.summary?.trim()
+        if (title) this.setCachedTitle(rec.id, title)
+      }
+      if (!res.nextPageToken) break
+      pageToken = res.nextPageToken
+    }
+    return this.store.reconcileHostLineage(discovered)
+  }
+
+  /**
+   * 通过官方 GetConversation 核验本地跟踪的会话 ID（受控并发，不阻塞主循环），仅对明确返回 HTTP 404 的已删会话清理幽灵状态。
    */
   public async pruneDeletedConversations(): Promise<string[]> {
     if (!this.api.isConfigured()) return []
-    const tracked = this.store.getTrackedConversationIds()
+    const tracked = this.store.getTrackedConversationIds().filter((id) => isSafeConversationId(id))
     if (tracked.length === 0) return []
     const missingIds: string[] = []
-    for (const id of tracked) {
-      try {
-        await this.api.getConversation(id)
-      } catch (err: unknown) {
-        if (err instanceof ConversationServiceError && err.status === 404) {
-          missingIds.push(id)
+    let cursor = 0
+
+    const worker = async (): Promise<void> => {
+      while (cursor < tracked.length) {
+        const id = tracked[cursor++]
+        try {
+          await this.api.getConversation(id)
+        } catch (err: unknown) {
+          if (err instanceof ConversationServiceError && err.status === 404) {
+            missingIds.push(id)
+          }
         }
       }
     }
+
+    const workers = Array.from(
+      { length: Math.min(PRUNE_CONCURRENCY, tracked.length) },
+      () => worker(),
+    )
+    await Promise.all(workers)
+
     if (missingIds.length > 0) {
       this.store.removeConversations(missingIds)
+      for (const id of missingIds) {
+        this.titleCache.delete(id)
+        this.transcriptCache.delete(id)
+      }
     }
     return missingIds
   }
