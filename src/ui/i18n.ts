@@ -55,6 +55,8 @@ export interface UiStrings {
   readonly historyDivider: (parentTitle: string, turn: number) => string
   readonly historySegmentFrom: (title: string) => string
   readonly historyToolsUsed: (count: number, preview: string) => string
+  readonly historyLoadEarlier: string
+  readonly historyLoadAll: string
   readonly historyEmptyNotice: string
   readonly copyCode: string
   readonly copiedCode: string
@@ -64,11 +66,11 @@ export interface UiStrings {
 
 const ZH_STRINGS: UiStrings = {
   forkBtn: '分叉',
-  forkTip: (turn) => `从第 ${turn} 轮创建分支`,
+  forkTip: () => '从此处创建分支',
   forkTipSub: '+ 点击自定义名称',
-  forkTrackHint: (turn) => (turn <= 1 ? '继承第 1 轮 · 在此分叉' : `继承 1–${turn} 轮 · 在此分叉`),
+  forkTrackHint: () => '保留此前上下文 · 在此分叉',
   forking: '正在分叉...',
-  forkSuccess: (title, turn) => `已从第 ${turn} 轮分叉出「${title}」`,
+  forkSuccess: (title) => `已创建分支「${title}」`,
   forkFailed: (err) => `分叉失败：${err}`,
   customForkTitle: '创建分支（自定义名称）',
   customForkPlaceholder: '输入新分支名称...',
@@ -112,14 +114,16 @@ const ZH_STRINGS: UiStrings = {
   deleteFailed: (err) => `删除分支失败：${err}`,
   expandAll: '展开全部分支',
   collapseAll: '收起全部分支',
-  historyBanner: (parentTitle, count) => `继承自「${parentTitle}」· ${count} 轮历史对话`,
+  historyBanner: (parentTitle) => `继承自「${parentTitle}」的历史对话`,
   historyPendingHint: '首条消息自动注入上下文',
   historyOpenSource: '原对话',
   historyCollapse: '收起历史',
   historyExpand: '展开历史',
-  historyDivider: (parentTitle, turn) => `从「${parentTitle}」第 ${turn} 轮分叉 · 以下为本分支新对话`,
+  historyDivider: (parentTitle) => `分叉自「${parentTitle}」· 以下为本分支新对话`,
   historySegmentFrom: (title) => `继承自「${title}」`,
   historyToolsUsed: (count, preview) => `调用了 ${count} 个工具：${preview}`,
+  historyLoadEarlier: '向上滚动或点击加载更早历史',
+  historyLoadAll: '全部加载',
   historyEmptyNotice: '暂无可回放的历史轮次，发送消息即可在本分支继续对话。',
   copyCode: '复制',
   copiedCode: '已复制',
@@ -129,11 +133,11 @@ const ZH_STRINGS: UiStrings = {
 
 const EN_STRINGS: UiStrings = {
   forkBtn: 'Fork',
-  forkTip: (turn) => `Fork from Turn #${turn}`,
+  forkTip: () => 'Fork branch from here',
   forkTipSub: '+ Click to name branch',
-  forkTrackHint: (turn) => (turn <= 1 ? 'Keep #1 · Split here' : `Keep #1–${turn} · Split here`),
+  forkTrackHint: () => 'Keep prior context · Fork here',
   forking: 'Forking...',
-  forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
+  forkSuccess: (title) => `Forked branch "${title}"`,
   forkFailed: (err) => `Fork failed: ${err}`,
   customForkTitle: 'Fork Branch (Custom Title)',
   customForkPlaceholder: 'Enter branch title...',
@@ -177,14 +181,16 @@ const EN_STRINGS: UiStrings = {
   deleteFailed: (err) => `Failed to delete branch: ${err}`,
   expandAll: 'Expand all branches',
   collapseAll: 'Collapse all branches',
-  historyBanner: (parentTitle, count) => `Inherited from "${parentTitle}" · ${count} prior turn${count > 1 ? 's' : ''}`,
+  historyBanner: (parentTitle) => `Inherited history from "${parentTitle}"`,
   historyPendingHint: 'Context injects on first message',
   historyOpenSource: 'Source',
   historyCollapse: 'Collapse',
   historyExpand: 'Expand',
-  historyDivider: (parentTitle, turn) => `Forked from "${parentTitle}" Turn #${turn} · New branch messages below`,
+  historyDivider: (parentTitle) => `Forked from "${parentTitle}" · New branch messages below`,
   historySegmentFrom: (title) => `From "${title}"`,
   historyToolsUsed: (count, preview) => `Used ${count} tool${count > 1 ? 's' : ''}: ${preview}`,
+  historyLoadEarlier: 'Scroll up or click to load earlier history',
+  historyLoadAll: 'Load all',
   historyEmptyNotice: 'No prior transcript turns available to preview; send a message to continue in this branch.',
   copyCode: 'Copy',
   copiedCode: 'Copied',

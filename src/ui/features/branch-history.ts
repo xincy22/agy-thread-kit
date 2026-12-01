@@ -14,6 +14,10 @@ import type { FeatureModule, UiContext } from './types.ts'
 const HISTORY_ROOT_CLASS = 'atk-branch-history'
 const FALLBACK_SCROLLER_CLASS = 'atk-branch-history-scroller'
 const RETRY_COOLDOWN_MS = 5000
+const INITIAL_VISIBLE_TURNS = 4
+const LOAD_MORE_BATCH = 6
+const SCROLL_TOP_TRIGGER_PX = 180
+const SCROLL_LOAD_COOLDOWN_MS = 140
 
 interface MountTarget {
   readonly host: HTMLElement
@@ -22,12 +26,33 @@ interface MountTarget {
   readonly isFallbackScroller: boolean
 }
 
+interface PendingScrollAnchor {
+  readonly scrollEl: HTMLElement
+  readonly prevHeight: number
+  readonly prevTop: number
+}
+
 const historyCache = new Map<string, InheritedHistoryPayload | null>()
 const inFlightKeys = new Set<string>()
 const failedUntil = new Map<string, number>()
 const collapsedState = new Map<string, boolean>()
+const visibleCountMap = new Map<string, number>()
 const autoScrolledIds = new Set<string>()
 let lastActiveConvId: string | null = null
+let pendingAnchor: PendingScrollAnchor | null = null
+let activeScrollCleanup: (() => void) | null = null
+let boundScrollTarget: HTMLElement | null = null
+let boundScrollConvId: string | null = null
+let lastLoadTriggerAt = 0
+
+function detachScrollLoader(): void {
+  if (activeScrollCleanup) {
+    activeScrollCleanup()
+    activeScrollCleanup = null
+  }
+  boundScrollTarget = null
+  boundScrollConvId = null
+}
 
 function findRealScrollViewport(convView: HTMLElement): HTMLElement | null {
   const primaryMatches = Array.from(
@@ -55,10 +80,8 @@ function findRealScrollViewport(convView: HTMLElement): HTMLElement | null {
 function resolveMountTarget(doc: Document, convView: HTMLElement): MountTarget {
   const vp = findRealScrollViewport(convView)
   if (vp) {
-    // 清理可能残留的空会话降级滚动容器
     findDirectChildByClass(convView, FALLBACK_SCROLLER_CLASS)?.remove()
 
-    // 若视口下有 Antigravity 的居中消息列（div.mx-auto），优先挂在其顶部以自动对齐原生列宽与边距
     for (let i = 0; i < vp.children.length; i++) {
       const child = vp.children[i]
       if (!isHtmlElement(child) || isOwnedElement(child)) continue
@@ -80,7 +103,6 @@ function resolveMountTarget(doc: Document, convView: HTMLElement): MountTarget {
     }
   }
 
-  // 极端空会话兜底：尚未挂载 autoscroll-viewport 时，在顶栏下方提供独立滚动区
   let scroller = findDirectChildByClass(convView, FALLBACK_SCROLLER_CLASS)
   if (!scroller) {
     scroller = markOwned(doc.createElement('div'))
@@ -101,6 +123,7 @@ function resolveMountTarget(doc: Document, convView: HTMLElement): MountTarget {
 }
 
 function clearHistoryFromView(convView: Element): void {
+  detachScrollLoader()
   for (const el of convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
     el.remove()
   }
@@ -132,24 +155,138 @@ function resolveDisplayParentTitle(
   return strings.untitled
 }
 
+function requestLoadMore(
+  ctx: UiContext,
+  convId: string,
+  totalTurns: number,
+  scrollEl: HTMLElement,
+  loadAll: boolean,
+): boolean {
+  const current = visibleCountMap.get(convId) ?? Math.min(totalTurns, INITIAL_VISIBLE_TURNS)
+  if (current >= totalTurns) return false
+
+  const nextCount = loadAll ? totalTurns : Math.min(totalTurns, current + LOAD_MORE_BATCH)
+  if (nextCount <= current) return false
+
+  visibleCountMap.set(convId, nextCount)
+  pendingAnchor = {
+    scrollEl,
+    prevHeight: scrollEl.scrollHeight,
+    prevTop: scrollEl.scrollTop,
+  }
+  // 立即同步渲染以便同帧锚定滚动位置，避免向上加载时画面跳动
+  branchHistoryFeature.sync(ctx)
+  return true
+}
+
+function bindScrollUpLoader(
+  ctx: UiContext,
+  convId: string,
+  totalTurns: number,
+  scrollEl: HTMLElement,
+  hasMore: boolean,
+): void {
+  if (!hasMore) {
+    if (boundScrollConvId === convId) {
+      detachScrollLoader()
+    }
+    return
+  }
+  if (boundScrollTarget === scrollEl && boundScrollConvId === convId) return
+
+  detachScrollLoader()
+  boundScrollTarget = scrollEl
+  boundScrollConvId = convId
+
+  let lastTop = scrollEl.scrollTop
+  const tryLoad = (): void => {
+    const now = Date.now()
+    if (now - lastLoadTriggerAt < SCROLL_LOAD_COOLDOWN_MS) return
+    if (collapsedState.get(convId)) return
+    lastLoadTriggerAt = now
+    requestLoadMore(ctx, convId, totalTurns, scrollEl, false)
+  }
+
+  const onScroll = (): void => {
+    const curTop = scrollEl.scrollTop
+    const scrollingUp = curTop < lastTop
+    lastTop = curTop
+    if (scrollingUp && curTop <= SCROLL_TOP_TRIGGER_PX) {
+      tryLoad()
+    }
+  }
+
+  const onWheel = (evt: WheelEvent): void => {
+    if (evt.deltaY < 0 && scrollEl.scrollTop <= SCROLL_TOP_TRIGGER_PX) {
+      tryLoad()
+    }
+  }
+
+  scrollEl.addEventListener('scroll', onScroll, { passive: true })
+  scrollEl.addEventListener('wheel', onWheel, { passive: true })
+  activeScrollCleanup = () => {
+    scrollEl.removeEventListener('scroll', onScroll)
+    scrollEl.removeEventListener('wheel', onWheel)
+  }
+}
+
+function scheduleInitialBottomScroll(win: Window, scrollEl: HTMLElement): void {
+  let userTouched = false
+  const cancel = (): void => {
+    userTouched = true
+    cleanup()
+  }
+  const cleanup = (): void => {
+    scrollEl.removeEventListener('wheel', cancel)
+    scrollEl.removeEventListener('pointerdown', cancel)
+    scrollEl.removeEventListener('touchstart', cancel)
+  }
+  scrollEl.addEventListener('wheel', cancel, { passive: true, once: true })
+  scrollEl.addEventListener('pointerdown', cancel, { passive: true, once: true })
+  scrollEl.addEventListener('touchstart', cancel, { passive: true, once: true })
+
+  const pinOnce = (): void => {
+    if (userTouched || !scrollEl.isConnected) return
+    if (scrollEl.scrollHeight > scrollEl.clientHeight) {
+      scrollEl.scrollTop = scrollEl.scrollHeight
+    }
+  }
+
+  if (typeof win.requestAnimationFrame === 'function') {
+    win.requestAnimationFrame(pinOnce)
+  } else {
+    setTimeout(pinOnce, 0)
+  }
+  setTimeout(pinOnce, 90)
+  setTimeout(() => {
+    pinOnce()
+    cleanup()
+  }, 220)
+}
+
 function buildHistoryDom(
   ctx: UiContext,
   payload: InheritedHistoryPayload,
+  visibleCount: number,
   collapsed: boolean,
   effectiveHydrated: boolean,
-  inColumn: boolean,
+  mount: MountTarget,
   sig: string,
 ): HTMLElement {
   const { doc, win } = ctx
   const strings = ctx.getStrings()
   const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle)
+  const total = payload.turns.length
+  const sliceStart = Math.max(0, total - Math.max(1, visibleCount))
+  const visibleTurns = total > 0 ? payload.turns.slice(sliceStart) : []
+  const hiddenCount = sliceStart
 
   const root = markOwned(doc.createElement('section'))
   root.className = HISTORY_ROOT_CLASS
   root.setAttribute('data-atk-sig', sig)
-  root.setAttribute('data-atk-in-column', inColumn ? '1' : '0')
+  root.setAttribute('data-atk-in-column', mount.inColumn ? '1' : '0')
   root.setAttribute('data-collapsed', collapsed ? 'true' : 'false')
-  root.setAttribute('aria-label', strings.historyBanner(parentTitle, payload.turns.length))
+  root.setAttribute('aria-label', strings.historyBanner(parentTitle, total))
 
   // 1. 顶部继承来源与折叠控制条
   const header = markOwned(doc.createElement('div'))
@@ -172,7 +309,7 @@ function buildHistoryDom(
 
   const summary = doc.createElement('span')
   summary.className = 'atk-hist-summary'
-  summary.textContent = strings.historyBanner(parentTitle, payload.turns.length)
+  summary.textContent = strings.historyBanner(parentTitle, total)
 
   toggleMain.append(chevWrap, forkIcon, summary)
   toggleMain.addEventListener('click', (evt) => {
@@ -222,7 +359,7 @@ function buildHistoryDom(
   header.append(headerLeft, headerActions)
   root.appendChild(header)
 
-  // 2. 可平滑折叠的继承对话轮次流
+  // 2. 可平滑折叠且支持向上滚动懒加载的继承对话轮次流
   const body = doc.createElement('div')
   body.className = 'atk-hist-body'
   body.setAttribute('data-collapsed', collapsed ? 'true' : 'false')
@@ -230,12 +367,40 @@ function buildHistoryDom(
   const bodyInner = doc.createElement('div')
   bodyInner.className = 'atk-hist-body-inner'
 
-  if (payload.turns.length === 0) {
+  if (visibleTurns.length === 0) {
     const emptyEl = doc.createElement('div')
     emptyEl.className = 'atk-hist-empty'
     emptyEl.textContent = strings.historyEmptyNotice
     bodyInner.appendChild(emptyEl)
   } else {
+    // 顶部懒加载入口条：向上滚动到顶自动加载下一批，也支持直接点击单批/全部加载
+    if (hiddenCount > 0) {
+      const loadMoreBar = markOwned(doc.createElement('div'))
+      loadMoreBar.className = 'atk-hist-load-more'
+      loadMoreBar.setAttribute('data-atk-remaining', String(hiddenCount))
+
+      const moreBtn = markOwned(doc.createElement('button'))
+      moreBtn.type = 'button'
+      moreBtn.className = 'atk-hist-load-more-btn'
+      moreBtn.textContent = `↑ ${strings.historyLoadEarlier}`
+      moreBtn.addEventListener('click', (evt) => {
+        evt.stopPropagation()
+        requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, false)
+      })
+
+      const allBtn = markOwned(doc.createElement('button'))
+      allBtn.type = 'button'
+      allBtn.className = 'atk-hist-load-all-btn'
+      allBtn.textContent = strings.historyLoadAll
+      allBtn.addEventListener('click', (evt) => {
+        evt.stopPropagation()
+        requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, true)
+      })
+
+      loadMoreBar.append(moreBtn, allBtn)
+      bodyInner.appendChild(loadMoreBar)
+    }
+
     const sourceIds = new Set(payload.turns.map((t) => t.sourceConversationId).filter(Boolean))
     const hasMultiSegments = sourceIds.size > 1
     let prevSourceId = ''
@@ -254,10 +419,9 @@ function buildHistoryDom(
       copiedLabel: strings.copiedCode,
     }
 
-    for (let i = 0; i < payload.turns.length; i++) {
-      const turn = payload.turns[i]
+    for (let i = 0; i < visibleTurns.length; i++) {
+      const turn = visibleTurns[i]
 
-      // 多级分叉跨越不同祖先会话时，展示轻量来源分段标记
       if (hasMultiSegments && turn.sourceConversationId && turn.sourceConversationId !== prevSourceId) {
         prevSourceId = turn.sourceConversationId
         const segTitle = resolveDisplayParentTitle(ctx, turn.sourceConversationId, turn.sourceTitle)
@@ -278,7 +442,6 @@ function buildHistoryDom(
       const turnEl = doc.createElement('article')
       turnEl.className = 'atk-hist-turn'
 
-      // 用户消息气泡
       if (turn.userText) {
         const userRow = doc.createElement('div')
         userRow.className = 'atk-hist-user-row'
@@ -291,7 +454,6 @@ function buildHistoryDom(
         turnEl.appendChild(userRow)
       }
 
-      // 工具调用轻量摘要（不抢正文注意力）
       if (turn.toolNames.length > 0) {
         const toolsRow = doc.createElement('div')
         toolsRow.className = 'atk-hist-tools'
@@ -304,7 +466,6 @@ function buildHistoryDom(
         turnEl.appendChild(toolsRow)
       }
 
-      // AI 历史回复正文（安全 Markdown 渲染）
       if (turn.assistantText) {
         const assistantEl = doc.createElement('div')
         assistantEl.className = 'atk-hist-assistant'
@@ -350,6 +511,8 @@ export const branchHistoryFeature: FeatureModule = {
       if (lastActiveConvId) {
         autoScrolledIds.delete(lastActiveConvId)
       }
+      detachScrollLoader()
+      pendingAnchor = null
       lastActiveConvId = activeId
     }
 
@@ -403,6 +566,15 @@ export const branchHistoryFeature: FeatureModule = {
       Boolean(convView.querySelector('[data-testid="user-input-step"], [data-testid="user-message-bubble"]'))
     const effectiveHydrated = payload.hydrated || hasNativeTurns
     const collapsed = collapsedState.get(activeId) ?? false
+    const total = payload.turns.length
+    const visibleCount = Math.min(
+      total,
+      visibleCountMap.get(activeId) ?? Math.min(total, INITIAL_VISIBLE_TURNS),
+    )
+    const hasMore = !collapsed && visibleCount < total
+
+    bindScrollUpLoader(ctx, activeId, total, mount.scrollEl, hasMore)
+
     const strings = ctx.getStrings()
     const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle)
 
@@ -411,15 +583,15 @@ export const branchHistoryFeature: FeatureModule = {
       collapsed ? '1' : '0',
       effectiveHydrated ? '1' : '0',
       mount.inColumn ? '1' : '0',
+      String(visibleCount),
       parentTitle,
       strings.historyCollapse,
-      String(payload.turns.length),
+      String(total),
       payload.turns.map((t) => `${t.turnIndex}:${t.userText.length}:${t.assistantText.length}`).join(','),
     ].join('|')
 
-    // 若同一视图内残留了旧位置节点，先清除多余实例
     const existingAll = Array.from(convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`))
-    let currentEl = findDirectChildByClass(mount.host, HISTORY_ROOT_CLASS)
+    const currentEl = findDirectChildByClass(mount.host, HISTORY_ROOT_CLASS)
     for (const el of existingAll) {
       if (el !== currentEl) el.remove()
     }
@@ -431,32 +603,34 @@ export const branchHistoryFeature: FeatureModule = {
       return
     }
 
-    const nextEl = buildHistoryDom(ctx, payload, collapsed, effectiveHydrated, mount.inColumn, sig)
+    const nextEl = buildHistoryDom(ctx, payload, visibleCount, collapsed, effectiveHydrated, mount, sig)
     if (currentEl) {
       currentEl.replaceWith(nextEl)
     } else {
       mount.host.prepend(nextEl)
     }
 
-    // 刚进入一条尚未发言的空分支时，自动滚动至继承历史底部（紧贴分叉切点与输入框），向上翻即可回看更早轮次
-    if (!hasNativeTurns && !collapsed && payload.turns.length > 0 && !autoScrolledIds.has(activeId)) {
+    // 向上懒加载追加更早轮次后，立即按高度增量补偿 scrollTop 保持当前阅读位置不跳动
+    if (pendingAnchor && pendingAnchor.scrollEl === mount.scrollEl) {
+      const { prevHeight, prevTop } = pendingAnchor
+      pendingAnchor = null
+      const delta = mount.scrollEl.scrollHeight - prevHeight
+      if (delta > 0) {
+        mount.scrollEl.scrollTop = prevTop + delta
+      }
+      return
+    }
+
+    // 首次进入尚未发言的空分支时，滚至继承历史最末轮（紧贴分叉切点与输入框），向上滑动即可平滑加载更早历史
+    if (!hasNativeTurns && !collapsed && total > 0 && !autoScrolledIds.has(activeId)) {
       autoScrolledIds.add(activeId)
-      const scrollEl = mount.scrollEl
-      const scrollToBottom = () => {
-        if (!scrollEl.isConnected) return
-        if (scrollEl.scrollTop <= 4 && scrollEl.scrollHeight > scrollEl.clientHeight) {
-          scrollEl.scrollTop = scrollEl.scrollHeight
-        }
-      }
-      if (typeof ctx.win.requestAnimationFrame === 'function') {
-        ctx.win.requestAnimationFrame(scrollToBottom)
-      } else {
-        setTimeout(scrollToBottom, 0)
-      }
+      scheduleInitialBottomScroll(ctx.win, mount.scrollEl)
     }
   },
 
   unmount(ctx: UiContext): void {
+    detachScrollLoader()
+    pendingAnchor = null
     for (const el of ctx.doc.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
       el.remove()
     }
@@ -467,6 +641,7 @@ export const branchHistoryFeature: FeatureModule = {
     inFlightKeys.clear()
     failedUntil.clear()
     collapsedState.clear()
+    visibleCountMap.clear()
     autoScrolledIds.clear()
     lastActiveConvId = null
   },

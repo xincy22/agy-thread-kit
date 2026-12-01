@@ -5,13 +5,17 @@ import {
   extractInheritedForkContext,
   parseHydrationSystemMessageTurns,
   parseTranscriptTurns,
+  parseTranscriptTurnsMeta,
+  resolveTurnIndexFromHints,
   sliceTurnsUpTo,
 } from '../core/transcript.ts'
 import type {
   ClientStateSnapshot,
+  ConversationTurnsMeta,
   InheritedHistoryPayload,
   InheritedHistoryTurn,
   LineageEdge,
+  LogicalTurn,
 } from '../core/types.ts'
 import {
   ConversationServiceError,
@@ -23,6 +27,9 @@ import type { ThreadKitStore } from './store.ts'
 export interface ForkAtTurnParams {
   readonly sourceConversationId: string
   readonly turnIndex?: number
+  readonly responseHeadHint?: string
+  readonly responseTailHint?: string
+  readonly userHint?: string
   readonly customTitle?: string
   readonly sourceTitleHint?: string
   readonly projectIdHint?: string
@@ -42,25 +49,39 @@ export interface ArchiveBranchesResult {
   readonly state: ClientStateSnapshot
 }
 
-function readTranscriptRawSafe(appDataDirs: readonly string[], conversationId: string): string {
+interface ParsedTranscriptBundle {
+  readonly sig: string
+  readonly raw: string
+  readonly turns: readonly LogicalTurn[]
+  readonly meta: ConversationTurnsMeta
+}
+
+const TRANSCRIPT_CACHE_MAX = 16
+
+function resolveTranscriptFile(
+  appDataDirs: readonly string[],
+  conversationId: string,
+): { filePath: string; sig: string } | null {
+  // 优先读取完整无截断的 transcript_full.jsonl，不存在时再回退到紧凑版 transcript.jsonl
+  const fileNames = ['transcript_full.jsonl', 'transcript.jsonl']
   for (const baseDir of appDataDirs) {
-    const transcriptPath = path.join(
-      baseDir,
-      'brain',
-      conversationId,
-      '.system_generated',
-      'logs',
-      'transcript.jsonl',
-    )
-    try {
-      if (!fs.existsSync(transcriptPath)) continue
-      const text = fs.readFileSync(transcriptPath, 'utf8')
-      if (text.trim()) return text
-    } catch {
-      // try next candidate directory
+    const logsDir = path.join(baseDir, 'brain', conversationId, '.system_generated', 'logs')
+    for (const fileName of fileNames) {
+      const candidate = path.join(logsDir, fileName)
+      try {
+        if (!fs.existsSync(candidate)) continue
+        const stat = fs.statSync(candidate)
+        if (!stat.isFile() || stat.size <= 0) continue
+        return {
+          filePath: candidate,
+          sig: `${candidate}:${stat.size}:${Math.floor(stat.mtimeMs)}`,
+        }
+      } catch {
+        // try next candidate
+      }
     }
   }
-  return ''
+  return null
 }
 
 function buildDefaultBranchTitle(
@@ -83,6 +104,7 @@ export class ForkService {
   private readonly api: ConversationServiceClient
   private readonly appDataDirs: readonly string[]
   private readonly titleCache = new Map<string, string>()
+  private readonly transcriptCache = new Map<string, ParsedTranscriptBundle>()
 
   constructor(options: {
     store: ThreadKitStore
@@ -94,6 +116,41 @@ export class ForkService {
     this.api = options.api
     const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir]
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))]
+  }
+
+  private loadTranscriptBundle(conversationId: string): ParsedTranscriptBundle {
+    const found = resolveTranscriptFile(this.appDataDirs, conversationId)
+    if (!found) {
+      this.transcriptCache.delete(conversationId)
+      return {
+        sig: '',
+        raw: '',
+        turns: [],
+        meta: { conversationId, totalTurns: 0, turns: [] },
+      }
+    }
+    const cached = this.transcriptCache.get(conversationId)
+    if (cached && cached.sig === found.sig) {
+      return cached
+    }
+    let raw = ''
+    try {
+      raw = fs.readFileSync(found.filePath, 'utf8')
+    } catch {
+      raw = ''
+    }
+    const bundle: ParsedTranscriptBundle = {
+      sig: found.sig,
+      raw,
+      turns: parseTranscriptTurns(raw),
+      meta: parseTranscriptTurnsMeta(conversationId, raw),
+    }
+    if (this.transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
+      const oldest = this.transcriptCache.keys().next().value
+      if (oldest) this.transcriptCache.delete(oldest)
+    }
+    this.transcriptCache.set(conversationId, bundle)
+    return bundle
   }
 
   private async resolveConversationTitle(conversationId: string, hint?: string): Promise<string> {
@@ -141,14 +198,13 @@ export class ForkService {
     // 3. 兜底：若血缘表中存在父会话，回溯重建父会话截断至分叉轮次的上下文
     const edge = this.store.getState().lineage[sourceId]
     if (!edge?.parentId || visited.has(edge.parentId)) return undefined
-    const parentRaw = readTranscriptRawSafe(this.appDataDirs, edge.parentId)
-    const parentTurns = parseTranscriptTurns(parentRaw)
-    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentRaw, depth + 1, visited)
-    if (parentTurns.length === 0 && !grandparentCtx) return undefined
+    const parentBundle = this.loadTranscriptBundle(edge.parentId)
+    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentBundle.raw, depth + 1, visited)
+    if (parentBundle.turns.length === 0 && !grandparentCtx) return undefined
     const reconstructed = buildForkHydrationPayload(sourceId, {
       sourceConversationId: edge.parentId,
       sourceTitle: edge.parentId,
-      turns: parentTurns,
+      turns: parentBundle.turns,
       forkTurnIndex: edge.forkTurnIndex,
       inheritedContext: grandparentCtx,
       maxChars: 12_000,
@@ -181,14 +237,21 @@ export class ForkService {
         ? sourceRecord.metadata.environmentId.trim()
         : undefined
 
-    const rawTranscript = readTranscriptRawSafe(this.appDataDirs, sourceId)
-    const turns = parseTranscriptTurns(rawTranscript)
-    const inheritedContext = this.resolveInheritedContext(sourceId, rawTranscript)
-    const sliced = sliceTurnsUpTo(turns, params.turnIndex)
+    const sourceBundle = this.loadTranscriptBundle(sourceId)
+    const turns = sourceBundle.turns
+    const resolvedTurnHint = resolveTurnIndexFromHints(
+      sourceBundle.meta,
+      params.turnIndex,
+      params.responseHeadHint,
+      params.responseTailHint,
+      params.userHint,
+    )
+    const inheritedContext = this.resolveInheritedContext(sourceId, sourceBundle.raw)
+    const sliced = sliceTurnsUpTo(turns, resolvedTurnHint)
     const effectiveTurn =
       sliced.length > 0
         ? sliced[sliced.length - 1].turnIndex
-        : Math.max(1, Math.floor(params.turnIndex ?? 1))
+        : Math.max(1, Math.floor(resolvedTurnHint ?? 1))
     const forkStepIndex =
       sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : undefined
 
@@ -262,6 +325,16 @@ export class ForkService {
   }
 
   /**
+   * 读取某条对话完整 `transcript_full.jsonl`（或回退 `transcript.jsonl`）的全量轮次指纹，
+   * 用于把懒加载/虚拟化视口里的 DOM 回复精确对齐到真实轮次。
+   */
+  public getConversationTurnsMeta(conversationId: string): ConversationTurnsMeta {
+    const cid = conversationId?.trim()
+    if (!cid) return { conversationId: '', totalTurns: 0, turns: [] }
+    return this.loadTranscriptBundle(cid).meta
+  }
+
+  /**
    * 按祖先链从根到父的时间顺序收集某条分支继承的历史对话轮次，供对话区可视化回放。
    */
   public async getInheritedHistory(conversationId: string): Promise<InheritedHistoryPayload | null> {
@@ -305,9 +378,8 @@ export class ForkService {
         directParentTitle = segTitle
       }
 
-      const rawTranscript = readTranscriptRawSafe(this.appDataDirs, edge.parentId)
-      const parsed = parseTranscriptTurns(rawTranscript)
-      const sliced = sliceTurnsUpTo(parsed, edge.forkTurnIndex)
+      const segBundle = this.loadTranscriptBundle(edge.parentId)
+      const sliced = sliceTurnsUpTo(segBundle.turns, edge.forkTurnIndex)
 
       if (sliced.length > 0) {
         for (const t of sliced) {

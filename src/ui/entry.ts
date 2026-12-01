@@ -13,6 +13,7 @@ import { createHostBridge, isOwnedElement, markOwned } from './host-bridge.ts'
 import { getStrings, resolveUiLocale } from './i18n.ts'
 import { createRpcClient, type RpcTransport } from './rpc-client.ts'
 import CSS_TEXT from './styles.css'
+import { resetTurnResolverCache } from './turn-resolver.ts'
 
 const STYLE_ID = 'agy-thread-kit-styles'
 
@@ -211,6 +212,7 @@ export function mountThreadKitRuntime(
       }
     }
     mountedFeatures.clear()
+    resetTurnResolverCache()
     tooltips.destroy()
     popovers.destroy()
     toast.destroy()

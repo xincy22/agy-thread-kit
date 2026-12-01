@@ -442,9 +442,42 @@ ${truncateText(rawInherited, ancestorBudget)}`;
       body = joined;
     } else if (sliced.length > 2) {
       const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120);
-      const keepTurns = sliced.length >= 3 ? [sliced[0], sliced[sliced.length - 1]] : sliced;
-      const omitted = sliced.length - keepTurns.length;
-      const middleSummary = `
+      const headBudget = Math.min(2400, Math.max(260, Math.floor(bodyBudget * 0.2)));
+      const headPerMsg = Math.max(120, Math.floor((headBudget - 80) / 2));
+      const headBlock = formatSingleTurnBlock(sliced[0], headPerMsg);
+      const tailTurns = [];
+      const tailBlocks = [];
+      const sepLen = "\n\n---\n\n".length;
+      const middleReserve = 120;
+      let used = headBlock.length + middleReserve;
+      for (let idx = sliced.length - 1; idx >= 1; idx--) {
+        const candidate = formatSingleTurnBlock(sliced[idx], MAX_SINGLE_TEXT_CHARS);
+        const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0);
+        if (tailBlocks.length === 0) {
+          if (used + addLen <= bodyBudget) {
+            tailBlocks.unshift(candidate);
+            tailTurns.unshift(sliced[idx]);
+            used += addLen;
+          } else {
+            const avail = Math.max(240, bodyBudget - used);
+            const tailPerMsg = Math.max(120, Math.floor((avail - 80) / 2));
+            const trimmedTail = formatSingleTurnBlock(sliced[idx], tailPerMsg);
+            tailBlocks.unshift(trimmedTail);
+            tailTurns.unshift(sliced[idx]);
+            used += trimmedTail.length;
+            break;
+          }
+        } else if (used + addLen <= bodyBudget) {
+          tailBlocks.unshift(candidate);
+          tailTurns.unshift(sliced[idx]);
+          used += addLen;
+        } else {
+          break;
+        }
+      }
+      const omitted = sliced.length - 1 - tailTurns.length;
+      if (omitted > 0) {
+        const middleSummary = `
 
 ---
 
@@ -453,16 +486,13 @@ _[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_
 ---
 
 `;
-      const msgLimit = Math.max(
-        160,
-        Math.floor((bodyBudget - middleSummary.length - 160) / (keepTurns.length * 2))
-      );
-      const headBlock = formatSingleTurnBlock(keepTurns[0], msgLimit);
-      const tailBlock = formatSingleTurnBlock(keepTurns[1], Math.min(2800, msgLimit * 2));
-      body = `${headBlock}${middleSummary}${tailBlock}`;
-      if (body.length > bodyBudget) {
-        const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4));
-        body = `${formatSingleTurnBlock(keepTurns[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(keepTurns[1], tightLimit)}`;
+        body = `${headBlock}${middleSummary}${tailBlocks.join("\n\n---\n\n")}`;
+        if (body.length > bodyBudget) {
+          const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4));
+          body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`;
+        }
+      } else {
+        body = [headBlock, ...tailBlocks].join("\n\n---\n\n");
       }
     } else {
       const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64);
@@ -536,26 +566,159 @@ function parseHydrationSystemMessageTurns(systemMessage, sourceConversationId, s
   }
   return turns;
 }
-
-// src/daemon/fork-service.ts
-function readTranscriptRawSafe(appDataDirs, conversationId) {
-  for (const baseDir of appDataDirs) {
-    const transcriptPath = path.join(
-      baseDir,
-      "brain",
-      conversationId,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl"
-    );
+function normalizeMatchKey(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1");
+  return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+}
+function extractHeadTailKey(raw, sliceLen = 72) {
+  const fullKey = normalizeMatchKey(raw);
+  return {
+    fullKey,
+    head: fullKey.slice(0, sliceLen),
+    tail: fullKey.length > sliceLen ? fullKey.slice(-sliceLen) : fullKey
+  };
+}
+function parseTranscriptTurnsMeta(conversationId, jsonlText) {
+  if (!jsonlText || typeof jsonlText !== "string") {
+    return { conversationId, totalTurns: 0, turns: [] };
+  }
+  const acc = [];
+  let active = null;
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let step;
     try {
-      if (!fs.existsSync(transcriptPath)) continue;
-      const text = fs.readFileSync(transcriptPath, "utf8");
-      if (text.trim()) return text;
+      step = JSON.parse(line);
     } catch {
+      continue;
+    }
+    const stepIndex = typeof step.step_index === "number" ? step.step_index : -1;
+    const stepType = typeof step.type === "string" ? step.type : "";
+    const content = typeof step.content === "string" ? step.content : "";
+    if (stepType === "USER_INPUT") {
+      active = {
+        turnIndex: acc.length + 1,
+        userStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
+        assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
+        userText: cleanUserContent(content),
+        assistantParts: []
+      };
+      acc.push(active);
+      continue;
+    }
+    if (!active) continue;
+    if (stepType === "PLANNER_RESPONSE") {
+      if (stepIndex >= 0) active.assistantStepIndex = stepIndex;
+      const trimmed = content.trim();
+      if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
+        active.assistantParts.push(trimmed);
+      }
     }
   }
-  return "";
+  const turns = acc.map((t) => {
+    const joined = t.assistantParts.join("\n\n");
+    const fullHT = extractHeadTailKey(joined);
+    const userHT = extractHeadTailKey(t.userText);
+    const stepHeads = [];
+    const stepTails = [];
+    for (const part of t.assistantParts) {
+      const ht = extractHeadTailKey(part);
+      if (ht.head && !stepHeads.includes(ht.head)) stepHeads.push(ht.head);
+      if (ht.tail && !stepTails.includes(ht.tail)) stepTails.push(ht.tail);
+    }
+    return {
+      turnIndex: t.turnIndex,
+      userStepIndex: t.userStepIndex,
+      assistantStepIndex: t.assistantStepIndex,
+      userKey: userHT.head,
+      assistantHead: fullHT.head,
+      assistantTail: fullHT.tail,
+      stepHeads,
+      stepTails
+    };
+  });
+  return {
+    conversationId,
+    totalTurns: turns.length,
+    turns
+  };
+}
+function keyOverlapScore(probeKey, refKey, weight, minPartial = 10) {
+  if (!probeKey || !refKey) return 0;
+  if (probeKey === refKey) return weight;
+  const shorter = probeKey.length <= refKey.length ? probeKey : refKey;
+  const longer = probeKey.length <= refKey.length ? refKey : probeKey;
+  if (shorter.length >= minPartial && longer.includes(shorter)) {
+    return Math.round(weight * 0.92);
+  }
+  if (probeKey.length >= 20 && refKey.length >= 20) {
+    const pTail = probeKey.slice(-20);
+    const pHead = probeKey.slice(0, 20);
+    if (refKey.includes(pTail) || refKey.includes(pHead)) {
+      return Math.round(weight * 0.84);
+    }
+  }
+  return 0;
+}
+function scoreProbeAgainstTurn(probe, turn) {
+  let tailBest = keyOverlapScore(probe.tailKey, turn.assistantTail, 100);
+  for (const st of turn.stepTails) {
+    const s = keyOverlapScore(probe.tailKey, st, 98);
+    if (s > tailBest) tailBest = s;
+  }
+  let headBest = keyOverlapScore(probe.headKey, turn.assistantHead, 80);
+  for (const sh of turn.stepHeads) {
+    const s = keyOverlapScore(probe.headKey, sh, 78);
+    if (s > headBest) headBest = s;
+  }
+  const userScore = probe.userKey && turn.userKey ? keyOverlapScore(probe.userKey, turn.userKey, 65, 4) : 0;
+  return tailBest + headBest + userScore;
+}
+function resolveTurnIndexFromHints(meta, turnIndexHint, responseHeadHint, responseTailHint, userHint) {
+  if (meta.turns.length === 0) return turnIndexHint;
+  const probe = {
+    headKey: normalizeMatchKey(responseHeadHint || "").slice(0, 72),
+    tailKey: normalizeMatchKey(responseTailHint || "").slice(-72),
+    userKey: normalizeMatchKey(userHint || "").slice(0, 72)
+  };
+  if (!probe.headKey && !probe.tailKey && !probe.userKey) {
+    return turnIndexHint;
+  }
+  let bestTurn;
+  let bestScore = 0;
+  for (const turn of meta.turns) {
+    const score = scoreProbeAgainstTurn(probe, turn);
+    if (score > bestScore || score === bestScore && score >= 80 && bestTurn !== void 0 && turn.turnIndex > bestTurn) {
+      bestScore = score;
+      bestTurn = turn.turnIndex;
+    }
+  }
+  return bestScore >= 80 && bestTurn !== void 0 ? bestTurn : turnIndexHint;
+}
+
+// src/daemon/fork-service.ts
+var TRANSCRIPT_CACHE_MAX = 16;
+function resolveTranscriptFile(appDataDirs, conversationId) {
+  const fileNames = ["transcript_full.jsonl", "transcript.jsonl"];
+  for (const baseDir of appDataDirs) {
+    const logsDir = path.join(baseDir, "brain", conversationId, ".system_generated", "logs");
+    for (const fileName of fileNames) {
+      const candidate = path.join(logsDir, fileName);
+      try {
+        if (!fs.existsSync(candidate)) continue;
+        const stat = fs.statSync(candidate);
+        if (!stat.isFile() || stat.size <= 0) continue;
+        return {
+          filePath: candidate,
+          sig: `${candidate}:${stat.size}:${Math.floor(stat.mtimeMs)}`
+        };
+      } catch {
+      }
+    }
+  }
+  return null;
 }
 function buildDefaultBranchTitle(baseTitle, siblingOrdinal, language) {
   const cleanBase = baseTitle.replace(/\s+/g, " ").trim() || "Untitled";
@@ -568,11 +731,46 @@ var ForkService = class {
   api;
   appDataDirs;
   titleCache = /* @__PURE__ */ new Map();
+  transcriptCache = /* @__PURE__ */ new Map();
   constructor(options) {
     this.store = options.store;
     this.api = options.api;
     const rawDirs = options.appDataDirs && options.appDataDirs.length > 0 ? options.appDataDirs : [options.appDataDir];
     this.appDataDirs = [...new Set(rawDirs.filter(Boolean).map((d) => path.resolve(d)))];
+  }
+  loadTranscriptBundle(conversationId) {
+    const found = resolveTranscriptFile(this.appDataDirs, conversationId);
+    if (!found) {
+      this.transcriptCache.delete(conversationId);
+      return {
+        sig: "",
+        raw: "",
+        turns: [],
+        meta: { conversationId, totalTurns: 0, turns: [] }
+      };
+    }
+    const cached = this.transcriptCache.get(conversationId);
+    if (cached && cached.sig === found.sig) {
+      return cached;
+    }
+    let raw = "";
+    try {
+      raw = fs.readFileSync(found.filePath, "utf8");
+    } catch {
+      raw = "";
+    }
+    const bundle = {
+      sig: found.sig,
+      raw,
+      turns: parseTranscriptTurns(raw),
+      meta: parseTranscriptTurnsMeta(conversationId, raw)
+    };
+    if (this.transcriptCache.size >= TRANSCRIPT_CACHE_MAX) {
+      const oldest = this.transcriptCache.keys().next().value;
+      if (oldest) this.transcriptCache.delete(oldest);
+    }
+    this.transcriptCache.set(conversationId, bundle);
+    return bundle;
   }
   async resolveConversationTitle(conversationId, hint) {
     const cleanHint = hint?.trim();
@@ -606,14 +804,13 @@ var ForkService = class {
     if (fromTranscript) return fromTranscript;
     const edge = this.store.getState().lineage[sourceId];
     if (!edge?.parentId || visited.has(edge.parentId)) return void 0;
-    const parentRaw = readTranscriptRawSafe(this.appDataDirs, edge.parentId);
-    const parentTurns = parseTranscriptTurns(parentRaw);
-    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentRaw, depth + 1, visited);
-    if (parentTurns.length === 0 && !grandparentCtx) return void 0;
+    const parentBundle = this.loadTranscriptBundle(edge.parentId);
+    const grandparentCtx = this.resolveInheritedContext(edge.parentId, parentBundle.raw, depth + 1, visited);
+    if (parentBundle.turns.length === 0 && !grandparentCtx) return void 0;
     const reconstructed = buildForkHydrationPayload(sourceId, {
       sourceConversationId: edge.parentId,
       sourceTitle: edge.parentId,
-      turns: parentTurns,
+      turns: parentBundle.turns,
       forkTurnIndex: edge.forkTurnIndex,
       inheritedContext: grandparentCtx,
       maxChars: 12e3
@@ -633,11 +830,18 @@ var ForkService = class {
     const sourceTitle = sourceRecord?.annotations?.title?.trim() || sourceRecord?.state?.summary?.trim() || params.sourceTitleHint?.trim() || "Untitled";
     const projectId = sourceRecord?.metadata?.projectId?.trim() || params.projectIdHint?.trim() || void 0;
     const environmentId = projectId && sourceRecord?.metadata?.environmentId?.trim() ? sourceRecord.metadata.environmentId.trim() : void 0;
-    const rawTranscript = readTranscriptRawSafe(this.appDataDirs, sourceId);
-    const turns = parseTranscriptTurns(rawTranscript);
-    const inheritedContext = this.resolveInheritedContext(sourceId, rawTranscript);
-    const sliced = sliceTurnsUpTo(turns, params.turnIndex);
-    const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, Math.floor(params.turnIndex ?? 1));
+    const sourceBundle = this.loadTranscriptBundle(sourceId);
+    const turns = sourceBundle.turns;
+    const resolvedTurnHint = resolveTurnIndexFromHints(
+      sourceBundle.meta,
+      params.turnIndex,
+      params.responseHeadHint,
+      params.responseTailHint,
+      params.userHint
+    );
+    const inheritedContext = this.resolveInheritedContext(sourceId, sourceBundle.raw);
+    const sliced = sliceTurnsUpTo(turns, resolvedTurnHint);
+    const effectiveTurn = sliced.length > 0 ? sliced[sliced.length - 1].turnIndex : Math.max(1, Math.floor(resolvedTurnHint ?? 1));
     const forkStepIndex = sliced.length > 0 ? sliced[sliced.length - 1].assistantStepIndex : void 0;
     const ordinal = this.store.getNextBranchOrdinal(sourceId);
     const title = params.customTitle?.trim() ? params.customTitle.trim().slice(0, 120) : buildDefaultBranchTitle(sourceTitle, ordinal, this.store.getSettings().language);
@@ -698,6 +902,15 @@ var ForkService = class {
     };
   }
   /**
+   * 读取某条对话完整 `transcript_full.jsonl`（或回退 `transcript.jsonl`）的全量轮次指纹，
+   * 用于把懒加载/虚拟化视口里的 DOM 回复精确对齐到真实轮次。
+   */
+  getConversationTurnsMeta(conversationId) {
+    const cid = conversationId?.trim();
+    if (!cid) return { conversationId: "", totalTurns: 0, turns: [] };
+    return this.loadTranscriptBundle(cid).meta;
+  }
+  /**
    * 按祖先链从根到父的时间顺序收集某条分支继承的历史对话轮次，供对话区可视化回放。
    */
   async getInheritedHistory(conversationId) {
@@ -731,9 +944,8 @@ var ForkService = class {
       if (edge.childId === cid) {
         directParentTitle = segTitle;
       }
-      const rawTranscript = readTranscriptRawSafe(this.appDataDirs, edge.parentId);
-      const parsed = parseTranscriptTurns(rawTranscript);
-      const sliced = sliceTurnsUpTo(parsed, edge.forkTurnIndex);
+      const segBundle = this.loadTranscriptBundle(edge.parentId);
+      const sliced = sliceTurnsUpTo(segBundle.turns, edge.forkTurnIndex);
       if (sliced.length > 0) {
         for (const t of sliced) {
           collected.push({
@@ -991,10 +1203,17 @@ function createRpcRouter(deps) {
           data = await forkService.getInheritedHistory(asString(params.conversationId));
           break;
         }
+        case "getConversationTurnsMeta": {
+          data = forkService.getConversationTurnsMeta(asString(params.conversationId));
+          break;
+        }
         case "forkAtTurn": {
           const result = await forkService.forkAtTurn({
             sourceConversationId: asString(params.sourceConversationId),
             turnIndex: asNumber(params.turnIndex),
+            responseHeadHint: asString(params.responseHeadHint) || void 0,
+            responseTailHint: asString(params.responseTailHint) || void 0,
+            userHint: asString(params.userHint) || void 0,
             customTitle: asString(params.customTitle) || void 0,
             sourceTitleHint: asString(params.sourceTitleHint) || void 0,
             projectIdHint: asString(params.projectIdHint) || void 0

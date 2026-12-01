@@ -15,6 +15,7 @@ import {
   queryAll,
   queryOne,
 } from '../selectors.ts'
+import { resolveMountedResponseTurns } from '../turn-resolver.ts'
 import type { FeatureModule, UiContext } from './types.ts'
 
 const BM_BTN_CLASS = 'atk-bookmark-btn'
@@ -27,7 +28,9 @@ function extractTurnExcerpt(responseEl: Element): string {
 
 function scrollToTurn(doc: Document, convView: HTMLElement, turnIndex: number): void {
   const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
-  const target = responses[turnIndex - 1]
+  const target =
+    responses.find((el) => Number(el.getAttribute('data-atk-resolved-turn')) === turnIndex) ??
+    responses[turnIndex - 1]
   if (!isHtmlElement(target)) return
   if (typeof target.scrollIntoView === 'function') {
     target.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -194,9 +197,10 @@ export const turnBookmarksFeature: FeatureModule = {
 
     // 1. 每轮 AI 回复末尾书签图标按钮
     const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
+    const resolvedTurns = resolveMountedResponseTurns(ctx, convView, responses)
     for (let i = 0; i < responses.length; i++) {
       const responseEl = responses[i]
-      const turnIndex = i + 1
+      const turnIndex = resolvedTurns[i]?.turnIndex ?? i + 1
       const isLast = i === responses.length - 1
       const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc)
 

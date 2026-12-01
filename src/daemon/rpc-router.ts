@@ -44,10 +44,17 @@ export function createRpcRouter(deps: RpcRouterDeps) {
           data = await forkService.getInheritedHistory(asString(params.conversationId))
           break
         }
+        case 'getConversationTurnsMeta': {
+          data = forkService.getConversationTurnsMeta(asString(params.conversationId))
+          break
+        }
         case 'forkAtTurn': {
           const result = await forkService.forkAtTurn({
             sourceConversationId: asString(params.sourceConversationId),
             turnIndex: asNumber(params.turnIndex),
+            responseHeadHint: asString(params.responseHeadHint) || undefined,
+            responseTailHint: asString(params.responseTailHint) || undefined,
+            userHint: asString(params.userHint) || undefined,
             customTitle: asString(params.customTitle) || undefined,
             sourceTitleHint: asString(params.sourceTitleHint) || undefined,
             projectIdHint: asString(params.projectIdHint) || undefined,

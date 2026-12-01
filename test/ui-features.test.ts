@@ -143,8 +143,8 @@ describe('ui/features end-to-end', () => {
     const firstResp = firstBar.parentElement!
     expect(firstBar.getAttribute('data-atk-fork-hover')).toBe('1')
     expect(firstResp.getAttribute('data-atk-fork-target')).toBeNull()
-    expect(firstBar.querySelector('.atk-fork-track-label')?.textContent).toContain('1')
-    expect(forkBtns[0].getAttribute('data-atk-tip')).toContain('1')
+    expect(firstBar.querySelector('.atk-fork-track-label')?.textContent).toContain('在此分叉')
+    expect(forkBtns[0].getAttribute('data-atk-tip')).toContain('创建分支')
     expect(forkBtns[0].getAttribute('data-atk-tip-kbd')).toBe('Shift')
     expect(forkBtns[0].getAttribute('data-atk-tip-sub')).toBeTruthy()
     expect(forkBtns[0].getAttribute('title')).toBeNull()
@@ -153,7 +153,7 @@ describe('ui/features end-to-end', () => {
     // Keyboard focus surfaces the delegated Portal tooltip with styled Shift kbd badge; pointerdown dismisses it
     forkBtns[0].dispatchEvent(new happyWin.FocusEvent('focusin', { bubbles: true }) as unknown as Event)
     const tipEl = doc.querySelector('.atk-tooltip')
-    expect(tipEl?.querySelector('.atk-tooltip-main')?.textContent).toContain('1')
+    expect(tipEl?.querySelector('.atk-tooltip-main')?.textContent).toContain('创建分支')
     expect(tipEl?.querySelector('.atk-kbd')?.textContent).toBe('Shift')
     doc.dispatchEvent(new happyWin.Event('pointerdown', { bubbles: true }) as unknown as Event)
     expect(doc.querySelector('.atk-tooltip')).toBeNull()
@@ -713,7 +713,9 @@ describe('ui/features end-to-end', () => {
     expect(historyEl.querySelector('.atk-hist-assistant .atk-md-inline-code')?.textContent).toBe('light')
     expect(historyEl.querySelector('.atk-hist-assistant .atk-md-file-pill')?.textContent).toBe('redesign.html')
     expect(historyEl.querySelector('.atk-hist-assistant pre code')?.textContent).toBe('const x = 1')
-    expect(historyEl.querySelector('.atk-hist-divider-pill')?.textContent).toContain('第 2 轮分叉')
+    expect(historyEl.querySelector('.atk-hist-divider-pill')?.textContent).toContain('分叉自「UI 重新设计」')
+    // Sidebar branch rows keep clean visuals without #N turn badges
+    expect(doc.querySelector('.atk-tree-turn-tag')).toBeNull()
 
     // Inherited turns must NEVER pollute native [data-testid="agent-response"] queries
     expect(doc.querySelectorAll('[data-testid="agent-response"]')).toHaveLength(0)
@@ -731,5 +733,203 @@ describe('ui/features end-to-end', () => {
     doc.querySelector('[data-testid="conversation-view"]')?.setAttribute('data-cascade-id', 'conv-root')
     runtime.sync()
     expect(doc.querySelector('.atk-branch-history')).toBeNull()
+  })
+
+  it('resolves real turn numbers for lazy-loaded long conversations and passes text hints on fork', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/conv-long' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    // Only turns #19 and #20 are mounted in the DOM (simulating Antigravity lazy-loading)
+    doc.body.innerHTML = `
+      <div id="app">
+        <aside>
+          <div data-testid="conversation-list-sidebar">
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-long" data-selected="true">
+              <span class="truncate">当前情况查看</span>
+            </div>
+          </div>
+        </aside>
+        <main>
+          <div data-testid="conversation-view" data-cascade-id="conv-long">
+            <div data-testid="autoscroll-viewport">
+              <div class="mx-auto w-full">
+                <div data-testid="user-input-step"><div data-testid="user-message-bubble">请审查第 19 轮改动</div></div>
+                <div data-testid="agent-response">
+                  <div data-testid="planner-response-text">第 19 轮审查完成，核心调度逻辑正常。</div>
+                </div>
+                <div data-testid="user-input-step"><div data-testid="user-message-bubble">好，就这样做</div></div>
+                <div data-testid="agent-response">
+                  <div data-testid="planner-response-text">已彻底切换为极简异步执行器，看完告诉我那几处不稳定点怎么定夺。</div>
+                </div>
+              </div>
+            </div>
+            <div data-testid="agent-input-box"></div>
+          </div>
+        </main>
+      </div>
+    `
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    const state: ClientStateSnapshot = {
+      lineage: {},
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+    const forkCalls: Array<Record<string, unknown>> = []
+
+    const turnsMeta = Array.from({ length: 20 }, (_, i) => {
+      const idx = i + 1
+      const user = idx === 19 ? '请审查第 19 轮改动' : idx === 20 ? '好，就这样做' : `历史问题 ${idx}`
+      const ai =
+        idx === 19
+          ? '第 19 轮审查完成，核心调度逻辑正常。'
+          : idx === 20
+            ? '已彻底切换为极简异步执行器，看完告诉我那几处不稳定点怎么定夺。'
+            : `历史回复 ${idx}`
+      const norm = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
+      return {
+        turnIndex: idx,
+        userStepIndex: idx * 2,
+        assistantStepIndex: idx * 2 + 1,
+        userKey: norm(user),
+        assistantHead: norm(ai),
+        assistantTail: norm(ai),
+        stepHeads: [norm(ai)],
+        stepTails: [norm(ai)],
+      }
+    })
+
+    runtime.setTransport(async (action, params = {}) => {
+      if (action === 'getConversationTurnsMeta') {
+        return {
+          ok: true,
+          data: { conversationId: 'conv-long', totalTurns: 20, turns: turnsMeta },
+          state,
+        }
+      }
+      if (action === 'forkAtTurn') {
+        forkCalls.push(params)
+        return {
+          ok: true,
+          data: { conversationId: 'conv-long-b1', title: '当前情况查看 · 分支 1', parentId: 'conv-long', forkTurnIndex: 20 },
+          state,
+        }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+    await new Promise((r) => setTimeout(r, 90))
+
+    const forkBtns = doc.querySelectorAll('.atk-turn-fork-btn')
+    expect(forkBtns).toHaveLength(2)
+    expect(forkBtns[0].getAttribute('data-atk-turn')).toBe('19')
+    expect(forkBtns[1].getAttribute('data-atk-turn')).toBe('20')
+
+    ;(forkBtns[1] as HTMLButtonElement).click()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(forkCalls).toHaveLength(1)
+    expect(forkCalls[0].turnIndex).toBe(20)
+    expect(String(forkCalls[0].responseTailHint || '')).toContain('那几处不稳定点怎么定夺')
+    expect(String(forkCalls[0].userHint || '')).toContain('好，就这样做')
+  })
+
+  it('lazy-loads inherited branch history progressively on scroll-up and supports load-all', async () => {
+    const happyWin = new Window({ url: 'http://localhost:3000/c/conv-lazy-hist' })
+    activeWindows.push(happyWin)
+    const win = happyWin as unknown as globalThis.Window
+    const doc = happyWin.document as unknown as Document
+
+    doc.body.innerHTML = `
+      <div id="app">
+        <aside>
+          <div data-testid="conversation-list-sidebar">
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-parent" data-selected="false">
+              <span class="truncate">长上下文父会话</span>
+            </div>
+            <div data-testid="conversation-row-sidebar" data-cascade-id="conv-lazy-hist" data-selected="true">
+              <span class="truncate">长上下文父会话 · 分支 1</span>
+            </div>
+          </div>
+        </aside>
+        <main>
+          <div data-testid="conversation-view" data-cascade-id="conv-lazy-hist">
+            <div data-testid="autoscroll-viewport" id="vp">
+              <div class="mx-auto w-full">
+                <div class="relative flex flex-col"></div>
+              </div>
+            </div>
+            <div data-testid="agent-input-box"></div>
+          </div>
+        </main>
+      </div>
+    `
+
+    const runtime = mountThreadKitRuntime(doc, win)
+    const state: ClientStateSnapshot = {
+      lineage: {
+        'conv-lazy-hist': { childId: 'conv-lazy-hist', parentId: 'conv-parent', forkTurnIndex: 12, createdAt: 10 },
+      },
+      detachedIds: [],
+      collapsedIds: [],
+      bookmarks: {},
+      settings: { ...DEFAULT_SETTINGS, language: 'zh-CN' },
+    }
+    const turns = Array.from({ length: 12 }, (_, i) => ({
+      sourceConversationId: 'conv-parent',
+      sourceTitle: '长上下文父会话',
+      turnIndex: i + 1,
+      userText: `第 ${i + 1} 轮提问`,
+      assistantText: `第 ${i + 1} 轮完整回复`,
+      toolNames: [],
+    }))
+
+    runtime.setTransport(async (action) => {
+      if (action === 'getInheritedHistory') {
+        return {
+          ok: true,
+          data: {
+            conversationId: 'conv-lazy-hist',
+            parentId: 'conv-parent',
+            parentTitle: '长上下文父会话',
+            forkTurnIndex: 12,
+            hydrated: false,
+            turns,
+          },
+          state,
+        }
+      }
+      return { ok: true, state }
+    })
+
+    runtime.applyState(state)
+    await new Promise((r) => setTimeout(r, 90))
+
+    // Initially renders only the latest 4 turns (#9..#12) with 8 earlier turns lazily gated
+    expect(doc.querySelectorAll('.atk-hist-turn')).toHaveLength(4)
+    expect(doc.querySelectorAll('.atk-hist-user-bubble')[0]?.textContent).toBe('第 9 轮提问')
+    expect(doc.querySelectorAll('.atk-hist-user-bubble')[3]?.textContent).toBe('第 12 轮提问')
+    expect(doc.querySelector('.atk-hist-load-more')?.getAttribute('data-atk-remaining')).toBe('8')
+
+    // Scrolling up (wheel deltaY < 0 near top) automatically loads the next batch of 6 turns (#3..#12)
+    const vp = doc.getElementById('vp')!
+    vp.scrollTop = 0
+    const wheelEvt = new happyWin.Event('wheel') as unknown as WheelEvent
+    Object.defineProperty(wheelEvt, 'deltaY', { value: -120 })
+    vp.dispatchEvent(wheelEvt)
+
+    expect(doc.querySelectorAll('.atk-hist-turn')).toHaveLength(10)
+    expect(doc.querySelectorAll('.atk-hist-user-bubble')[0]?.textContent).toBe('第 3 轮提问')
+    expect(doc.querySelector('.atk-hist-load-more')?.getAttribute('data-atk-remaining')).toBe('2')
+
+    // Clicking "全部加载" loads all remaining turns down to #1 and removes the load-more bar
+    ;(doc.querySelector('.atk-hist-load-all-btn') as HTMLButtonElement).click()
+    expect(doc.querySelectorAll('.atk-hist-turn')).toHaveLength(12)
+    expect(doc.querySelectorAll('.atk-hist-user-bubble')[0]?.textContent).toBe('第 1 轮提问')
+    expect(doc.querySelector('.atk-hist-load-more')).toBeNull()
   })
 })

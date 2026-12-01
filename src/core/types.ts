@@ -137,6 +137,25 @@ export interface InheritedHistoryPayload {
   readonly turns: readonly InheritedHistoryTurn[]
 }
 
+/** 单轮对话的轻量正文指纹（用于将虚拟化/懒加载的 DOM 回复精准映射到真实 1-based 轮次）。 */
+export interface ConversationTurnMeta {
+  readonly turnIndex: number
+  readonly userStepIndex: number
+  readonly assistantStepIndex: number
+  readonly userKey: string
+  readonly assistantHead: string
+  readonly assistantTail: string
+  readonly stepHeads: readonly string[]
+  readonly stepTails: readonly string[]
+}
+
+/** 某条对话的权威轮次元数据（来自本地 `transcript.jsonl`）。 */
+export interface ConversationTurnsMeta {
+  readonly conversationId: string
+  readonly totalTurns: number
+  readonly turns: readonly ConversationTurnMeta[]
+}
+
 /** 下发给前端注入 UI 的紧凑状态快照。 */
 export interface ClientStateSnapshot {
   readonly lineage: Readonly<Record<string, LineageEdge>>
@@ -149,6 +168,7 @@ export interface ClientStateSnapshot {
 export type RpcAction =
   | 'getState'
   | 'getInheritedHistory'
+  | 'getConversationTurnsMeta'
   | 'forkAtTurn'
   | 'toggleCollapse'
   | 'setCollapseAll'

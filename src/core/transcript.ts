@@ -1,4 +1,10 @@
-import type { InheritedHistoryTurn, LogicalTurn, PendingHydration } from './types.ts'
+import type {
+  ConversationTurnMeta,
+  ConversationTurnsMeta,
+  InheritedHistoryTurn,
+  LogicalTurn,
+  PendingHydration,
+} from './types.ts'
 
 interface RawTranscriptStep {
   readonly step_index?: unknown
@@ -230,21 +236,55 @@ export function buildForkHydrationPayload(
     if (joined.length + header.length + 128 <= remainingMaxChars) {
       body = joined
     } else if (sliced.length > 2) {
-      // 预算紧张时优先保住首轮与最末轮（用户分叉锚点所在轮次），再按剩余预算分配字数
+      // 预算紧张时优先保住首轮（原始目标）+ 从分叉锚点倒推尽量多近期完整轮次，充分利用预算
       const bodyBudget = Math.max(600, remainingMaxChars - header.length - 120)
-      const keepTurns = sliced.length >= 3 ? [sliced[0], sliced[sliced.length - 1]] : sliced
-      const omitted = sliced.length - keepTurns.length
-      const middleSummary = `\n\n---\n\n_[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
-      const msgLimit = Math.max(
-        160,
-        Math.floor((bodyBudget - middleSummary.length - 160) / (keepTurns.length * 2)),
-      )
-      const headBlock = formatSingleTurnBlock(keepTurns[0], msgLimit)
-      const tailBlock = formatSingleTurnBlock(keepTurns[1], Math.min(2800, msgLimit * 2))
-      body = `${headBlock}${middleSummary}${tailBlock}`
-      if (body.length > bodyBudget) {
-        const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4))
-        body = `${formatSingleTurnBlock(keepTurns[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(keepTurns[1], tightLimit)}`
+      const headBudget = Math.min(2400, Math.max(260, Math.floor(bodyBudget * 0.2)))
+      const headPerMsg = Math.max(120, Math.floor((headBudget - 80) / 2))
+      const headBlock = formatSingleTurnBlock(sliced[0], headPerMsg)
+
+      const tailTurns: LogicalTurn[] = []
+      const tailBlocks: string[] = []
+      const sepLen = '\n\n---\n\n'.length
+      const middleReserve = 120
+      let used = headBlock.length + middleReserve
+
+      for (let idx = sliced.length - 1; idx >= 1; idx--) {
+        const candidate = formatSingleTurnBlock(sliced[idx], MAX_SINGLE_TEXT_CHARS)
+        const addLen = candidate.length + (tailBlocks.length > 0 ? sepLen : 0)
+        if (tailBlocks.length === 0) {
+          // 锚点轮次（分叉所在最末轮）必须完整或按剩余预算保底保留
+          if (used + addLen <= bodyBudget) {
+            tailBlocks.unshift(candidate)
+            tailTurns.unshift(sliced[idx])
+            used += addLen
+          } else {
+            const avail = Math.max(240, bodyBudget - used)
+            const tailPerMsg = Math.max(120, Math.floor((avail - 80) / 2))
+            const trimmedTail = formatSingleTurnBlock(sliced[idx], tailPerMsg)
+            tailBlocks.unshift(trimmedTail)
+            tailTurns.unshift(sliced[idx])
+            used += trimmedTail.length
+            break
+          }
+        } else if (used + addLen <= bodyBudget) {
+          tailBlocks.unshift(candidate)
+          tailTurns.unshift(sliced[idx])
+          used += addLen
+        } else {
+          break
+        }
+      }
+
+      const omitted = sliced.length - 1 - tailTurns.length
+      if (omitted > 0) {
+        const middleSummary = `\n\n---\n\n_[${omitted} earlier middle turn(s) abbreviated to fit fork context budget]_\n\n---\n\n`
+        body = `${headBlock}${middleSummary}${tailBlocks.join('\n\n---\n\n')}`
+        if (body.length > bodyBudget) {
+          const tightLimit = Math.max(120, Math.floor((bodyBudget - middleSummary.length - 160) / 4))
+          body = `${formatSingleTurnBlock(sliced[0], tightLimit)}${middleSummary}${formatSingleTurnBlock(sliced[sliced.length - 1], tightLimit)}`
+        }
+      } else {
+        body = [headBlock, ...tailBlocks].join('\n\n---\n\n')
       }
     } else {
       const bodyBudget = Math.max(600, remainingMaxChars - header.length - 64)
@@ -338,4 +378,294 @@ export function parseHydrationSystemMessageTurns(
     }
   }
   return turns
+}
+
+/**
+ * 将 Markdown 原文与渲染后的 DOM 文本归一为跨格式一致的匹配指纹（去链接 URL、标点与空白，仅留字母/数字/CJK）。
+ */
+export function normalizeMatchKey(raw: string): string {
+  if (!raw || typeof raw !== 'string') return ''
+  const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
+  return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase()
+}
+
+export function extractHeadTailKey(
+  raw: string,
+  sliceLen = 72,
+): { readonly fullKey: string; readonly head: string; readonly tail: string } {
+  const fullKey = normalizeMatchKey(raw)
+  return {
+    fullKey,
+    head: fullKey.slice(0, sliceLen),
+    tail: fullKey.length > sliceLen ? fullKey.slice(-sliceLen) : fullKey,
+  }
+}
+
+/**
+ * 从 `transcript.jsonl` 提取全量轮次的轻量指纹元数据，供前端精准映射被虚拟化/懒加载的 DOM 回复轮次。
+ */
+export function parseTranscriptTurnsMeta(
+  conversationId: string,
+  jsonlText: string,
+): ConversationTurnsMeta {
+  if (!jsonlText || typeof jsonlText !== 'string') {
+    return { conversationId, totalTurns: 0, turns: [] }
+  }
+  const acc: Array<{
+    turnIndex: number
+    userStepIndex: number
+    assistantStepIndex: number
+    userText: string
+    assistantParts: string[]
+  }> = []
+
+  let active: (typeof acc)[number] | null = null
+  for (const rawLine of jsonlText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    let step: RawTranscriptStep
+    try {
+      step = JSON.parse(line) as RawTranscriptStep
+    } catch {
+      continue
+    }
+    const stepIndex = typeof step.step_index === 'number' ? step.step_index : -1
+    const stepType = typeof step.type === 'string' ? step.type : ''
+    const content = typeof step.content === 'string' ? step.content : ''
+
+    if (stepType === 'USER_INPUT') {
+      active = {
+        turnIndex: acc.length + 1,
+        userStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
+        assistantStepIndex: stepIndex >= 0 ? stepIndex : acc.length,
+        userText: cleanUserContent(content),
+        assistantParts: [],
+      }
+      acc.push(active)
+      continue
+    }
+    if (!active) continue
+    if (stepType === 'PLANNER_RESPONSE') {
+      if (stepIndex >= 0) active.assistantStepIndex = stepIndex
+      const trimmed = content.trim()
+      if (trimmed && active.assistantParts[active.assistantParts.length - 1] !== trimmed) {
+        active.assistantParts.push(trimmed)
+      }
+    }
+  }
+
+  const turns: ConversationTurnMeta[] = acc.map((t) => {
+    const joined = t.assistantParts.join('\n\n')
+    const fullHT = extractHeadTailKey(joined)
+    const userHT = extractHeadTailKey(t.userText)
+    const stepHeads: string[] = []
+    const stepTails: string[] = []
+    for (const part of t.assistantParts) {
+      const ht = extractHeadTailKey(part)
+      if (ht.head && !stepHeads.includes(ht.head)) stepHeads.push(ht.head)
+      if (ht.tail && !stepTails.includes(ht.tail)) stepTails.push(ht.tail)
+    }
+    return {
+      turnIndex: t.turnIndex,
+      userStepIndex: t.userStepIndex,
+      assistantStepIndex: t.assistantStepIndex,
+      userKey: userHT.head,
+      assistantHead: fullHT.head,
+      assistantTail: fullHT.tail,
+      stepHeads,
+      stepTails,
+    }
+  })
+
+  return {
+    conversationId,
+    totalTurns: turns.length,
+    turns,
+  }
+}
+
+export interface MountedResponseProbe {
+  readonly headKey: string
+  readonly tailKey: string
+  readonly userKey?: string
+}
+
+function keyOverlapScore(probeKey: string, refKey: string, weight: number, minPartial = 10): number {
+  if (!probeKey || !refKey) return 0
+  if (probeKey === refKey) return weight
+  const shorter = probeKey.length <= refKey.length ? probeKey : refKey
+  const longer = probeKey.length <= refKey.length ? refKey : probeKey
+  if (shorter.length >= minPartial && longer.includes(shorter)) {
+    return Math.round(weight * 0.92)
+  }
+  if (probeKey.length >= 20 && refKey.length >= 20) {
+    const pTail = probeKey.slice(-20)
+    const pHead = probeKey.slice(0, 20)
+    if (refKey.includes(pTail) || refKey.includes(pHead)) {
+      return Math.round(weight * 0.84)
+    }
+  }
+  return 0
+}
+
+function scoreProbeAgainstTurn(probe: MountedResponseProbe, turn: ConversationTurnMeta): number {
+  let tailBest = keyOverlapScore(probe.tailKey, turn.assistantTail, 100)
+  for (const st of turn.stepTails) {
+    const s = keyOverlapScore(probe.tailKey, st, 98)
+    if (s > tailBest) tailBest = s
+  }
+
+  let headBest = keyOverlapScore(probe.headKey, turn.assistantHead, 80)
+  for (const sh of turn.stepHeads) {
+    const s = keyOverlapScore(probe.headKey, sh, 78)
+    if (s > headBest) headBest = s
+  }
+
+  const userScore =
+    probe.userKey && turn.userKey
+      ? keyOverlapScore(probe.userKey, turn.userKey, 65, 4)
+      : 0
+
+  return tailBest + headBest + userScore
+}
+
+/**
+ * 将当前视口已挂载的 DOM 回复（可能是长对话末尾懒加载切片）单调对齐到 `transcript.jsonl` 的真实 1-based 轮次号。
+ */
+export function matchMountedResponsesToTurns(
+  mounted: readonly MountedResponseProbe[],
+  meta: ConversationTurnsMeta,
+): number[] {
+  const m = mounted.length
+  if (m === 0) return []
+  const n = meta.turns.length
+  if (n === 0) {
+    return mounted.map((_, idx) => idx + 1)
+  }
+
+  // 1. 计算每个已挂载回复与全量轮次的匹配得分，仅挑选高置信度命中参与单调对齐
+  const scores: number[][] = mounted.map((probe) =>
+    meta.turns.map((turn) => scoreProbeAgainstTurn(probe, turn)),
+  )
+  const matchedPos: number[] = []
+  for (let i = 0; i < m; i++) {
+    let best = 0
+    for (let j = 0; j < n; j++) {
+      if (scores[i][j] > best) best = scores[i][j]
+    }
+    if (best >= 50) matchedPos.push(i)
+  }
+
+  // 若无任何正文命中，按长对话视口默认挂载末尾窗口的规律做尾部对齐（避免把第 38 轮错算成第 2 轮）
+  if (matchedPos.length === 0) {
+    const base = Math.max(0, n - m)
+    return mounted.map((_, idx) => base + idx + 1)
+  }
+
+  // 2. 在命中集合上执行非递减单调 DP（支持同一轮含多个 AI 回复块，同时偏好贴合末尾相对位置）
+  const k = matchedPos.length
+  const dp: number[][] = Array.from({ length: k }, () => new Array<number>(n).fill(-Infinity))
+  const parent: number[][] = Array.from({ length: k }, () => new Array<number>(n).fill(-1))
+
+  for (let idx = 0; idx < k; idx++) {
+    const domIdx = matchedPos[idx]
+    const expectedJ = Math.max(0, Math.min(n - 1, n - m + domIdx))
+    for (let j = 0; j < n; j++) {
+      const tieBias = -0.001 * Math.abs(j - expectedJ)
+      const local = scores[domIdx][j] + tieBias
+      if (idx === 0) {
+        dp[0][j] = local
+      } else {
+        let bestPrevVal = -Infinity
+        let bestPrevJ = 0
+        for (let pj = 0; pj <= j; pj++) {
+          const stepBonus = pj < j ? 0.02 : 0
+          const val = dp[idx - 1][pj] + stepBonus
+          if (val > bestPrevVal) {
+            bestPrevVal = val
+            bestPrevJ = pj
+          }
+        }
+        dp[idx][j] = bestPrevVal + local
+        parent[idx][j] = bestPrevJ
+      }
+    }
+  }
+
+  let endJ = 0
+  for (let j = 1; j < n; j++) {
+    if (dp[k - 1][j] > dp[k - 1][endJ]) endJ = j
+  }
+
+  const resolved: Array<number | null> = new Array(m).fill(null)
+  let curJ = endJ
+  for (let idx = k - 1; idx >= 0; idx--) {
+    resolved[matchedPos[idx]] = meta.turns[curJ].turnIndex
+    curJ = parent[idx][curJ]
+  }
+
+  // 3. 对未命中回复按相邻锚点插值/外推（例如刚流式完成、尚未刷盘的最后一轮）
+  for (let i = 0; i < m; i++) {
+    if (resolved[i] !== null) continue
+    let prev = -1
+    for (let p = i - 1; p >= 0; p--) {
+      if (resolved[p] !== null) {
+        prev = p
+        break
+      }
+    }
+    let next = -1
+    for (let q = i + 1; q < m; q++) {
+      if (resolved[q] !== null) {
+        next = q
+        break
+      }
+    }
+    if (prev >= 0 && next >= 0) {
+      const low = resolved[prev]!
+      const high = resolved[next]!
+      resolved[i] = Math.min(high, Math.max(low, low + (i - prev)))
+    } else if (prev >= 0) {
+      resolved[i] = resolved[prev]! + (i - prev)
+    } else if (next >= 0) {
+      resolved[i] = Math.max(1, resolved[next]! - (next - i))
+    } else {
+      resolved[i] = Math.max(1, n - m + i + 1)
+    }
+  }
+
+  return resolved.map((v, idx) => v ?? idx + 1)
+}
+
+/**
+ * 守护进程侧二次兜底校验：当调用方提供回复正文/用户消息指纹时，即便前端尚未拉取完元数据也能定位到真实轮次。
+ */
+export function resolveTurnIndexFromHints(
+  meta: ConversationTurnsMeta,
+  turnIndexHint: number | undefined,
+  responseHeadHint?: string,
+  responseTailHint?: string,
+  userHint?: string,
+): number | undefined {
+  if (meta.turns.length === 0) return turnIndexHint
+  const probe: MountedResponseProbe = {
+    headKey: normalizeMatchKey(responseHeadHint || '').slice(0, 72),
+    tailKey: normalizeMatchKey(responseTailHint || '').slice(-72),
+    userKey: normalizeMatchKey(userHint || '').slice(0, 72),
+  }
+  if (!probe.headKey && !probe.tailKey && !probe.userKey) {
+    return turnIndexHint
+  }
+
+  let bestTurn: number | undefined
+  let bestScore = 0
+  for (const turn of meta.turns) {
+    const score = scoreProbeAgainstTurn(probe, turn)
+    // 同分时优先更靠后的轮次（与末尾优先习惯一致）
+    if (score > bestScore || (score === bestScore && score >= 80 && bestTurn !== undefined && turn.turnIndex > bestTurn)) {
+      bestScore = score
+      bestTurn = turn.turnIndex
+    }
+  }
+  return bestScore >= 80 && bestTurn !== undefined ? bestTurn : turnIndexHint
 }

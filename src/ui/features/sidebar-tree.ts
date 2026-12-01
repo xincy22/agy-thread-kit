@@ -324,16 +324,9 @@ function buildBranchRowElement(
   titleEl.title = node.conversation.title
   row.appendChild(titleEl)
 
-  // 右侧元信息容器：默认展示轮次胶囊、运行脉冲点与折叠分支数；行悬停时与操作菜单平滑交叉淡入，不挤压标题
+  // 右侧元信息容器：仅展示运行脉冲点与折叠分支数；行悬停时与操作菜单平滑交叉淡入，不挤压标题
   const metaWrap = ctx.doc.createElement('div')
   metaWrap.className = 'atk-tree-row-meta'
-
-  if (node.forkTurnIndex) {
-    const turnTag = ctx.doc.createElement('span')
-    turnTag.className = 'atk-tree-turn-tag'
-    turnTag.textContent = `#${node.forkTurnIndex}`
-    metaWrap.appendChild(turnTag)
-  }
 
   if (node.conversation.running || (node.collapsed && node.hasRunningDescendant)) {
     const dot = ctx.doc.createElement('span')

@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   buildForkHydrationPayload,
   cleanUserContent,
+  extractHeadTailKey,
   extractInheritedForkContext,
+  matchMountedResponsesToTurns,
   parseHydrationSystemMessageTurns,
   parseTranscriptTurns,
+  parseTranscriptTurnsMeta,
+  resolveTurnIndexFromHints,
   sliceTurnsUpTo,
 } from '../src/core/transcript.ts'
 
@@ -214,5 +218,70 @@ describe('core/transcript', () => {
       assistantText: '',
       toolNames: ['edit_file'],
     })
+  })
+
+  it('aligns lazy-loaded tail DOM responses in a 38-turn conversation to exact transcript turn numbers', () => {
+    const lines: string[] = []
+    for (let t = 1; t <= 38; t++) {
+      lines.push(
+        JSON.stringify({
+          step_index: t * 3,
+          type: 'USER_INPUT',
+          content: `<USER_REQUEST>\n第 ${t} 轮需求：处理模块 mod_${t}\n</USER_REQUEST>`,
+        }),
+      )
+      if (t === 38) {
+        lines.push(
+          JSON.stringify({
+            step_index: t * 3 + 1,
+            type: 'PLANNER_RESPONSE',
+            content: '分层与三模块解耦审计已通过，准备跑单测。',
+          }),
+        )
+        lines.push(
+          JSON.stringify({
+            step_index: t * 3 + 2,
+            type: 'PLANNER_RESPONSE',
+            content:
+              '### TL;DR\n\n已彻底切换为 **DSH 风格极简异步 PTC**，详见 [loop.py](file:///c:/repo/loop.py)，看完告诉我那几处不稳定点怎么定夺。',
+          }),
+        )
+      } else {
+        lines.push(
+          JSON.stringify({
+            step_index: t * 3 + 1,
+            type: 'PLANNER_RESPONSE',
+            content: `已完成第 ${t} 轮修改，详见 [file_${t}.py](file:///c:/repo/file_${t}.py)。`,
+          }),
+        )
+      }
+    }
+
+    const meta = parseTranscriptTurnsMeta('conv-long-38', lines.join('\n'))
+    expect(meta.totalTurns).toBe(38)
+
+    // Simulate Antigravity lazy-loading only the last 2 turns (#37 and #38) as rendered plain text (Markdown stripped)
+    const dom37 = extractHeadTailKey('已完成第 37 轮修改，详见 file_37.py。')
+    const dom38 = extractHeadTailKey(
+      'TL;DR 已彻底切换为 DSH 风格极简异步 PTC，详见 loop.py，看完告诉我那几处不稳定点怎么定夺。',
+    )
+    const aligned = matchMountedResponsesToTurns(
+      [
+        { headKey: dom37.head, tailKey: dom37.tail, userKey: extractHeadTailKey('第 37 轮需求：处理模块 mod_37').head },
+        { headKey: dom38.head, tailKey: dom38.tail, userKey: extractHeadTailKey('第 38 轮需求：处理模块 mod_38').head },
+      ],
+      meta,
+    )
+    expect(aligned).toEqual([37, 38])
+
+    // Backend hint disambiguation overrides stale DOM index (2) back to exact turn 38
+    const resolved = resolveTurnIndexFromHints(
+      meta,
+      2,
+      'TL;DR 已彻底切换为 DSH 风格极简异步 PTC',
+      '详见 loop.py，看完告诉我那几处不稳定点怎么定夺。',
+      '第 38 轮需求：处理模块 mod_38',
+    )
+    expect(resolved).toBe(38)
   })
 })

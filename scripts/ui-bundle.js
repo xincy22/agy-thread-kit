@@ -764,7 +764,7 @@
   function createTooltipController(doc, win) {
     let activeEl = null;
     let activeAnchor = null;
-    let pendingAnchor = null;
+    let pendingAnchor2 = null;
     let showTimer = null;
     let lastClosedAt = 0;
     let recentPointerDown = false;
@@ -774,7 +774,7 @@
         clearTimeout(showTimer);
         showTimer = null;
       }
-      pendingAnchor = null;
+      pendingAnchor2 = null;
     }
     function hide() {
       clearTimer();
@@ -846,18 +846,18 @@
         renderFor(anchorEl);
         return;
       }
-      pendingAnchor = anchorEl;
+      pendingAnchor2 = anchorEl;
       showTimer = setTimeout(() => {
         showTimer = null;
-        const target = pendingAnchor;
-        pendingAnchor = null;
+        const target = pendingAnchor2;
+        pendingAnchor2 = null;
         if (target) renderFor(target);
       }, delay);
     }
     const onMouseOver = (evt) => {
       const anchor = findTipAnchor(evt.target);
       if (!anchor) return;
-      if (anchor === activeAnchor || anchor === pendingAnchor) return;
+      if (anchor === activeAnchor || anchor === pendingAnchor2) return;
       scheduleShow(anchor, false);
     };
     const onMouseOut = (evt) => {
@@ -865,7 +865,7 @@
       if (!anchor) return;
       const related = evt.relatedTarget;
       if (related && anchor.contains(related)) return;
-      if (pendingAnchor === anchor) {
+      if (pendingAnchor2 === anchor) {
         clearTimer();
       }
       if (activeAnchor === anchor) {
@@ -883,7 +883,7 @@
       if (!anchor) return;
       const related = evt.relatedTarget;
       if (related && anchor.contains(related)) return;
-      if (pendingAnchor === anchor) clearTimer();
+      if (pendingAnchor2 === anchor) clearTimer();
       if (activeAnchor === anchor) hide();
     };
     const onPointerDown = () => {
@@ -918,7 +918,7 @@
     function prune() {
       if (activeAnchor && !activeAnchor.isConnected) {
         hide();
-      } else if (pendingAnchor && !pendingAnchor.isConnected) {
+      } else if (pendingAnchor2 && !pendingAnchor2.isConnected) {
         clearTimer();
       }
     }
@@ -1299,12 +1299,30 @@
   var HISTORY_ROOT_CLASS = "atk-branch-history";
   var FALLBACK_SCROLLER_CLASS = "atk-branch-history-scroller";
   var RETRY_COOLDOWN_MS = 5e3;
+  var INITIAL_VISIBLE_TURNS = 4;
+  var LOAD_MORE_BATCH = 6;
+  var SCROLL_TOP_TRIGGER_PX = 180;
+  var SCROLL_LOAD_COOLDOWN_MS = 140;
   var historyCache = /* @__PURE__ */ new Map();
   var inFlightKeys = /* @__PURE__ */ new Set();
   var failedUntil = /* @__PURE__ */ new Map();
   var collapsedState = /* @__PURE__ */ new Map();
+  var visibleCountMap = /* @__PURE__ */ new Map();
   var autoScrolledIds = /* @__PURE__ */ new Set();
   var lastActiveConvId = null;
+  var pendingAnchor = null;
+  var activeScrollCleanup = null;
+  var boundScrollTarget = null;
+  var boundScrollConvId = null;
+  var lastLoadTriggerAt = 0;
+  function detachScrollLoader() {
+    if (activeScrollCleanup) {
+      activeScrollCleanup();
+      activeScrollCleanup = null;
+    }
+    boundScrollTarget = null;
+    boundScrollConvId = null;
+  }
   function findRealScrollViewport(convView) {
     const primaryMatches = Array.from(
       convView.querySelectorAll(
@@ -1368,6 +1386,7 @@
     };
   }
   function clearHistoryFromView(convView) {
+    detachScrollLoader();
     for (const el of convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
       el.remove();
     }
@@ -1392,16 +1411,104 @@
     if (fallbackTitle && fallbackTitle !== "Untitled") return fallbackTitle;
     return strings.untitled;
   }
-  function buildHistoryDom(ctx, payload, collapsed, effectiveHydrated, inColumn, sig) {
+  function requestLoadMore(ctx, convId, totalTurns, scrollEl, loadAll) {
+    const current = visibleCountMap.get(convId) ?? Math.min(totalTurns, INITIAL_VISIBLE_TURNS);
+    if (current >= totalTurns) return false;
+    const nextCount = loadAll ? totalTurns : Math.min(totalTurns, current + LOAD_MORE_BATCH);
+    if (nextCount <= current) return false;
+    visibleCountMap.set(convId, nextCount);
+    pendingAnchor = {
+      scrollEl,
+      prevHeight: scrollEl.scrollHeight,
+      prevTop: scrollEl.scrollTop
+    };
+    branchHistoryFeature.sync(ctx);
+    return true;
+  }
+  function bindScrollUpLoader(ctx, convId, totalTurns, scrollEl, hasMore) {
+    if (!hasMore) {
+      if (boundScrollConvId === convId) {
+        detachScrollLoader();
+      }
+      return;
+    }
+    if (boundScrollTarget === scrollEl && boundScrollConvId === convId) return;
+    detachScrollLoader();
+    boundScrollTarget = scrollEl;
+    boundScrollConvId = convId;
+    let lastTop = scrollEl.scrollTop;
+    const tryLoad = () => {
+      const now = Date.now();
+      if (now - lastLoadTriggerAt < SCROLL_LOAD_COOLDOWN_MS) return;
+      if (collapsedState.get(convId)) return;
+      lastLoadTriggerAt = now;
+      requestLoadMore(ctx, convId, totalTurns, scrollEl, false);
+    };
+    const onScroll = () => {
+      const curTop = scrollEl.scrollTop;
+      const scrollingUp = curTop < lastTop;
+      lastTop = curTop;
+      if (scrollingUp && curTop <= SCROLL_TOP_TRIGGER_PX) {
+        tryLoad();
+      }
+    };
+    const onWheel = (evt) => {
+      if (evt.deltaY < 0 && scrollEl.scrollTop <= SCROLL_TOP_TRIGGER_PX) {
+        tryLoad();
+      }
+    };
+    scrollEl.addEventListener("scroll", onScroll, { passive: true });
+    scrollEl.addEventListener("wheel", onWheel, { passive: true });
+    activeScrollCleanup = () => {
+      scrollEl.removeEventListener("scroll", onScroll);
+      scrollEl.removeEventListener("wheel", onWheel);
+    };
+  }
+  function scheduleInitialBottomScroll(win, scrollEl) {
+    let userTouched = false;
+    const cancel = () => {
+      userTouched = true;
+      cleanup();
+    };
+    const cleanup = () => {
+      scrollEl.removeEventListener("wheel", cancel);
+      scrollEl.removeEventListener("pointerdown", cancel);
+      scrollEl.removeEventListener("touchstart", cancel);
+    };
+    scrollEl.addEventListener("wheel", cancel, { passive: true, once: true });
+    scrollEl.addEventListener("pointerdown", cancel, { passive: true, once: true });
+    scrollEl.addEventListener("touchstart", cancel, { passive: true, once: true });
+    const pinOnce = () => {
+      if (userTouched || !scrollEl.isConnected) return;
+      if (scrollEl.scrollHeight > scrollEl.clientHeight) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    };
+    if (typeof win.requestAnimationFrame === "function") {
+      win.requestAnimationFrame(pinOnce);
+    } else {
+      setTimeout(pinOnce, 0);
+    }
+    setTimeout(pinOnce, 90);
+    setTimeout(() => {
+      pinOnce();
+      cleanup();
+    }, 220);
+  }
+  function buildHistoryDom(ctx, payload, visibleCount, collapsed, effectiveHydrated, mount, sig) {
     const { doc, win } = ctx;
     const strings = ctx.getStrings();
     const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle);
+    const total = payload.turns.length;
+    const sliceStart = Math.max(0, total - Math.max(1, visibleCount));
+    const visibleTurns = total > 0 ? payload.turns.slice(sliceStart) : [];
+    const hiddenCount = sliceStart;
     const root = markOwned(doc.createElement("section"));
     root.className = HISTORY_ROOT_CLASS;
     root.setAttribute("data-atk-sig", sig);
-    root.setAttribute("data-atk-in-column", inColumn ? "1" : "0");
+    root.setAttribute("data-atk-in-column", mount.inColumn ? "1" : "0");
     root.setAttribute("data-collapsed", collapsed ? "true" : "false");
-    root.setAttribute("aria-label", strings.historyBanner(parentTitle, payload.turns.length));
+    root.setAttribute("aria-label", strings.historyBanner(parentTitle, total));
     const header = markOwned(doc.createElement("div"));
     header.className = "atk-hist-header";
     const headerLeft = doc.createElement("div");
@@ -1417,7 +1524,7 @@
     forkIcon.classList.add("atk-hist-fork-icon");
     const summary = doc.createElement("span");
     summary.className = "atk-hist-summary";
-    summary.textContent = strings.historyBanner(parentTitle, payload.turns.length);
+    summary.textContent = strings.historyBanner(parentTitle, total);
     toggleMain.append(chevWrap, forkIcon, summary);
     toggleMain.addEventListener("click", (evt) => {
       evt.stopPropagation();
@@ -1465,12 +1572,35 @@
     body.setAttribute("data-collapsed", collapsed ? "true" : "false");
     const bodyInner = doc.createElement("div");
     bodyInner.className = "atk-hist-body-inner";
-    if (payload.turns.length === 0) {
+    if (visibleTurns.length === 0) {
       const emptyEl = doc.createElement("div");
       emptyEl.className = "atk-hist-empty";
       emptyEl.textContent = strings.historyEmptyNotice;
       bodyInner.appendChild(emptyEl);
     } else {
+      if (hiddenCount > 0) {
+        const loadMoreBar = markOwned(doc.createElement("div"));
+        loadMoreBar.className = "atk-hist-load-more";
+        loadMoreBar.setAttribute("data-atk-remaining", String(hiddenCount));
+        const moreBtn = markOwned(doc.createElement("button"));
+        moreBtn.type = "button";
+        moreBtn.className = "atk-hist-load-more-btn";
+        moreBtn.textContent = `\u2191 ${strings.historyLoadEarlier}`;
+        moreBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, false);
+        });
+        const allBtn = markOwned(doc.createElement("button"));
+        allBtn.type = "button";
+        allBtn.className = "atk-hist-load-all-btn";
+        allBtn.textContent = strings.historyLoadAll;
+        allBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          requestLoadMore(ctx, payload.conversationId, total, mount.scrollEl, true);
+        });
+        loadMoreBar.append(moreBtn, allBtn);
+        bodyInner.appendChild(loadMoreBar);
+      }
       const sourceIds = new Set(payload.turns.map((t) => t.sourceConversationId).filter(Boolean));
       const hasMultiSegments = sourceIds.size > 1;
       let prevSourceId = "";
@@ -1487,8 +1617,8 @@
         copyLabel: strings.copyCode,
         copiedLabel: strings.copiedCode
       };
-      for (let i = 0; i < payload.turns.length; i++) {
-        const turn = payload.turns[i];
+      for (let i = 0; i < visibleTurns.length; i++) {
+        const turn = visibleTurns[i];
         if (hasMultiSegments && turn.sourceConversationId && turn.sourceConversationId !== prevSourceId) {
           prevSourceId = turn.sourceConversationId;
           const segTitle = resolveDisplayParentTitle(ctx, turn.sourceConversationId, turn.sourceTitle);
@@ -1561,6 +1691,8 @@
         if (lastActiveConvId) {
           autoScrolledIds.delete(lastActiveConvId);
         }
+        detachScrollLoader();
+        pendingAnchor = null;
         lastActiveConvId = activeId;
       }
       if (!activeId) {
@@ -1604,6 +1736,13 @@
       const hasNativeTurns = queryAll(convView, HOST_SELECTORS.agentResponse).length > 0 || Boolean(convView.querySelector('[data-testid="user-input-step"], [data-testid="user-message-bubble"]'));
       const effectiveHydrated = payload.hydrated || hasNativeTurns;
       const collapsed = collapsedState.get(activeId) ?? false;
+      const total = payload.turns.length;
+      const visibleCount = Math.min(
+        total,
+        visibleCountMap.get(activeId) ?? Math.min(total, INITIAL_VISIBLE_TURNS)
+      );
+      const hasMore = !collapsed && visibleCount < total;
+      bindScrollUpLoader(ctx, activeId, total, mount.scrollEl, hasMore);
       const strings = ctx.getStrings();
       const parentTitle = resolveDisplayParentTitle(ctx, payload.parentId, payload.parentTitle);
       const sig = [
@@ -1611,13 +1750,14 @@
         collapsed ? "1" : "0",
         effectiveHydrated ? "1" : "0",
         mount.inColumn ? "1" : "0",
+        String(visibleCount),
         parentTitle,
         strings.historyCollapse,
-        String(payload.turns.length),
+        String(total),
         payload.turns.map((t) => `${t.turnIndex}:${t.userText.length}:${t.assistantText.length}`).join(",")
       ].join("|");
       const existingAll = Array.from(convView.querySelectorAll(`.${HISTORY_ROOT_CLASS}`));
-      let currentEl = findDirectChildByClass(mount.host, HISTORY_ROOT_CLASS);
+      const currentEl = findDirectChildByClass(mount.host, HISTORY_ROOT_CLASS);
       for (const el of existingAll) {
         if (el !== currentEl) el.remove();
       }
@@ -1627,29 +1767,29 @@
         }
         return;
       }
-      const nextEl = buildHistoryDom(ctx, payload, collapsed, effectiveHydrated, mount.inColumn, sig);
+      const nextEl = buildHistoryDom(ctx, payload, visibleCount, collapsed, effectiveHydrated, mount, sig);
       if (currentEl) {
         currentEl.replaceWith(nextEl);
       } else {
         mount.host.prepend(nextEl);
       }
-      if (!hasNativeTurns && !collapsed && payload.turns.length > 0 && !autoScrolledIds.has(activeId)) {
-        autoScrolledIds.add(activeId);
-        const scrollEl = mount.scrollEl;
-        const scrollToBottom = () => {
-          if (!scrollEl.isConnected) return;
-          if (scrollEl.scrollTop <= 4 && scrollEl.scrollHeight > scrollEl.clientHeight) {
-            scrollEl.scrollTop = scrollEl.scrollHeight;
-          }
-        };
-        if (typeof ctx.win.requestAnimationFrame === "function") {
-          ctx.win.requestAnimationFrame(scrollToBottom);
-        } else {
-          setTimeout(scrollToBottom, 0);
+      if (pendingAnchor && pendingAnchor.scrollEl === mount.scrollEl) {
+        const { prevHeight, prevTop } = pendingAnchor;
+        pendingAnchor = null;
+        const delta = mount.scrollEl.scrollHeight - prevHeight;
+        if (delta > 0) {
+          mount.scrollEl.scrollTop = prevTop + delta;
         }
+        return;
+      }
+      if (!hasNativeTurns && !collapsed && total > 0 && !autoScrolledIds.has(activeId)) {
+        autoScrolledIds.add(activeId);
+        scheduleInitialBottomScroll(ctx.win, mount.scrollEl);
       }
     },
     unmount(ctx) {
+      detachScrollLoader();
+      pendingAnchor = null;
       for (const el of ctx.doc.querySelectorAll(`.${HISTORY_ROOT_CLASS}`)) {
         el.remove();
       }
@@ -1660,6 +1800,7 @@
       inFlightKeys.clear();
       failedUntil.clear();
       collapsedState.clear();
+      visibleCountMap.clear();
       autoScrolledIds.clear();
       lastActiveConvId = null;
     }
@@ -2264,12 +2405,6 @@
     row.appendChild(titleEl);
     const metaWrap = ctx.doc.createElement("div");
     metaWrap.className = "atk-tree-row-meta";
-    if (node.forkTurnIndex) {
-      const turnTag = ctx.doc.createElement("span");
-      turnTag.className = "atk-tree-turn-tag";
-      turnTag.textContent = `#${node.forkTurnIndex}`;
-      metaWrap.appendChild(turnTag);
-    }
     if (node.conversation.running || node.collapsed && node.hasRunningDescendant) {
       const dot = ctx.doc.createElement("span");
       dot.className = "atk-running-dot";
@@ -2646,6 +2781,278 @@
     }
   };
 
+  // src/core/transcript.ts
+  function normalizeMatchKey(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const unwrappedLinks = raw.replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, "$1");
+    return unwrappedLinks.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+  }
+  function extractHeadTailKey(raw, sliceLen = 72) {
+    const fullKey = normalizeMatchKey(raw);
+    return {
+      fullKey,
+      head: fullKey.slice(0, sliceLen),
+      tail: fullKey.length > sliceLen ? fullKey.slice(-sliceLen) : fullKey
+    };
+  }
+  function keyOverlapScore(probeKey, refKey, weight, minPartial = 10) {
+    if (!probeKey || !refKey) return 0;
+    if (probeKey === refKey) return weight;
+    const shorter = probeKey.length <= refKey.length ? probeKey : refKey;
+    const longer = probeKey.length <= refKey.length ? refKey : probeKey;
+    if (shorter.length >= minPartial && longer.includes(shorter)) {
+      return Math.round(weight * 0.92);
+    }
+    if (probeKey.length >= 20 && refKey.length >= 20) {
+      const pTail = probeKey.slice(-20);
+      const pHead = probeKey.slice(0, 20);
+      if (refKey.includes(pTail) || refKey.includes(pHead)) {
+        return Math.round(weight * 0.84);
+      }
+    }
+    return 0;
+  }
+  function scoreProbeAgainstTurn(probe, turn) {
+    let tailBest = keyOverlapScore(probe.tailKey, turn.assistantTail, 100);
+    for (const st of turn.stepTails) {
+      const s = keyOverlapScore(probe.tailKey, st, 98);
+      if (s > tailBest) tailBest = s;
+    }
+    let headBest = keyOverlapScore(probe.headKey, turn.assistantHead, 80);
+    for (const sh of turn.stepHeads) {
+      const s = keyOverlapScore(probe.headKey, sh, 78);
+      if (s > headBest) headBest = s;
+    }
+    const userScore = probe.userKey && turn.userKey ? keyOverlapScore(probe.userKey, turn.userKey, 65, 4) : 0;
+    return tailBest + headBest + userScore;
+  }
+  function matchMountedResponsesToTurns(mounted, meta) {
+    const m = mounted.length;
+    if (m === 0) return [];
+    const n = meta.turns.length;
+    if (n === 0) {
+      return mounted.map((_, idx) => idx + 1);
+    }
+    const scores = mounted.map(
+      (probe) => meta.turns.map((turn) => scoreProbeAgainstTurn(probe, turn))
+    );
+    const matchedPos = [];
+    for (let i = 0; i < m; i++) {
+      let best = 0;
+      for (let j = 0; j < n; j++) {
+        if (scores[i][j] > best) best = scores[i][j];
+      }
+      if (best >= 50) matchedPos.push(i);
+    }
+    if (matchedPos.length === 0) {
+      const base = Math.max(0, n - m);
+      return mounted.map((_, idx) => base + idx + 1);
+    }
+    const k = matchedPos.length;
+    const dp = Array.from({ length: k }, () => new Array(n).fill(-Infinity));
+    const parent = Array.from({ length: k }, () => new Array(n).fill(-1));
+    for (let idx = 0; idx < k; idx++) {
+      const domIdx = matchedPos[idx];
+      const expectedJ = Math.max(0, Math.min(n - 1, n - m + domIdx));
+      for (let j = 0; j < n; j++) {
+        const tieBias = -1e-3 * Math.abs(j - expectedJ);
+        const local = scores[domIdx][j] + tieBias;
+        if (idx === 0) {
+          dp[0][j] = local;
+        } else {
+          let bestPrevVal = -Infinity;
+          let bestPrevJ = 0;
+          for (let pj = 0; pj <= j; pj++) {
+            const stepBonus = pj < j ? 0.02 : 0;
+            const val = dp[idx - 1][pj] + stepBonus;
+            if (val > bestPrevVal) {
+              bestPrevVal = val;
+              bestPrevJ = pj;
+            }
+          }
+          dp[idx][j] = bestPrevVal + local;
+          parent[idx][j] = bestPrevJ;
+        }
+      }
+    }
+    let endJ = 0;
+    for (let j = 1; j < n; j++) {
+      if (dp[k - 1][j] > dp[k - 1][endJ]) endJ = j;
+    }
+    const resolved = new Array(m).fill(null);
+    let curJ = endJ;
+    for (let idx = k - 1; idx >= 0; idx--) {
+      resolved[matchedPos[idx]] = meta.turns[curJ].turnIndex;
+      curJ = parent[idx][curJ];
+    }
+    for (let i = 0; i < m; i++) {
+      if (resolved[i] !== null) continue;
+      let prev = -1;
+      for (let p = i - 1; p >= 0; p--) {
+        if (resolved[p] !== null) {
+          prev = p;
+          break;
+        }
+      }
+      let next = -1;
+      for (let q = i + 1; q < m; q++) {
+        if (resolved[q] !== null) {
+          next = q;
+          break;
+        }
+      }
+      if (prev >= 0 && next >= 0) {
+        const low = resolved[prev];
+        const high = resolved[next];
+        resolved[i] = Math.min(high, Math.max(low, low + (i - prev)));
+      } else if (prev >= 0) {
+        resolved[i] = resolved[prev] + (i - prev);
+      } else if (next >= 0) {
+        resolved[i] = Math.max(1, resolved[next] - (next - i));
+      } else {
+        resolved[i] = Math.max(1, n - m + i + 1);
+      }
+    }
+    return resolved.map((v, idx) => v ?? idx + 1);
+  }
+
+  // src/ui/turn-resolver.ts
+  var metaCache = /* @__PURE__ */ new Map();
+  var inFlightKeys2 = /* @__PURE__ */ new Set();
+  var failedUntil2 = /* @__PURE__ */ new Map();
+  var RETRY_COOLDOWN_MS2 = 4e3;
+  function extractCleanResponseText(responseEl) {
+    const textRoot = queryOne(responseEl, HOST_SELECTORS.agentResponseText);
+    if (textRoot && !isOwnedElement(textRoot)) {
+      const raw = (textRoot.textContent || "").trim();
+      if (raw) return raw;
+    }
+    const parts = [];
+    const walk = (node) => {
+      if (node.nodeType === 3) {
+        if (node.nodeValue) parts.push(node.nodeValue);
+        return;
+      }
+      if (node.nodeType === 1) {
+        const el = node;
+        if (isOwnedElement(el) || el.classList.contains("atk-turn-bar")) return;
+        for (let i = 0; i < el.childNodes.length; i++) {
+          walk(el.childNodes[i]);
+        }
+      }
+    };
+    walk(responseEl);
+    return parts.join(" ").trim();
+  }
+  function extractCleanUserText(userEl) {
+    const content = userEl.querySelector('[data-testid="user-message-content"]') ?? userEl.querySelector('[data-testid="user-message-bubble"]') ?? userEl;
+    return (content.textContent || "").trim();
+  }
+  function mapPrecedingUserTexts(convView, responses) {
+    const out = new Array(responses.length).fill("");
+    if (responses.length === 0) return out;
+    const userEls = Array.from(
+      convView.querySelectorAll('[data-testid="user-input-step"], [data-testid="user-message-bubble"], .user-bubble')
+    ).filter((el) => !isOwnedElement(el) && !el.closest(".atk-branch-history"));
+    if (userEls.length === 0) return out;
+    const filteredUsers = userEls.filter(
+      (el) => !userEls.some((other) => other !== el && other.contains(el))
+    );
+    for (let i = 0; i < responses.length; i++) {
+      const resp = responses[i];
+      let nearest = null;
+      for (let u = 0; u < filteredUsers.length; u++) {
+        const candidate = filteredUsers[u];
+        if (typeof candidate.compareDocumentPosition === "function") {
+          const rel = candidate.compareDocumentPosition(resp);
+          if (rel & 4) {
+            nearest = candidate;
+          }
+        }
+      }
+      if (nearest) {
+        out[i] = extractCleanUserText(nearest);
+      }
+    }
+    return out;
+  }
+  function extractResponseHints(convView, responses, index) {
+    const responseEl = responses[index];
+    if (!responseEl) {
+      return { responseHeadHint: "", responseTailHint: "", userHint: "" };
+    }
+    const respText = extractCleanResponseText(responseEl);
+    const users = mapPrecedingUserTexts(convView, responses);
+    return {
+      responseHeadHint: respText.slice(0, 180),
+      responseTailHint: respText.length > 180 ? respText.slice(-180) : respText,
+      userHint: (users[index] || "").slice(0, 180)
+    };
+  }
+  function resolveMountedResponseTurns(ctx, convView, responses) {
+    const m = responses.length;
+    if (m === 0) return [];
+    const respTexts = responses.map((el) => extractCleanResponseText(el));
+    const userTexts = mapPrecedingUserTexts(convView, responses);
+    const probes = respTexts.map((txt, idx) => {
+      const ht = extractHeadTailKey(txt);
+      const uht = extractHeadTailKey(userTexts[idx] || "");
+      return {
+        headKey: ht.head,
+        tailKey: ht.tail,
+        userKey: uht.head
+      };
+    });
+    const activeId = ctx.host.getActiveConversationId();
+    let meta = null;
+    if (activeId) {
+      const firstKey = probes[0]?.tailKey.slice(-16) || "";
+      const lastKey = probes[m - 1]?.tailKey.slice(-16) || "";
+      const domSig = `${m}:${firstKey}:${lastKey}:${respTexts[m - 1]?.length ?? 0}`;
+      const cached = metaCache.get(activeId);
+      if (cached) {
+        meta = cached.meta;
+      }
+      const reqKey = `${activeId}|${domSig}`;
+      const needsFetch = !cached || cached.sig !== domSig;
+      if (needsFetch && !inFlightKeys2.has(reqKey) && Date.now() >= (failedUntil2.get(reqKey) ?? 0)) {
+        inFlightKeys2.add(reqKey);
+        void ctx.rpc.call("getConversationTurnsMeta", { conversationId: activeId }).then((res) => {
+          inFlightKeys2.delete(reqKey);
+          if (res.ok && res.data && Array.isArray(res.data.turns)) {
+            failedUntil2.delete(reqKey);
+            metaCache.set(activeId, { sig: domSig, meta: res.data });
+            if (res.data.totalTurns > 0) {
+              ctx.syncAll();
+            }
+          } else {
+            failedUntil2.set(reqKey, Date.now() + RETRY_COOLDOWN_MS2);
+          }
+        }).catch(() => {
+          inFlightKeys2.delete(reqKey);
+          failedUntil2.set(reqKey, Date.now() + RETRY_COOLDOWN_MS2);
+        });
+      }
+    }
+    const matchedTurns = meta && meta.turns.length > 0 ? matchMountedResponsesToTurns(probes, meta) : responses.map((_, idx) => idx + 1);
+    return responses.map((el, idx) => {
+      const turnIndex = matchedTurns[idx] ?? idx + 1;
+      el.setAttribute("data-atk-resolved-turn", String(turnIndex));
+      const respText = respTexts[idx] || "";
+      return {
+        turnIndex,
+        responseHeadHint: respText.slice(0, 180),
+        responseTailHint: respText.length > 180 ? respText.slice(-180) : respText,
+        userHint: (userTexts[idx] || "").slice(0, 180)
+      };
+    });
+  }
+  function resetTurnResolverCache() {
+    metaCache.clear();
+    inFlightKeys2.clear();
+    failedUntil2.clear();
+  }
+
   // src/ui/features/turn-bookmarks.ts
   var BM_BTN_CLASS = "atk-bookmark-btn";
   var BM_PILL_CLASS = "atk-bookmark-summary-btn";
@@ -2655,7 +3062,7 @@
   }
   function scrollToTurn(doc, convView, turnIndex) {
     const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
-    const target = responses[turnIndex - 1];
+    const target = responses.find((el) => Number(el.getAttribute("data-atk-resolved-turn")) === turnIndex) ?? responses[turnIndex - 1];
     if (!isHtmlElement(target)) return;
     if (typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -2795,9 +3202,10 @@
       const bookmarkedTurns = new Map(bookmarks.map((b) => [b.turnIndex, b]));
       const strings = ctx.getStrings();
       const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
+      const resolvedTurns = resolveMountedResponseTurns(ctx, convView, responses);
       for (let i = 0; i < responses.length; i++) {
         const responseEl = responses[i];
-        const turnIndex = i + 1;
+        const turnIndex = resolvedTurns[i]?.turnIndex ?? i + 1;
         const isLast = i === responses.length - 1;
         const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc);
         const existingBtn = responseEl.querySelector(`.${BM_BTN_CLASS}`);
@@ -2910,7 +3318,7 @@
     }
     return track;
   }
-  async function performFork(ctx, btn, turnIndex, askCustomTitle) {
+  async function performFork(ctx, btn, turnIndex, hints, askCustomTitle) {
     const activeId = ctx.host.getActiveConversationId();
     if (!activeId) return;
     const strings = ctx.getStrings();
@@ -2935,6 +3343,9 @@
         {
           sourceConversationId: activeId,
           turnIndex,
+          responseHeadHint: hints.responseHeadHint || void 0,
+          responseTailHint: hints.responseTailHint || void 0,
+          userHint: hints.userHint || void 0,
           customTitle,
           sourceTitleHint: current?.title,
           projectIdHint: current?.projectId
@@ -2967,11 +3378,12 @@
       const convView = findPrimaryConversationView(ctx.doc);
       if (!convView) return;
       const responses = queryAll(convView, HOST_SELECTORS.agentResponse);
+      const resolvedTurns = resolveMountedResponseTurns(ctx, convView, responses);
       const strings = ctx.getStrings();
       const showHoverGuide = ctx.getState().settings.showHoverCutLine;
       for (let i = 0; i < responses.length; i++) {
         const responseEl = responses[i];
-        const turnIndex = i + 1;
+        const turnIndex = resolvedTurns[i]?.turnIndex ?? i + 1;
         const isLast = i === responses.length - 1;
         const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc);
         const existingBtn = responseEl.querySelector(`.${FORK_BTN_CLASS}`);
@@ -3011,7 +3423,12 @@
           btn.addEventListener("click", (evt) => {
             evt.stopPropagation();
             const t = Number(btn?.getAttribute("data-atk-turn") || "1");
-            void performFork(ctx, btn, t, evt.shiftKey);
+            const liveConv = findPrimaryConversationView(ctx.doc);
+            const liveResponses = liveConv ? queryAll(liveConv, HOST_SELECTORS.agentResponse) : [];
+            const liveRespEl = btn?.closest(HOST_SELECTORS.agentResponse.primary) ?? btn?.closest(".atk-turn-bar")?.parentElement ?? null;
+            const liveIdx = liveRespEl ? liveResponses.indexOf(liveRespEl) : -1;
+            const hints = liveConv && liveIdx >= 0 ? extractResponseHints(liveConv, liveResponses, liveIdx) : { responseHeadHint: "", responseTailHint: "", userHint: "" };
+            void performFork(ctx, btn, t, hints, evt.shiftKey);
           });
         }
         if (bar.firstElementChild !== track) {
@@ -3053,17 +3470,18 @@
         btn.remove();
         if (responseEl) pruneEmptyTurnActionBar(responseEl);
       }
+      resetTurnResolverCache();
     }
   };
 
   // src/ui/i18n.ts
   var ZH_STRINGS = {
     forkBtn: "\u5206\u53C9",
-    forkTip: (turn) => `\u4ECE\u7B2C ${turn} \u8F6E\u521B\u5EFA\u5206\u652F`,
+    forkTip: () => "\u4ECE\u6B64\u5904\u521B\u5EFA\u5206\u652F",
     forkTipSub: "+ \u70B9\u51FB\u81EA\u5B9A\u4E49\u540D\u79F0",
-    forkTrackHint: (turn) => turn <= 1 ? "\u7EE7\u627F\u7B2C 1 \u8F6E \xB7 \u5728\u6B64\u5206\u53C9" : `\u7EE7\u627F 1\u2013${turn} \u8F6E \xB7 \u5728\u6B64\u5206\u53C9`,
+    forkTrackHint: () => "\u4FDD\u7559\u6B64\u524D\u4E0A\u4E0B\u6587 \xB7 \u5728\u6B64\u5206\u53C9",
     forking: "\u6B63\u5728\u5206\u53C9...",
-    forkSuccess: (title, turn) => `\u5DF2\u4ECE\u7B2C ${turn} \u8F6E\u5206\u53C9\u51FA\u300C${title}\u300D`,
+    forkSuccess: (title) => `\u5DF2\u521B\u5EFA\u5206\u652F\u300C${title}\u300D`,
     forkFailed: (err) => `\u5206\u53C9\u5931\u8D25\uFF1A${err}`,
     customForkTitle: "\u521B\u5EFA\u5206\u652F\uFF08\u81EA\u5B9A\u4E49\u540D\u79F0\uFF09",
     customForkPlaceholder: "\u8F93\u5165\u65B0\u5206\u652F\u540D\u79F0...",
@@ -3104,14 +3522,16 @@
     deleteFailed: (err) => `\u5220\u9664\u5206\u652F\u5931\u8D25\uFF1A${err}`,
     expandAll: "\u5C55\u5F00\u5168\u90E8\u5206\u652F",
     collapseAll: "\u6536\u8D77\u5168\u90E8\u5206\u652F",
-    historyBanner: (parentTitle, count) => `\u7EE7\u627F\u81EA\u300C${parentTitle}\u300D\xB7 ${count} \u8F6E\u5386\u53F2\u5BF9\u8BDD`,
+    historyBanner: (parentTitle) => `\u7EE7\u627F\u81EA\u300C${parentTitle}\u300D\u7684\u5386\u53F2\u5BF9\u8BDD`,
     historyPendingHint: "\u9996\u6761\u6D88\u606F\u81EA\u52A8\u6CE8\u5165\u4E0A\u4E0B\u6587",
     historyOpenSource: "\u539F\u5BF9\u8BDD",
     historyCollapse: "\u6536\u8D77\u5386\u53F2",
     historyExpand: "\u5C55\u5F00\u5386\u53F2",
-    historyDivider: (parentTitle, turn) => `\u4ECE\u300C${parentTitle}\u300D\u7B2C ${turn} \u8F6E\u5206\u53C9 \xB7 \u4EE5\u4E0B\u4E3A\u672C\u5206\u652F\u65B0\u5BF9\u8BDD`,
+    historyDivider: (parentTitle) => `\u5206\u53C9\u81EA\u300C${parentTitle}\u300D\xB7 \u4EE5\u4E0B\u4E3A\u672C\u5206\u652F\u65B0\u5BF9\u8BDD`,
     historySegmentFrom: (title) => `\u7EE7\u627F\u81EA\u300C${title}\u300D`,
     historyToolsUsed: (count, preview) => `\u8C03\u7528\u4E86 ${count} \u4E2A\u5DE5\u5177\uFF1A${preview}`,
+    historyLoadEarlier: "\u5411\u4E0A\u6EDA\u52A8\u6216\u70B9\u51FB\u52A0\u8F7D\u66F4\u65E9\u5386\u53F2",
+    historyLoadAll: "\u5168\u90E8\u52A0\u8F7D",
     historyEmptyNotice: "\u6682\u65E0\u53EF\u56DE\u653E\u7684\u5386\u53F2\u8F6E\u6B21\uFF0C\u53D1\u9001\u6D88\u606F\u5373\u53EF\u5728\u672C\u5206\u652F\u7EE7\u7EED\u5BF9\u8BDD\u3002",
     copyCode: "\u590D\u5236",
     copiedCode: "\u5DF2\u590D\u5236",
@@ -3120,11 +3540,11 @@
   };
   var EN_STRINGS = {
     forkBtn: "Fork",
-    forkTip: (turn) => `Fork from Turn #${turn}`,
+    forkTip: () => "Fork branch from here",
     forkTipSub: "+ Click to name branch",
-    forkTrackHint: (turn) => turn <= 1 ? "Keep #1 \xB7 Split here" : `Keep #1\u2013${turn} \xB7 Split here`,
+    forkTrackHint: () => "Keep prior context \xB7 Fork here",
     forking: "Forking...",
-    forkSuccess: (title, turn) => `Forked "${title}" from Turn #${turn}`,
+    forkSuccess: (title) => `Forked branch "${title}"`,
     forkFailed: (err) => `Fork failed: ${err}`,
     customForkTitle: "Fork Branch (Custom Title)",
     customForkPlaceholder: "Enter branch title...",
@@ -3165,14 +3585,16 @@
     deleteFailed: (err) => `Failed to delete branch: ${err}`,
     expandAll: "Expand all branches",
     collapseAll: "Collapse all branches",
-    historyBanner: (parentTitle, count) => `Inherited from "${parentTitle}" \xB7 ${count} prior turn${count > 1 ? "s" : ""}`,
+    historyBanner: (parentTitle) => `Inherited history from "${parentTitle}"`,
     historyPendingHint: "Context injects on first message",
     historyOpenSource: "Source",
     historyCollapse: "Collapse",
     historyExpand: "Expand",
-    historyDivider: (parentTitle, turn) => `Forked from "${parentTitle}" Turn #${turn} \xB7 New branch messages below`,
+    historyDivider: (parentTitle) => `Forked from "${parentTitle}" \xB7 New branch messages below`,
     historySegmentFrom: (title) => `From "${title}"`,
     historyToolsUsed: (count, preview) => `Used ${count} tool${count > 1 ? "s" : ""}: ${preview}`,
+    historyLoadEarlier: "Scroll up or click to load earlier history",
+    historyLoadAll: "Load all",
     historyEmptyNotice: "No prior transcript turns available to preview; send a message to continue in this branch.",
     copyCode: "Copy",
     copiedCode: "Copied",
@@ -4522,6 +4944,40 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-header {
   text-align: center;
 }
 
+.atk-hist-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 4px 0 2px;
+}
+
+.atk-hist-load-more-btn,
+.atk-hist-load-all-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--ag-cs-border-1, var(--border, rgba(148, 163, 184, 0.22)));
+  background: var(--ag-cs-pill-bg, color-mix(in srgb, var(--foreground, #e5e7eb) 4.5%, transparent));
+  color: var(--muted-foreground, #94a3b8);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.atk-hist-load-more-btn:hover,
+.atk-hist-load-all-btn:hover {
+  background: var(--ag-cs-hover-wash, color-mix(in srgb, var(--primary, #4f7df3) 10%, transparent));
+  border-color: color-mix(in srgb, var(--ag-cs-accent, var(--primary, #4f7df3)) 32%, transparent);
+  color: var(--foreground, #eef2f7);
+}
+
 .atk-hist-segment {
   display: flex;
   align-items: center;
@@ -4553,6 +5009,8 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-header {
   flex-direction: column;
   gap: 10px;
   opacity: 0.94;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
   transition: opacity 140ms ease;
 }
 
@@ -5002,6 +5460,7 @@ html[data-ag-cs-style][data-ag-cs-theme="light"] .atk-hist-user-bubble {
         }
       }
       mountedFeatures.clear();
+      resetTurnResolverCache();
       tooltips.destroy();
       popovers.destroy();
       toast.destroy();

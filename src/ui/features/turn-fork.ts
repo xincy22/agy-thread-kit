@@ -8,6 +8,11 @@ import {
   isAgentResponseStreaming,
   queryAll,
 } from '../selectors.ts'
+import {
+  extractResponseHints,
+  resetTurnResolverCache,
+  resolveMountedResponseTurns,
+} from '../turn-resolver.ts'
 import type { FeatureModule, UiContext } from './types.ts'
 
 const FORK_BTN_CLASS = 'atk-turn-fork-btn'
@@ -49,6 +54,7 @@ async function performFork(
   ctx: UiContext,
   btn: HTMLButtonElement,
   turnIndex: number,
+  hints: { responseHeadHint: string; responseTailHint: string; userHint: string },
   askCustomTitle: boolean,
 ): Promise<void> {
   const activeId = ctx.host.getActiveConversationId()
@@ -78,6 +84,9 @@ async function performFork(
       {
         sourceConversationId: activeId,
         turnIndex,
+        responseHeadHint: hints.responseHeadHint || undefined,
+        responseTailHint: hints.responseTailHint || undefined,
+        userHint: hints.userHint || undefined,
         customTitle,
         sourceTitleHint: current?.title,
         projectIdHint: current?.projectId,
@@ -113,12 +122,13 @@ export const turnForkFeature: FeatureModule = {
     if (!convView) return
 
     const responses = queryAll(convView, HOST_SELECTORS.agentResponse)
+    const resolvedTurns = resolveMountedResponseTurns(ctx, convView, responses)
     const strings = ctx.getStrings()
     const showHoverGuide = ctx.getState().settings.showHoverCutLine
 
     for (let i = 0; i < responses.length; i++) {
       const responseEl = responses[i]
-      const turnIndex = i + 1
+      const turnIndex = resolvedTurns[i]?.turnIndex ?? i + 1
       const isLast = i === responses.length - 1
       const streaming = isAgentResponseStreaming(responseEl, isLast, convView, ctx.doc)
 
@@ -162,7 +172,18 @@ export const turnForkFeature: FeatureModule = {
         btn.addEventListener('click', (evt) => {
           evt.stopPropagation()
           const t = Number(btn?.getAttribute('data-atk-turn') || '1')
-          void performFork(ctx, btn!, t, evt.shiftKey)
+          const liveConv = findPrimaryConversationView(ctx.doc)
+          const liveResponses = liveConv ? queryAll(liveConv, HOST_SELECTORS.agentResponse) : []
+          const liveRespEl =
+            btn?.closest(HOST_SELECTORS.agentResponse.primary) ??
+            btn?.closest('.atk-turn-bar')?.parentElement ??
+            null
+          const liveIdx = liveRespEl ? liveResponses.indexOf(liveRespEl) : -1
+          const hints =
+            liveConv && liveIdx >= 0
+              ? extractResponseHints(liveConv, liveResponses, liveIdx)
+              : { responseHeadHint: '', responseTailHint: '', userHint: '' }
+          void performFork(ctx, btn!, t, hints, evt.shiftKey)
         })
       }
 
@@ -210,5 +231,6 @@ export const turnForkFeature: FeatureModule = {
       btn.remove()
       if (responseEl) pruneEmptyTurnActionBar(responseEl)
     }
+    resetTurnResolverCache()
   },
 }

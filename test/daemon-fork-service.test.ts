@@ -330,4 +330,84 @@ describe('daemon/fork-service & rpc-router', () => {
     await forkService.archiveBranches([g1.conversationId], 'delete')
     expect(fs.existsSync(snapPath)).toBe(false)
   })
+
+  it('resolves exact real turn index from response hints when lazy-loaded UI submits a stale DOM index', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const srcId = 'conv-lazy-10'
+    const logDir = path.join(appDataDir, 'brain', srcId, '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    const lines: string[] = []
+    for (let t = 1; t <= 10; t++) {
+      lines.push(JSON.stringify({ step_index: t * 2, type: 'USER_INPUT', content: `<USER_REQUEST>\nPrompt #${t}\n</USER_REQUEST>` }))
+      lines.push(JSON.stringify({ step_index: t * 2 + 1, type: 'PLANNER_RESPONSE', content: `Detailed solution for step ${t} concluding architecture check ${t}.` }))
+    }
+    fs.writeFileSync(path.join(logDir, 'transcript.jsonl'), lines.join('\n'), 'utf8')
+
+    const fakeFetch = (async (url: string, init?: RequestInit) => {
+      const method = url.split('/').pop() ?? ''
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (method === 'GetConversation') {
+        return new Response(JSON.stringify({ id: srcId, annotations: { title: '长会话测试' } }), { status: 200 })
+      }
+      if (method === 'CreateConversation') {
+        return new Response(JSON.stringify({ conversation: { id: 'conv-lazy-branch-1', annotations: { title: body.title } } }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch
+
+    const store = new ThreadKitStore(dataDir)
+    const api = new ConversationServiceClient({ lsAddress: '127.0.0.1:51000', csrfToken: 'tok', fetchImpl: fakeFetch })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    // Frontend only saw 2 lazy-loaded turns and sent stale turnIndex=2, plus text hints from real Turn #10
+    const forked = await forkService.forkAtTurn({
+      sourceConversationId: srcId,
+      turnIndex: 2,
+      responseHeadHint: 'Detailed solution for step 10',
+      responseTailHint: 'concluding architecture check 10.',
+      userHint: 'Prompt #10',
+    })
+    expect(forked.forkTurnIndex).toBe(10)
+
+    const hist = await forkService.getInheritedHistory(forked.conversationId)
+    expect(hist?.turns).toHaveLength(10)
+    expect(hist?.turns[0].userText).toBe('Prompt #1')
+    expect(hist?.turns[9].userText).toBe('Prompt #10')
+  })
+
+  it('prefers untruncated transcript_full.jsonl over compact transcript.jsonl when loading inherited history', async () => {
+    const dataDir = makeTempDir()
+    const appDataDir = makeTempDir()
+    const srcId = 'conv-full-vs-compact'
+    const logDir = path.join(appDataDir, 'brain', srcId, '.system_generated', 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+
+    fs.writeFileSync(
+      path.join(logDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n分析全部模块\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '开头内容\n<truncated 3267 bytes>\n末尾片段' }),
+      ].join('\n'),
+      'utf8',
+    )
+    fs.writeFileSync(
+      path.join(logDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n分析全部模块\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: '开头内容\n完整的中间细节段落，绝对没有任何截断。\n末尾片段' }),
+      ].join('\n'),
+      'utf8',
+    )
+
+    const store = new ThreadKitStore(dataDir)
+    store.recordLineage({ childId: 'conv-full-child', parentId: srcId, forkTurnIndex: 1, createdAt: 10 })
+    const api = new ConversationServiceClient({ lsAddress: '', csrfToken: '' })
+    const forkService = new ForkService({ store, api, appDataDir })
+
+    const hist = await forkService.getInheritedHistory('conv-full-child')
+    expect(hist?.turns).toHaveLength(1)
+    expect(hist?.turns[0].assistantText).toContain('完整的中间细节段落')
+    expect(hist?.turns[0].assistantText).not.toContain('<truncated')
+  })
 })
