@@ -15,6 +15,20 @@
 3. **轮次书签**
    - 每轮 AI 回复末尾可一键收藏关键结论（`Shift + 单击` 填短备注），存在书签时顶栏出现轻量胶囊支持定位（未懒加载轮次自动复用宿主原生 `conversation-navigator` 跳转）、从书签分叉与移除。
 
+## 运行前提（CDP 本地调试桥接）
+
+Thread Kit 的前端界面能力（每轮分叉按钮、左侧多级折叠分支树、轮次书签）由后台 Sidecar 守护进程通过 Electron CDP（读取 `DevToolsActivePort`）注入桌面端渲染进程。自 **Antigravity v2.33.0+** 起，默认直接启动客户端不会开启远程调试端口，因此需满足以下任一前提：
+
+1. **推荐：搭配 [`obsidian-prism`](https://github.com/RMvdesi/obsidian-prism) 使用**
+   - `obsidian-prism` 会在 Windows / macOS / Linux 上自动维护带 `--remote-debugging-port=0` 的启动入口（如 Windows 快捷方式、macOS `Antigravity Prism.app`、Linux `.desktop`）；安装并通过其入口启动 Antigravity 后，Thread Kit 会自动发现 `DevToolsActivePort` 并无感生效，两者 DOM 隔离、平和共存。
+2. **独立使用：手动带参启动 Antigravity**
+   - 若未安装 `obsidian-prism`，需在启动 Antigravity 时显式开启 `--remote-debugging-port=0`（也可指定固定端口或通过环境变量 `AGY_BROWSER_ACTIVE_PORT_FILE` 指定端口文件）：
+     - **macOS**：`open -a "/Applications/Antigravity.app" --args --remote-debugging-port=0`
+     - **Windows**：在 `Antigravity.exe` 快捷方式的「目标」末尾追加 `--remote-debugging-port=0`
+     - **Linux**：启动命令追加 `--remote-debugging-port=0`
+
+> 如插件已启用但界面未出现分叉按钮，可检查 Sidecar 日志（`~/.gemini/antigravity/sidecar_data/thread-kit/daemon/logs/sidecar.log`）；若停留在 `[thread-kit] waiting for Antigravity DevToolsActivePort...`，说明当前 Antigravity 实例未开启上述 CDP 启动参数。
+
 ## 本地开发、预览与安装
 
 ```bash
